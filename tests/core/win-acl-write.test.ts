@@ -47,7 +47,8 @@ class FakeChild {
   private error: ((e: unknown) => void)[] = []
   stdin = { write: (c: string) => { this.writes.push(c); return true }, end: () => {} }
   stdout = { on: (_e: 'data', cb: (c: Buffer | string) => void) => { this.out.push(cb) } }
-  stderr = { on: () => {} }
+  private errOut: ((c: Buffer | string) => void)[] = []
+  stderr = { on: (_e: 'data', cb: (c: Buffer | string) => void) => { this.errOut.push(cb) } }
   on = (e: 'exit' | 'close' | 'error', cb: (arg: unknown) => void) => {
     if (e === 'exit') this.exit.push(cb)
     else if (e === 'close') this.close.push(cb)
@@ -55,6 +56,7 @@ class FakeChild {
   }
   kill = () => {}
   emitLine(s: string): void { for (const cb of this.out) cb(s + '\r\n') }
+  emitStderr(s: string): void { for (const cb of this.errOut) cb(s) }
   emitClose(code = 0): void { for (const cb of this.close) cb(code) }
   emitExit(code: number): void { for (const cb of this.exit) cb(code) }
   emitError(e: unknown): void { for (const cb of this.error) cb(e) }
@@ -303,6 +305,36 @@ describe('runWriteInteractive：secret 只在 READY 之后进入子进程', () =
 
     child.emitLine(RESULT_PREFIX + '{"ok":true,"stage":"done"}')
     await expect(p).resolves.toEqual({ ok: true, stage: 'done' })
+  })
+
+  it('stderr 默认丢弃（不阻塞、不进结果）；onStderr 观察缝只收观察者', async () => {
+    // 默认路径：没有 onStderr 时 stderr 数据照样被消费（否则 64KB 管道写满会阻塞子进程）。
+    const child1 = new FakeChild()
+    const p1 = runWriteInteractive({
+      script: renderWriteScript(plan()), configPath: CONFIG, parentDir: PARENT, tmpPath: TMP,
+      config: CONFIG_JSON, onCheckpoint: () => ({ go: true }), spawnImpl: () => child1, timeoutMs: 5000,
+    })
+    child1.emitStderr('WARNING: something\n')
+    child1.emitLine(REUSE_CP)
+    child1.emitLine(READY_LINE)
+    child1.emitLine(RESULT_PREFIX + '{"ok":true,"stage":"done"}')
+    await expect(p1).resolves.toEqual({ ok: true, stage: 'done' })
+
+    // 观察缝：测试拿得到原文，且观察者抛错不影响协议。
+    const child2 = new FakeChild()
+    const seen: string[] = []
+    const p2 = runWriteInteractive({
+      script: renderWriteScript(plan()), configPath: CONFIG, parentDir: PARENT, tmpPath: TMP,
+      config: CONFIG_JSON, onCheckpoint: () => ({ go: true }), spawnImpl: () => child2, timeoutMs: 5000,
+      onStderr: (t) => { seen.push(t); throw new Error('observer bug') },
+    })
+    child2.emitStderr('first\n')
+    child2.emitStderr('second\n')
+    child2.emitLine(REUSE_CP)
+    child2.emitLine(READY_LINE)
+    child2.emitLine(RESULT_PREFIX + '{"ok":true,"stage":"done"}')
+    await expect(p2).resolves.toEqual({ ok: true, stage: 'done' })
+    expect(seen).toEqual(['first\n', 'second\n'])
   })
 
   it('STOP 后即使脚本打印 READY 也不得发送载荷', async () => {
