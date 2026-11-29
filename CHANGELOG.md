@@ -5,7 +5,7 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [0.2.4] - 2026-11-29
 
 ### 功能
 
@@ -622,7 +622,8 @@
 - 响应信封归一化，含畸形 JSON（整数键未加引号）的容错修复
 - 逐接口限频表与 `retry_after` 提示
 
-[未发布]: https://github.com/MisonL/qiyu-cli/compare/v0.2.3...HEAD
+[未发布]: https://github.com/MisonL/qiyu-cli/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/MisonL/qiyu-cli/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/MisonL/qiyu-cli/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/MisonL/qiyu-cli/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/MisonL/qiyu-cli/compare/v0.2.0...v0.2.1
