@@ -7,6 +7,10 @@
 
 ## [0.2.4] - 2026-11-29
 
+> 2026-11-29 发布：tag `v0.2.4`（指向 main `8d6e7f3`，GitHub/GitLab 双远端，签名验证通过）+
+> npm publish（shasum `f8e6e7b3668373d5d73a19ea155f59742a2d6fbd`）；沙箱从 registry 安装实测通过
+> （`qiyu --version` = 0.2.4、`skill check` 退出 0）。
+
 ### 功能
 
 - **0.2.4 Windows 凭据权限：读面三态真探测 + 写序 ⓪–⑥**：`checkPermissions` 在 win32 上不再是空短路——
