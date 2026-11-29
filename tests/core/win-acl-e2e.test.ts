@@ -38,6 +38,9 @@ function setPrivateAcl(paths: string[], withInherit: boolean): void {
     "$ErrorActionPreference='Stop'",
     '$sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User',
     '$acl=[System.Security.AccessControl.DirectorySecurity]::new()',
+    // 属主必须显式设成当前用户：提权会话的默认属主是 Administrators 组，`mkdir` 建出来的
+    // 目录属主就不是自己，产品的目录配方（属主==当前用户）会判 untrusted-owner（CI 实测）。
+    '$acl.SetOwner($sid)',
     '$acl.SetAccessRuleProtection($true,$false)',
     withInherit
       ? "$acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit, ObjectInherit','None','Allow'))"
