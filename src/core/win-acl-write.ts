@@ -1122,6 +1122,14 @@ export interface InteractiveArgs {
   onCheckpoint: (cp: WriteCheckpoint) => CheckpointDecision
   spawnImpl?: SpawnLike
   timeoutMs?: number
+  /**
+   * 子进程 stderr 的观察缝（**仅测试用**；生产不传）。
+   *
+   * 默认丢弃 stderr：它可能夹带外部字节（路径/报文），不得进入给 Agent 的文案。
+   * e2e 在失败时用它把 PowerShell 的真实报错带进断言消息——否则 CI 只能看到
+   * `script-error` 这个码，看不到异常本身（2026-11-29 排查循环）。
+   */
+  onStderr?: (text: string) => void
 }
 
 /**
@@ -1259,8 +1267,12 @@ export function runWriteInteractive(args: InteractiveArgs): Promise<WriteScriptR
     child.on('error', () => finish(failNow()))
     // stderr 必须排空：PS 5.1 的告警风暴写满 64KB 匿名管道后子进程会阻塞，始终等不到
     // RESULT → 20s 超时 → 明明写成功却被报「结果未知」（真机 A/B 验证阈值 64KB/128KB）。
-    // 原始 stderr 本就不回传（可能夹带外部字节），这里直接丢弃。
-    child.stderr?.on('data', () => {})
+    // 原始 stderr 本就不回传（可能夹带外部字节），这里默认直接丢弃；
+    // `onStderr` 只是测试观察缝。
+    child.stderr?.on('data', (chunk) => {
+      if (args.onStderr === undefined) return
+      try { args.onStderr(String(chunk)) } catch { /* 观察者异常不影响协议 */ }
+    })
     // 子进程提前关闭 stdin 时 write() 会异步发 error；不挂监听会变成未捕获异常。
     child.stdin?.on?.('error', () => finish(failNow()))
   })
