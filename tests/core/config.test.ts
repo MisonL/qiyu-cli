@@ -16,6 +16,7 @@ import {
   fileCredentials, fileProfile, insecureConfigError, loadConfigChecked, loadConfigFile, parseConfig,
   readConfigRaw,
   resolveProfileName, serializeConfig, writeConfigFile,
+  aclFixCommand,
 } from '../../src/core/config.js'
 import { shellArg } from '../../src/output.js'
 
@@ -504,5 +505,85 @@ describe('读点上的权限拒绝同样分流（CodeRabbit 第十三轮 minor�
     const t = caught as { kind?: string; message?: string }
     expect(t.kind).toBeUndefined()
     expect(String(t.message)).toContain('无法读取配置文件')
+  })
+})
+
+describe('aclFixCommand：修复目标必须是真正出事的对象', () => {
+  const CFG = 'C:\\Users\\t\\.config\\qiyu\\config.json'
+  const DIR = 'C:\\Users\\t\\.config\\qiyu'
+  const SID = 'S-1-5-21-1-2-3-1001'
+  // 路径不进命令文本（不做任何引号转义）：UTF-8 Base64 嵌入，命令里解码。
+  // 所以「修哪个对象」的断言必须解回路径再比，而不是在命令里搜路径子串。
+  const targets = (cmd: string): string[] => {
+    const marker = "FromBase64String('"
+    const out: string[] = []
+    let i = cmd.indexOf(marker)
+    while (i >= 0) {
+      const start = i + marker.length
+      const end = cmd.indexOf("'", start)
+      out.push(Buffer.from(cmd.slice(start, end), 'base64').toString('utf8'))
+      i = cmd.indexOf(marker, end)
+    }
+    return out
+  }
+  it('parent-* 修 qiyu 目录的上一级（~/.config），用 DirectorySecurity 重建', () => {
+    const cmd = aclFixCommand(CFG, DIR, { problem: 'parent-writable', selfSid: SID })
+    expect(targets(cmd)).toEqual(['C:\\Users\\t\\.config'])
+    expect(cmd).not.toContain('config.json')
+    expect(cmd).toContain('DirectorySecurity')
+    expect(cmd).toContain('ContainerInherit, ObjectInherit')
+  })
+  it('写序 probe 阶段的目录成因修 qiyu 目录本身', () => {
+    const cmd = aclFixCommand(CFG, DIR, { problem: 'dacl-inherited', selfSid: SID, onDir: true })
+    expect(targets(cmd)).toEqual([DIR])
+    expect(cmd).not.toContain('config.json')
+    expect(cmd).toContain('DirectorySecurity')
+  })
+  it('文件级成因修 config.json，用 FileSecurity 单 ACE', () => {
+    const cmd = aclFixCommand(CFG, DIR, { problem: 'untrusted-allow', selfSid: SID })
+    expect(targets(cmd)).toEqual([CFG])
+    expect(cmd).toContain('FileSecurity')
+    expect(cmd).not.toContain('ContainerInherit')
+  })
+  it('路径含 PowerShell 弯引号（U+2018/U+2019）也不进命令文本，解码后逐字一致', () => {
+    const weird = "C:\\Users\\o\\u2019brien\\u2018x\\u2019\\\.config\\qiyu\\config.json".replace(/\\u2019/g, '\u2019').replace(/\\u2018/g, '\u2018')
+    const cmd = aclFixCommand(weird, DIR, { problem: 'untrusted-allow', selfSid: SID })
+    expect(cmd).not.toContain('\u2019')
+    expect(cmd).not.toContain('\u2018')
+    expect(targets(cmd)).toEqual([weird])
+  })
+  it('SID 形状不可信时不给命令（SID 会被原样拼进 PowerShell）', () => {
+    const cmd = aclFixCommand(CFG, DIR, { problem: 'untrusted-owner', selfSid: "S-1-5-21-1'); Remove-Item C:\\ (" })
+    expect(cmd).toContain('属性 → 安全 → 高级')
+    expect(cmd).not.toContain('Remove-Item')
+  })
+  it('修法是整体重建 DACL（受保护、单 ACE）；不无条件改属主', () => {
+    const cmd = aclFixCommand(CFG, DIR, { problem: 'untrusted-allow', selfSid: SID })
+    expect(cmd).toContain('SetAccessRuleProtection($true,$false)')
+    expect(cmd).toContain('Set-Acl -LiteralPath $aclPath')
+    expect(cmd).not.toContain('SetOwner(')
+    expect(cmd).not.toContain('/setowner')
+  })
+  it('属主类成因才追加独立的 /setowner 一步（需管理员权限）', () => {
+    const cmd = aclFixCommand(CFG, DIR, { problem: 'untrusted-owner', selfSid: SID })
+    expect(cmd).toContain('/setowner "*' + SID + '"')
+    // 这一步必须能**单独复制执行**：不能引用上一行命令里的 $aclPath（未定义时空参）。
+    expect(cmd).not.toContain('icacls $aclPath')
+    expect(cmd).toContain('icacls ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(')
+    // 两个解码点（重建 DACL、改属主）解出的都必须是同一个对象。
+    expect(targets(cmd)).toEqual([CFG, CFG])
+  })
+  it('读面的 parent-* 指的是 qiyu 目录本身（parentIsDir），不是 ~/.config', () => {
+    const cmd = aclFixCommand(CFG, DIR, { problem: 'parent-writable', selfSid: SID, parentIsDir: true })
+    expect(targets(cmd)).toEqual([DIR])
+  })
+  it('ancestor-* 修首个既有祖先（上两级，HOME），不是 ~/.config', () => {
+    const cmd = aclFixCommand(CFG, DIR, { problem: 'ancestor-writable', selfSid: SID })
+    expect(targets(cmd)).toEqual(['C:\\Users\\t'])
+    expect(cmd).toContain('DirectorySecurity')
+  })
+  it('拿不到 SID 时不给可能半途失败的命令', () => {
+    const cmd = aclFixCommand(CFG, DIR, { problem: 'untrusted-allow' })
+    expect(cmd).toContain('属性 → 安全 → 高级')
   })
 })
