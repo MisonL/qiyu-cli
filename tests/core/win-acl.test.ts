@@ -397,3 +397,31 @@ describe('Codex CR17 复查：组 deny 与父目录成因语境', () => {
     expect(v).toEqual({ ok: false, checked: false, problem: 'parent-unsupported-ace' })
   })
 })
+
+describe('OWNER RIGHTS（S-1-3-4）的有效主体映射', () => {
+  const OWNER_RIGHTS = 'S-1-3-4'
+  it('OWNER RIGHTS 授读、属主是当前用户 → 等价于当前用户可读（不误判 read-denied）', () => {
+    const file = acl([ace('Allow', OWNER_RIGHTS, READ)])
+    expect(evaluateWinAcl(snapshot(file))).toEqual({ ok: true, checked: true })
+  })
+  it('OWNER RIGHTS 被拒读、属主是当前用户 → read-denied', () => {
+    const file = acl([ace('Deny', OWNER_RIGHTS, 0x1), ace('Allow', USER, FULL)])
+    expect(evaluateWinAcl(snapshot(file))).toEqual({ ok: false, checked: true, problem: 'read-denied' })
+  })
+  it('属主不是当前用户时 OWNER RIGHTS 不映射到当前用户（不得假绿）', () => {
+    // 属主受信（SYSTEM）但「OWNER RIGHTS」说的是 SYSTEM 不是我们：仍要 request 全部待定 → read-denied。
+    // 若错误地映射给当前用户就会被授予 FullControl，判成 ok。
+    const file = acl([ace('Allow', OWNER_RIGHTS, FULL)], { ownerSid: SYSTEM })
+    expect(evaluateWinAcl(snapshot(file))).toMatchObject({ ok: false, checked: true, problem: 'read-denied' })
+  })
+  it('父目录里 OWNER RIGHTS 给写类权限、属主是当前用户 → 不算「名单外主体可写」', () => {
+    const parent = acl([ace('Allow', USER, READ), ace('Allow', OWNER_RIGHTS, FILE_ADD_FILE)])
+    expect(evaluateWinAcl(snapshot(acl([ace('Allow', USER, FULL)]), parent))).toEqual({ ok: true, checked: true })
+  })
+})
+
+describe('parseProbeOutput：根节点形状', () => {
+  it.each(['null', '[]', '"x"', '42'])('根是 %s → null（不得让 d.file 访问抛 TypeError）', (raw) => {
+    expect(parseProbeOutput(raw)).toBeNull()
+  })
+})

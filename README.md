@@ -188,9 +188,18 @@ shell 历史与 `ps` 输出里）。它把配置写到 `~/.config/qiyu/config.js
 | 配置**目录**不可搜索（进不去、连文件都 stat 不到） | `chmod 700 <目录>` |
 
 目录挡路时**不能**建议对文件 chmod —— 那个状态下这条命令本身就执行不了，也不会把
-「目录挡路」说成「凭证缺失」。Windows 上「过宽」判据不适用（只看 POSIX 权限位），
-但**读被拒绝**（NTFS ACL）同样报 `config_insecure`，此时 hint 是 `icacls <路径> /reset`
-（恢复继承的 ACL）—— `chmod` 不存在于 Windows。
+「目录挡路」说成「凭证缺失」。
+
+**Windows（NTFS ACL）**：POSIX 权限位判据不适用，改用**三态读面判据**——枚举安全描述符，
+按「受保护 DACL、属主受信、没有授给名单外主体的允许 ACE、按 ACE 顺序确实可读、父目录不可被
+名单外主体替换」逐条判：安全 → 通过；不安全 → `config_insecure`；**判不了**（PowerShell 不可用、
+非 NTFS、受限令牌、条件 ACE）→ 同样 `config_insecure`，但文案说「无法判定」，**不冒认通过**。
+修法 hint 按成因给出可执行的 PowerShell（按 SID 重建 DACL），只有「判不了」不给重建命令
+（那要修的是判定能力）；`chmod` 不存在于 Windows。
+
+`auth login` 在 Windows 走**单进程写序**：先判首个既有祖先再动文件系统 → 受限 SD 建 tmp →
+同句柄写入并按字节读回 → 关闭后换入 → 换入后按句柄复核身份与 ACL。secret 只在 Node 判定通过后
+经 stdin 进入子进程；脚本经 gzip 压缩进 `-EncodedCommand`，不落临时文件。
 
 两个例外与边界：
 

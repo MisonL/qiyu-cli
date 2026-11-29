@@ -123,3 +123,33 @@ describe('auth login：Windows 写序失败的如实报告', () => {
     expect(o.meta?.warnings?.join('\n')).toContain('权限自检未完成')
   })
 })
+
+describe('auth login：非 ACL 类写序拒绝指向真正的成因', () => {
+  it('目录是重解析点 → message 点名重解析点，hint 给 fsutil，而不是「盘符可用」', async () => {
+    writeConfigFile.mockRejectedValue(new WinWriteError('probe', 'dir-is-reparse', 'S-1-5-21-1-2-3-1001'))
+    expect(await login()).toBe(1)
+    const e = errorOf()
+    expect(e.message).toContain('重解析点')
+    expect(e.message).not.toContain('dir-is-reparse') // 内部标识不得直接给 Agent
+    expect(e.hint).toContain('fsutil reparsepoint query')
+    expect(e.hint).not.toContain('盘符可用')
+    expect(e.hint).not.toContain('SetAccessRuleProtection') // 不是 ACL 成因，别给 DACL 重建
+  })
+
+  it('受限令牌 → 说明「判不了」，修法是换会话而不是改 ACL', async () => {
+    writeConfigFile.mockRejectedValue(new WinWriteError('probe', 'restricted-token'))
+    expect(await login()).toBe(1)
+    const e = errorOf()
+    expect(e.message).toContain('受限令牌')
+    // 判不了 ≠ ACL 不合规：不给 DACL 重建命令
+    expect(e.hint).toContain('判定不了')
+    expect(e.hint).not.toContain('SetAccessRuleProtection')
+  })
+
+  it.each(['parent-open-failed', 'ancestor-open-failed', 'missing-paths'])('%s 仍走路径兜底（这几条真的是路径/IO 问题）', async (problem) => {
+    writeConfigFile.mockRejectedValue(new WinWriteError('probe', problem))
+    expect(await login()).toBe(1)
+    const e = errorOf()
+    expect(e.message).toContain('凭证未写入')
+  })
+})

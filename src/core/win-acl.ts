@@ -29,7 +29,7 @@
  *   读出——判不了就走 `checked:false`，不按某一档假定。
  */
 import { execFileSync } from 'node:child_process'
-import { pickSafeEnv } from './win-env.js'
+import { pickSafeEnv, powershellPath } from './win-env.js'
 
 // ── 位与 SID 常量（MS-DTYP / WinNT.h）───────────────────────────────────────
 const SID_SYSTEM = 'S-1-5-18'
@@ -49,6 +49,14 @@ const SE_GROUP_USE_FOR_DENY_ONLY = 0x10
 
 /** `Get-Acl` 对普通 ACE 返回的类型名；callback/条件 ACE 不是它。 */
 const FILE_SYSTEM_ACCESS_RULE = 'System.Security.AccessControl.FileSystemAccessRule'
+
+/**
+ * SID 字符串形状的**唯一**判据（`judgeCheckpoint`、写序结果校验、hint 渲染共用一个实现点）。
+ * 只认 `S-<数字>(-<数字>)+`：hint 会被原样执行，SID 之外的内容一律不得进入命令文本。
+ */
+export function isWellFormedSid(sid: string): boolean {
+  return /^S-\d+(?:-\d+)+$/.test(sid)
+}
 
 export type AclProblem =
   | 'dacl-missing'
@@ -211,6 +219,18 @@ function denyMatches(sid: string, token: TokenSnapshot): boolean {
 }
 
 /**
+ * ACE 主体的**有效** SID：`OWNER RIGHTS`（S-1-3-4）在访问检查里等价于**属主**
+ * （MS-DTYP 2.5.1.2 / WinNT.h `SE_OWNER_RIGHTS_RID`），与「属主是不是当前用户」无关。
+ *
+ * 映射到属主而不是当前用户：属主是 SYSTEM 时，OWNER RIGHTS 的 allow 等价于「授给 SYSTEM」——
+ * 属主受信、允许 ACE 不算名单外主体；但当前用户并未因此获得权利（`allowMatches(SYSTEM)` 为假）。
+ * 漏掉这步会把「OWNER RIGHTS 授读」的合法 ACL 误判 read-denied，也会漏掉属主即当前用户时的拒绝。
+ */
+function effectiveAceSid(sid: string, ownerSid: string): string {
+  return sid === SID_OWNER_RIGHTS ? ownerSid : sid
+}
+
+/**
  * 单份安全描述符的读面求值（清单第 1–6 条）。
  *
  * `RemainingAccess` 模拟是机制规则（MS-DTYP《Access Check Algorithm Pseudocode》）：
@@ -233,7 +253,7 @@ function evaluateAcl(acl: AclSnapshot, token: TokenSnapshot): { ok: true } | { o
   if (!trustedSid(acl.ownerSid, token)) return { ok: false, problem: 'untrusted-owner' }
 
   // 第 4 条：任何名单外主体的允许 ACE 即拒绝——不区分广域/具名，也不看它是否另有 deny。
-  if (acl.aces.some((a) => a.type === 'Allow' && !trustedSid(a.sid, token))) {
+  if (acl.aces.some((a) => a.type === 'Allow' && !trustedSid(effectiveAceSid(a.sid, acl.ownerSid), token))) {
     return { ok: false, problem: 'untrusted-allow' }
   }
 
@@ -247,11 +267,12 @@ function evaluateAcl(acl: AclSnapshot, token: TokenSnapshot): { ok: true } | { o
   }
   for (const ace of acl.aces) {
     if (ace.inheritOnly) continue
+    const sid = effectiveAceSid(ace.sid, acl.ownerSid)
     if (ace.type === 'Deny') {
-      if (denyMatches(ace.sid, token) && (ace.mask & remaining) !== 0) return { ok: false, problem: 'read-denied' }
+      if (denyMatches(sid, token) && (ace.mask & remaining) !== 0) return { ok: false, problem: 'read-denied' }
       continue
     }
-    if (allowMatches(ace.sid, token)) remaining &= ~ace.mask
+    if (allowMatches(sid, token)) remaining &= ~ace.mask
   }
   if (remaining !== 0) return { ok: false, problem: 'read-denied' }
 
@@ -279,7 +300,9 @@ export function evaluateParentAcl(parent: AclSnapshot, token: TokenSnapshot): { 
   if (hasExtendedAce(parent)) return { ok: false, problem: 'unsupported-ace' }
   if (!trustedSid(parent.ownerSid, token)) return { ok: false, problem: 'parent-untrusted-owner' }
   const writable = effective.some(
-    (a) => a.type === 'Allow' && !trustedSid(a.sid, token) && (a.mask & DIR_WRITE_CLASS) !== 0,
+    (a) => a.type === 'Allow'
+      && !trustedSid(effectiveAceSid(a.sid, parent.ownerSid), token)
+      && (a.mask & DIR_WRITE_CLASS) !== 0,
   )
   if (writable) return { ok: false, problem: 'parent-writable' }
   return { ok: true }
@@ -289,6 +312,14 @@ export function evaluateParentAcl(parent: AclSnapshot, token: TokenSnapshot): { 
 const UNDECIDABLE: ReadonlySet<AclProblem> = new Set<AclProblem>([
   'unsupported-ace', 'parent-unsupported-ace', 'ancestor-unsupported-ace', 'restricted-token', 'probe-failed',
 ])
+
+/**
+ * 这个成因是「判不了」而不是「判定为不安全」：修法是恢复判定能力（PowerShell/NTFS/令牌形态），
+ * 不是重建 DACL——写序错误渲染据此不给 aclFixCommand（与三态 `checked` 同口径）。
+ */
+export function isUndecidableProblem(p: string): boolean {
+  return UNDECIDABLE.has(p as AclProblem)
+}
 
 /**
  * 目录配方的判定（写序 ⓪ 的 `qiyu` 目录档，设计稿 §2.4a「目录的 SD 要单独给」）。
@@ -304,6 +335,9 @@ const DIR_REQUIRED = 0x20 | 0x1 | 0x2 | 0x4 | 0x10000 | 0x20000 | 0x100000
 export function evaluateDirectoryAcl(
   acl: AclSnapshot, selfSid: string, token?: TokenSnapshot,
 ): { ok: true } | { ok: false; problem: AclProblem } {
+  // 按 ACE 顺序求**有效**权利（与 evaluateAcl 同一 RemainingAccess 模型）：
+  // 只并集 allow 会放过「先 deny DELETE、后整份 allow」——Windows 上该目录并不授予 DELETE。
+  const tok: TokenSnapshot = token ?? { userSid: selfSid, groups: [], restrictedSids: [] }
   if (acl.aces.some((a) => a.cls !== FILE_SYSTEM_ACCESS_RULE || (a.type !== 'Allow' && a.type !== 'Deny'))) {
     return { ok: false, problem: 'unsupported-ace' }
   }
@@ -311,22 +345,22 @@ export function evaluateDirectoryAcl(
   if (acl.aces.length === 0) return { ok: false, problem: 'dacl-empty' }
   if (acl.ownerSid !== selfSid) return { ok: false, problem: 'untrusted-owner' }
   if (!acl.daclProtected) return { ok: false, problem: 'dacl-inherited' }
-  if (acl.aces.some((a) => a.type === 'Allow' && a.sid !== selfSid)) return { ok: false, problem: 'untrusted-allow' }
+  if (acl.aces.some((a) => a.type === 'Allow' && effectiveAceSid(a.sid, acl.ownerSid) !== selfSid)) {
+    return { ok: false, problem: 'untrusted-allow' }
+  }
   if (hasExtendedAce(acl)) return { ok: false, problem: 'unsupported-ace' }
-  // 按 ACE 顺序求**有效**权利（与 evaluateAcl 同一 RemainingAccess 模型）：
-  // 只并集 allow 会放过「先 deny DELETE、后整份 allow」——Windows 上该目录并不授予 DELETE。
-  const tok: TokenSnapshot = token ?? { userSid: selfSid, groups: [], restrictedSids: [] }
   let remaining = DIR_REQUIRED
   for (const ace of acl.aces) {
     if (ace.inheritOnly) continue
+    const sid = effectiveAceSid(ace.sid, acl.ownerSid)
     if (ace.type === 'Deny') {
       // deny 对**组成员**同样生效（如 deny Everyone/Users 会拿掉 DELETE）——只看 selfSid 会假绿。
-      if (denyMatches(ace.sid, tok) && (ace.mask & remaining) !== 0) {
+      if (denyMatches(sid, tok) && (ace.mask & remaining) !== 0) {
         return { ok: false, problem: 'dir-recipe-mismatch' }
       }
       continue
     }
-    if (ace.sid === selfSid) remaining &= ~ace.mask
+    if (sid === selfSid) remaining &= ~ace.mask
   }
   if (remaining !== 0) return { ok: false, problem: 'dir-recipe-mismatch' }
   return { ok: true }
@@ -455,7 +489,7 @@ export interface ProbeRunner {
 function defaultRunner(script: string, env: Record<string, string>): string {
   const encoded = Buffer.from(script, 'utf16le').toString('base64')
   return execFileSync(
-    'powershell.exe',
+    powershellPath(),
     ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
     { env: { ...pickSafeEnv(), ...env }, encoding: 'utf8', timeout: 15000, windowsHide: true },
   )
@@ -485,6 +519,7 @@ export function parseProbeOutput(raw: string): ProbeSnapshot | null {
   } catch {
     return null
   }
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) return null
   const d = data as Record<string, unknown>
   const file = parseAclSnapshot(d.file)
   const parent = parseAclSnapshot(d.parent)

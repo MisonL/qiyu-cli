@@ -8,12 +8,18 @@ import {
   resolveProfileName, shellPath,
 } from '../core/config.js'
 import type { QiyuConfigFile, ProfileBlock } from '../core/config.js'
-import { describeAclProblem, isAclProblem } from '../core/win-acl.js'
-import { WinWriteError } from '../core/win-acl-write.js'
+import { describeAclProblem, isAclProblem, isUndecidableProblem } from '../core/win-acl.js'
+import { WinWriteError, describeWriteRejection } from '../core/win-acl-write.js'
 
-/** 写序 problem 若是 ACL 成因，用同一份文案；否则原样给稳定串。 */
+/**
+ * 写序 problem 的文案：ACL 成因 → `win-acl.ts` 的唯一文案表；非 ACL 拒绝 →
+ * `win-acl-write.ts` 的写序拒绝表；两者都没有才原样给稳定串。
+ * （同一事实两种说法是本项目的红线：此前 8 个安全拒绝只在 hint 里露稳定串，
+ *  message 里把「目录是重解析点」渲染成路径问题。）
+ */
 function describeAclProblemOr(problem: string): string {
-  return isAclProblem(problem) ? describeAclProblem(problem) : problem
+  if (isAclProblem(problem)) return describeAclProblem(problem)
+  return describeWriteRejection(problem)?.what ?? problem
 }
 import { GLOBAL_FLAGS, GLOBAL_FLAG_NAMES, prettyAfterSubcommand, prettyPositionalProblem, REJECTED_FLAGS } from './spec-types.js'
 import type { CommandSpec, FlagSpec } from './spec-types.js'
@@ -343,15 +349,23 @@ async function login(argv: string[]): Promise<number> {
       // 说「未写入」会让 Agent 以为旧配置还在（Codex 65 P2）。
       // 只有 ACL 成因才给 DACL 修复命令；`parent-open-failed` 之类的路径/IO 成因照 ACL 修是修错对象（真机 2026-11-28）。
       const problem = e.problem
+      // ACL 成因都在 `AclProblem` 的封闭集合里（含 ancestor-/parent- 前缀族）；
+      // `parent-is-reparse`、`qiyu-acl-changed` 这类身份/重解析/协议成因不在集合内，
+      // 走 `describeWriteRejection` 的文案与修法（给 DACL 重建命令是修错对象）。
       const aclProblem = isAclProblem(problem)
       const stageText = `${e.stage} ${aclProblem ? `阶段：${describeAclProblem(problem)}` : `阶段失败（${problem}）`}`
       let aclHint: string
-      if (aclProblem) {
+      const rejection = describeWriteRejection(problem)
+      if (aclProblem && !isUndecidableProblem(problem)) {
         aclHint = `${stageText}；可执行：${aclFixCommand(configPath, dirname(configPath), { problem, selfSid: e.selfSid, onDir: e.stage === 'probe' })}`
+      } else if (aclProblem) {
+        // 「判不了」（受限令牌/PowerShell 不可用/非 NTFS）：修法是恢复判定能力，不是重建 DACL。
+        aclHint = `${stageText}；判定不了时不会视为「ACL 已合格」：确认 PowerShell 可用、配置位于 NTFS 卷上，`
+          + '并在普通（非受限/非沙箱）会话中重新执行 auth login'
       } else if (e.wroteTarget) {
         aclHint = `${stageText}；文件内容已更新为新凭证，请用 Get-Acl 复核该文件的 DACL（应受保护、只授当前账户），确认无误后可重新执行 auth login`
       } else {
-        aclHint = `${stageText}；请检查 ${dirname(configPath)} 及其上级目录是否存在、盘符可用`
+        aclHint = `${stageText}；${rejection?.fix ?? `请检查 ${dirname(configPath)} 及其上级目录是否存在、盘符可用`}`
         if (e.tmpLeft === true && e.tmpPath !== undefined) {
           aclHint += `；临时文件仍残留：${e.tmpPath}（受限 ACL，仅当前账户可读），删除后可重试`
         }
@@ -386,10 +400,13 @@ async function login(argv: string[]): Promise<number> {
       const aclDetail = perm.aclProblem === undefined ? undefined : { problem: perm.aclProblem, selfSid: perm.selfSid }
       return fail({
         code: 'config_insecure', kind: 'config_insecure', retryable: false,
-        message: isAcl
-          ? `凭证已写入 ${configPath}，但 Windows ACL 复核不合格（`
-            + `${perm.aclProblem === undefined ? '成因未知' : describeAclProblem(perm.aclProblem)}）`
-          : `凭证已写入 ${configPath}，但落盘权限不合格（${perm.reason === 'file' ? '文件' : '目录'}过宽）`,
+        message: perm.reason === 'acl-unchecked'
+          ? `凭证已写入 ${configPath}，但无法判定其 Windows ACL 是否安全（`
+            + `${perm.aclProblem === undefined ? '成因未知' : describeAclProblem(perm.aclProblem)}；按不安全处理，不冒认通过）`
+          : isAcl
+            ? `凭证已写入 ${configPath}，但 Windows ACL 复核不合格（`
+              + `${perm.aclProblem === undefined ? '成因未知' : describeAclProblem(perm.aclProblem)}）`
+            : `凭证已写入 ${configPath}，但落盘权限不合格（${perm.reason === 'file' ? '文件' : '目录'}过宽）`,
         // ⚠️ 路径必须走 shellPath 引号（CodeRabbit 2026-10-26）：HOME 可含空格，
         // 不引号的 chmod 在那种 HOME 下照着抄是坏的。与 core 的 insecureConfigError 同源。
         hint: perm.reason === 'acl'

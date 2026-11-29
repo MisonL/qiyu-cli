@@ -1,24 +1,22 @@
-// tests/core/win-acl-write.test.ts —— Windows 凭证写序的脚本通道骨架（0.2.4 切片 2，Task 1）
+// tests/core/win-acl-write.test.ts —— Windows 凭证写序（0.2.4）
 //
-// 本文件钉的是**通道契约**，不钉写序机制（Task 2 起才有真实的 CreateFileW/MoveFileExW）：
+// 本文件钉的是**通道与协议契约**：
 // - 脚本源码纯 ASCII（PowerShell 5 按 ANSI 解码无 BOM UTF-8，中文会吞行——真机实测）；
 // - secret 只经 stdin 传入：脚本、env、命令行参数里都不得出现；
+// - 脚本经 gzip 压缩进 -EncodedCommand，**不落盘**（%TEMP% 可被替换的脚本能诱导 Node 发 secret）；
 // - stdout 只认**最后一行**（PowerShell progress/CLIXML 噪声在前，真机实测）；
-// - 一切失败收敛到稳定字符串，不把原始异常/退出码抛给上层。
-// 真实 Runner 在 macOS 上跑不起 powershell.exe，这里全部注入假 Runner。
+// - checkpoint 必须先走完才允许 READY；一切失败收敛到稳定字符串。
+// macOS 上跑不起 powershell.exe，子进程一律注入替身。
 
-import { spawnSync } from 'node:child_process'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { gunzipSync } from 'node:zlib'
+import { describe, expect, it, vi } from 'vitest'
 import {
-  buildDefaultEnv, buildWritePayload, defaultTmpPath, renderWriteScript, runWriteScript, runWriteInteractive,
-  CP_PREFIX, READY_LINE, RESULT_PREFIX, judgeCheckpoint, writeConfigFileWin32, WinWriteError,
+  buildDefaultEnv, buildWritePayload, defaultTmpPath, renderWriteScript, commandText, parseWriteOutput,
+  runWriteInteractive, CP_PREFIX, READY_LINE, RESULT_PREFIX, judgeCheckpoint, writeConfigFileWin32,
+  WinWriteError, powershellPath, describeWriteRejection,
   type SpawnLike, type WriteScriptResult,
-  type Runner, type Stage, type WritePlan,
+  type Stage, type WritePlan,
 } from '../../src/core/win-acl-write.js'
-
-// 默认 Runner 的 spawnSync 契约用替身钉住（真实 powershell.exe 只在 Windows 上有）。
-// 只影响本文件模块图；被 mock 的模块若还导出别的名字，这里必须一并列出。
-vi.mock('node:child_process', () => ({ spawnSync: vi.fn() }))
 
 const CONFIG = 'C:\\Users\\tester\\AppData\\Local\\qiyu\\config.json'
 const PARENT = 'C:\\Users\\tester\\AppData\\Local\\qiyu'
@@ -36,19 +34,33 @@ const plan = (over: Partial<WritePlan> = {}): WritePlan => ({
   ...over,
 })
 
-const payload = () => buildWritePayload(CONFIG_JSON)
-
 const FAILED: WriteScriptResult = { ok: false, stage: 'probe', problem: 'script-failed' }
+// 复用档真实的第一条 checkpoint：phase=parent、created=false（READY 允许在这之后）。
+const REUSE_CP = CP_PREFIX + JSON.stringify({ stage: 'probe', phase: 'parent', selfSid: USER_SID, created: false, groups: ['S-1-1-0;15'], restricted: [] })
 
-/** 记录每次调用的假 Runner。 */
-function recording(impl: Runner = () => ({ status: 0, stdout: '{"ok":true,"stage":"done"}', stderr: '' })) {
-  const calls: Parameters<Runner>[0][] = []
-  const run: Runner = (args) => {
-    calls.push(args)
-    return impl(args)
+/** 交互协议的子进程替身：记录写进 stdin 的内容、可按需发 stdout 行与事件。 */
+class FakeChild {
+  writes: string[] = []
+  private out: ((c: Buffer | string) => void)[] = []
+  private exit: ((code: unknown) => void)[] = []
+  private close: ((code: unknown) => void)[] = []
+  private error: ((e: unknown) => void)[] = []
+  stdin = { write: (c: string) => { this.writes.push(c); return true }, end: () => {} }
+  stdout = { on: (_e: 'data', cb: (c: Buffer | string) => void) => { this.out.push(cb) } }
+  stderr = { on: () => {} }
+  on = (e: 'exit' | 'close' | 'error', cb: (arg: unknown) => void) => {
+    if (e === 'exit') this.exit.push(cb)
+    else if (e === 'close') this.close.push(cb)
+    else this.error.push(cb)
   }
-  return { run, calls }
+  kill = () => {}
+  emitLine(s: string): void { for (const cb of this.out) cb(s + '\r\n') }
+  emitClose(code = 0): void { for (const cb of this.close) cb(code) }
+  emitExit(code: number): void { for (const cb of this.exit) cb(code) }
+  emitError(e: unknown): void { for (const cb of this.error) cb(e) }
 }
+
+
 
 describe('renderWriteScript：纯 ASCII 骨架', () => {
   it('输出全部落在 ASCII 范围（/^[\\x00-\\x7F]*$/）', () => {
@@ -127,237 +139,106 @@ describe('buildWritePayload：整份配置是唯一载荷、不改内容', () =>
   })
 })
 
-describe('runWriteScript：stdin 是 secret 的唯一去向', () => {
-  it('secret 在 stdin 里，不在 env / script 里', () => {
-    const { run, calls } = recording()
-    const script = renderWriteScript(plan())
-    runWriteScript(script, CONFIG, PARENT, payload(), run)
-
-    expect(calls).toHaveLength(1)
-    const call = calls[0]!
-    expect(call.stdin).toContain(SECRET)
-    expect(call.script).toBe(script)
-    expect(call.script).not.toContain(SECRET)
-    for (const [k, v] of Object.entries(call.env)) {
-      expect(v, `env ${k} 泄漏了 secret`).not.toContain(SECRET)
-    }
-    // stdin 是「{config, secret}」的 JSON：secret 只出现在 secret 字段
-    const stdin = JSON.parse(call.stdin) as Record<string, unknown>
-    expect(stdin).toEqual({ config: CONFIG_JSON })
-  })
-
-  it('注入的 Runner 只拿到两个路径键（其余 env 由默认 Runner 自己按白名单补）', () => {
-    const { run, calls } = recording()
-    runWriteScript(renderWriteScript(plan()), CONFIG, PARENT, payload(), run, TMP)
-    expect(calls[0]!.env).toEqual(buildDefaultEnv(CONFIG, PARENT, TMP))
-  })
-
-  it('超时与默认值写死成 15000ms', () => {
-    const { run, calls } = recording()
-    runWriteScript(renderWriteScript(plan()), CONFIG, PARENT, payload(), run)
-    expect(calls[0]!.timeoutMs).toBe(15_000)
-  })
-})
-
-describe('runWriteScript：失败统一收敛', () => {
-  const failureCases: [string, Runner][] = [
-    ['Runner 抛错', () => { throw new Error('ENOENT powershell.exe') }],
-    ['Runner 返回 string（与 spawnSync 返回 string 的坑）', (() => 'oops') as unknown as Runner],
-    ['Runner 返回 null', (() => null) as unknown as Runner],
-    ['status 非 0', () => ({ status: 1, stdout: '', stderr: 'boom' })],
-    ['status null（进程被杀/超时）', () => ({ status: null as unknown as number, stdout: '', stderr: '' })],
-    ['stdout 空', () => ({ status: 0, stdout: '', stderr: '' })],
-    ['stdout 非 JSON', () => ({ status: 0, stdout: 'not json at all', stderr: '' })],
-    ['stdout 是 JSON 但不是对象', () => ({ status: 0, stdout: '"done"', stderr: '' })],
-    ['stdout JSON 缺 ok/stage', () => ({ status: 0, stdout: '{"ok":true}', stderr: '' })],
-    ['stdout ok 不是布尔', () => ({ status: 0, stdout: '{"ok":"yes","stage":"done"}', stderr: '' })],
-    ['stdout stage 不在 Stage 集合', () => ({ status: 0, stdout: '{"ok":true,"stage":"nope"}', stderr: '' })],
-    ['stdout ok:false 但缺 problem', () => ({ status: 0, stdout: '{"ok":false,"stage":"probe"}', stderr: '' })],
-    ['stdout ok:false 且 stage 是 done（自相矛盾的另一面）', () => ({ status: 0, stdout: '{"ok":false,"stage":"done","problem":"x"}', stderr: '' })],
-    // status 校验必须独立于「stdout 解析得出解析不出」：这一档有合法结果行，只有 status 拦得住
-    ['status 非 0 但 stdout 是合法成功行', () => ({ status: 1, stdout: '{"ok":true,"stage":"done"}', stderr: '' })],
-    ['status 非 0 但 stdout 是合法失败行', () => ({ status: 2, stdout: '{"ok":false,"stage":"replace","problem":"x"}', stderr: '' })],
-  ]
-
-  for (const [name, impl] of failureCases) {
-    it(`${name} → { ok:false, stage:'probe', problem:'script-failed' }`, () => {
-      const result = runWriteScript(renderWriteScript(plan()), CONFIG, PARENT, payload(), impl)
-      // 不夹带 path/sddlReadback 等半截字段：失败时结果就是要收敛的这一个形状
-      expect(result).toEqual(FAILED)
+describe('runWriteInteractive：命令行与环境里都没有 secret', () => {
+  it('argv 只有固定开关 + 压缩脚本；env 只有白名单 + 路径键', async () => {
+    const child = new FakeChild()
+    const calls: { cmd: string; argv: string[]; opts: Record<string, unknown> }[] = []
+    const p = runWriteInteractive({
+      script: renderWriteScript(plan()), configPath: CONFIG, parentDir: PARENT, tmpPath: TMP,
+      config: CONFIG_JSON, onCheckpoint: () => ({ go: true }),
+      spawnImpl: (cmd, argv, opts) => { calls.push({ cmd, argv, opts }); return child },
+      timeoutMs: 5000,
     })
-  }
-
-  it('原始异常文本不进结果（不把 stderr/PowerShell 报文泄漏给上层）', () => {
-    const result = runWriteScript(renderWriteScript(plan()), CONFIG, PARENT, payload(), () => ({
-      status: 1, stdout: '', stderr: `Access denied to ${CONFIG}`,
-    }))
-    expect(JSON.stringify(result)).not.toContain('Access denied')
-  })
-})
-
-describe('runWriteScript：stdout 噪声只认最后一行', () => {
-  const okJson = '{"ok":true,"stage":"done","path":"C:\\\\x\\\\config.json","sddlReadback":"D:P(A;;0x13019f;;;S-1-5-21-1)"}'
-
-  it('前面有 progress/CLIXML 噪声行、JSON 在最后一行 → 解析最后一行', () => {
-    const stdout = [
-      '#< CLIXML',
-      '<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj S="progress"/></Objs>',
-      'Preparing modules for first use.',
-      'json is not the first line {"ok":false,"stage":"probe"}',
-      okJson,
-    ].join('\r\n')
-    const result = runWriteScript(renderWriteScript(plan()), CONFIG, PARENT, payload(), () => ({ status: 0, stdout, stderr: '' }))
-    expect(result).toEqual({
-      ok: true,
-      stage: 'done',
-      path: 'C:\\x\\config.json',
-      sddlReadback: 'D:P(A;;0x13019f;;;S-1-5-21-1)',
-    })
+    child.emitLine(REUSE_CP)
+    child.emitLine(READY_LINE)
+    child.emitLine(RESULT_PREFIX + '{"ok":true,"stage":"done"}')
+    await expect(p).resolves.toEqual({ ok: true, stage: 'done' })
+    const [call] = calls
+    expect(call!.cmd).toBe(powershellPath())
+    expect(call!.argv.slice(0, 5)).toEqual(['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command'])
+    expect(call!.argv.join('\u0000')).not.toContain(SECRET)
+    expect(call!.argv.join('\u0000')).not.toContain('-File')
+    const env = call!.opts.env as Record<string, string>
+    expect(env).toMatchObject({ QIYU_ACL_FILE: CONFIG, QIYU_ACL_PARENT: PARENT, QIYU_ACL_TMP: TMP })
+    expect(JSON.stringify(env)).not.toContain(SECRET)
+    expect(env.QIYU_APP_SECRET).toBeUndefined()
   })
 
-  it('最后一行后有空白/换行 → 仍解析最后一行', () => {
-    const stdout = `noise\r\n${okJson}\r\n\r\n`
-    const result = runWriteScript(renderWriteScript(plan()), CONFIG, PARENT, payload(), () => ({ status: 0, stdout, stderr: '' }))
-    expect(result.ok).toBe(true)
-    expect(result.stage).toBe('done')
-  })
-
-  it('噪声在前、失败 JSON 在最后 → 原样回传失败记录', () => {
-    const stdout = ['some progress', '{"ok":false,"stage":"create-tmp","problem":"already-exists"}'].join('\n')
-    const result = runWriteScript(renderWriteScript(plan()), CONFIG, PARENT, payload(), () => ({ status: 0, stdout, stderr: '' }))
-    expect(result).toEqual({ ok: false, stage: 'create-tmp', problem: 'already-exists' })
-  })
-
-  it('最后一行是噪声、JSON 在中间 → 不解析中间行，按失败收敛', () => {
-    const stdout = [okJson, 'trailing garbage'].join('\n')
-    const result = runWriteScript(renderWriteScript(plan()), CONFIG, PARENT, payload(), () => ({ status: 0, stdout, stderr: '' }))
-    expect(result).toEqual(FAILED)
-  })
-
-  it('路径/阶段之外的未知字段不透传（结果形状封闭）', () => {
-    const stdout = '{"ok":true,"stage":"done","secret":"leak?"}'
-    const result = runWriteScript(renderWriteScript(plan()), CONFIG, PARENT, payload(), () => ({ status: 0, stdout, stderr: '' }))
-    expect(result).toEqual({ ok: true, stage: 'done' })
-  })
-
-  it('失败记录的 path/sddlReadback 是可选字段，给了就原样回（数据，不是断言）', () => {
-    const stdout = '{"ok":false,"stage":"verify-target","problem":"dacl-mismatch","path":"C:\\\\x\\\\config.json","sddlReadback":"D:PAI(A;;FA;;;SY)"}'
-    const result = runWriteScript(renderWriteScript(plan()), CONFIG, PARENT, payload(), () => ({ status: 0, stdout, stderr: '' }))
-    expect(result).toEqual({
-      ok: false,
-      stage: 'verify-target',
-      problem: 'dacl-mismatch',
-      path: 'C:\\x\\config.json',
-      sddlReadback: 'D:PAI(A;;FA;;;SY)',
-    })
-  })
-
-  it('path/sddlReadback 类型不对 → 按失败收敛（不当半截记录回传）', () => {
-    const stdout = '{"ok":true,"stage":"done","path":42}'
-    const result = runWriteScript(renderWriteScript(plan()), CONFIG, PARENT, payload(), () => ({ status: 0, stdout, stderr: '' }))
-    expect(result).toEqual(FAILED)
-  })
-})
-
-describe('defaultRunner：spawnSync 命令行契约', () => {
-  const mocked = vi.mocked(spawnSync)
-  // 上一个 describe 的「Runner 抛错」不会走 spawnSync，但显式清干净，免得用例次序一变就串味
-  beforeEach(() => mocked.mockReset())
-
-  it('powershell.exe + 五个固定参数；script 以 UTF-16LE base64 进 -EncodedCommand', () => {
-    const script = renderWriteScript(plan())
-    mocked.mockReturnValue({ status: 0, stdout: '{"ok":true,"stage":"done"}', stderr: '' } as never)
-    const result = runWriteScript(script, CONFIG, PARENT, payload())
-
-    expect(result).toEqual({ ok: true, stage: 'done' })
-    expect(mocked).toHaveBeenCalledTimes(1)
-    const [file, argv, opts] = mocked.mock.calls[0]!
-    expect(file).toBe('powershell.exe')
-    // 脚本走临时 .ps1（-EncodedCommand 会超 Windows 命令行上限）；前五个参数固定
-    expect((argv as string[]).slice(0, 5)).toEqual(['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File'])
-    expect((argv as string[])[5]).toMatch(/qiyu-write-.+write\.ps1$/)
-    const o = opts as Record<string, unknown>
-    expect(o).toMatchObject({
-      input: JSON.stringify({ config: CONFIG_JSON }),
-      encoding: 'utf8',
-      timeout: 15_000,
-      windowsHide: true,
-    })
-    // 路径必须真的经 env 传给脚本：漏传就是给空路径动手（父进程环境合并保留 PATH 等）。
-    expect(o.env).toMatchObject({ QIYU_ACL_FILE: CONFIG, QIYU_ACL_PARENT: PARENT })
-  })
-
-  it('secret 不在文件名、argv 或 env 选项里（只经 stdin）', () => {
-    mocked.mockReturnValue({ status: 0, stdout: '{"ok":true,"stage":"done"}', stderr: '' } as never)
-    runWriteScript(renderWriteScript(plan()), CONFIG, PARENT, payload())
-
-    const [file, argv, opts] = mocked.mock.calls[0]!
-    expect(String(file)).not.toContain(SECRET)
-    expect((argv as string[]).join('\u0000')).not.toContain(SECRET)
-    const o = opts as Record<string, unknown>
-    expect(JSON.stringify(o.env ?? {})).not.toContain(SECRET)
-    // env 必须传（否则脚本取不到路径），但只多出两个路径键，secret 只走 stdin
-    expect(Object.keys(o.env as Record<string, string>)).toEqual(
-      expect.arrayContaining(['QIYU_ACL_FILE', 'QIYU_ACL_PARENT']),
-    )
-  })
-
-  it('process.env 里的凭证变量不得进子进程 env（auth login 的 secret 来源之一）', () => {
+  it('process.env 里的凭证变量不得进子进程 env（auth login 的 secret 来源之一）', async () => {
     const saved = process.env.QIYU_APP_SECRET
     process.env.QIYU_APP_SECRET = SECRET
     try {
-      mocked.mockReturnValue({ status: 0, stdout: '{"ok":true,"stage":"done"}', stderr: '' } as never)
-      runWriteScript(renderWriteScript(plan()), CONFIG, PARENT, payload(), undefined, TMP)
-      const [, , opts] = mocked.mock.calls[0]!
-      const env = (opts as Record<string, unknown>).env as Record<string, string>
+      const child = new FakeChild()
+      const calls: Record<string, unknown>[] = []
+      const p = runWriteInteractive({
+        script: renderWriteScript(plan()), configPath: CONFIG, parentDir: PARENT, tmpPath: TMP,
+        config: CONFIG_JSON, onCheckpoint: () => ({ go: true }),
+        spawnImpl: (_c, _a, opts) => { calls.push(opts); return child },
+        timeoutMs: 5000,
+      })
+      child.emitLine(REUSE_CP)
+      child.emitLine(READY_LINE)
+      child.emitLine(RESULT_PREFIX + '{"ok":true,"stage":"done"}')
+      await p
+      const env = calls[0]!.env as Record<string, string>
       expect(env.QIYU_APP_SECRET).toBeUndefined()
       expect(JSON.stringify(env)).not.toContain(SECRET)
-      // 白名单仍然带上 PowerShell 启动所需的系统变量
-      expect(Object.keys(env)).toEqual(expect.arrayContaining(['QIYU_ACL_FILE', 'QIYU_ACL_PARENT']))
     } finally {
       if (saved === undefined) delete process.env.QIYU_APP_SECRET
       else process.env.QIYU_APP_SECRET = saved
     }
   })
 
-  it('spawnSync 的 error（ENOENT/超时不抛，回 error+status null）→ script-failed', () => {
-    mocked.mockReturnValue({
-      status: null, stdout: '', stderr: '', error: new Error('spawnSync powershell.exe ENOENT'),
-    } as never)
-    const result = runWriteScript(renderWriteScript(plan()), CONFIG, PARENT, payload())
-    expect(result).toEqual(FAILED)
-  })
-
-  it('stdout 为 null / 非 string（encoding 契约被打断）→ script-failed', () => {
-    mocked.mockReturnValue({ status: 0, stdout: null, stderr: '' } as never)
-    expect(runWriteScript(renderWriteScript(plan()), CONFIG, PARENT, payload())).toEqual(FAILED)
+  it('脚本经 gzip 压缩进 -Command 文本、能逐字节还原、不落盘', () => {
+    const script = renderWriteScript(plan())
+    const text = commandText(script)
+    // 纯 ASCII；spawn 的 Windows 引号规则只涉及双引号，这里不许出现
+    expect(text).toMatch(/^[\x00-\x7F]*$/)
+    expect(text).not.toContain('"')
+    expect(text).toContain('Invoke-Expression $s')
+    const b64 = /FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(text)![1]!
+    expect(gunzipSync(Buffer.from(b64, 'base64')).toString('utf8')).toBe(script)
+    // 必须落在 Windows 32767 字符命令行上限内（脚本再长也要留余量）
+    expect(text.length).toBeLessThan(30_000)
   })
 })
 
-// ── 交互协议（Task 5）：checkpoint → GO/STOP → READY 之后才允许发送秘密 ──────
-describe('runWriteInteractive：secret 只在 READY 之后进入子进程', () => {
-  class FakeChild {
-    writes: string[] = []
-    private out: ((c: Buffer | string) => void)[] = []
-    private exit: ((code: unknown) => void)[] = []
-    private close: ((code: unknown) => void)[] = []
-    private error: ((e: unknown) => void)[] = []
-    stdin = { write: (c: string) => { this.writes.push(c); return true }, end: () => {} }
-    stdout = { on: (_e: 'data', cb: (c: Buffer | string) => void) => { this.out.push(cb) } }
-    stderr = { on: () => {} }
-    on = (e: 'exit' | 'close' | 'error', cb: (arg: unknown) => void) => {
-      if (e === 'exit') this.exit.push(cb)
-      else if (e === 'close') this.close.push(cb)
-      else this.error.push(cb)
-    }
-    kill = () => {}
-    emitLine(s: string): void { for (const cb of this.out) cb(s + '\r\n') }
-    emitClose(code = 0): void { for (const cb of this.close) cb(code) }
-    emitExit(code: number): void { for (const cb of this.exit) cb(code) }
-    emitError(e: unknown): void { for (const cb of this.error) cb(e) }
-  }
+describe('parseWriteOutput：单行结果的纯解析（最后一行）', () => {
+  const okJson = '{"ok":true,"stage":"done","path":"C:\\\\x\\\\config.json","sddlReadback":"D:P(A;;0x13019f;;;S-1-5-21-1)"}'
+  const okResult = { ok: true, stage: 'done', path: 'C:\\x\\config.json', sddlReadback: 'D:P(A;;0x13019f;;;S-1-5-21-1)' }
+  const cases: [string, string, WriteScriptResult | null][] = [
+    ['stdout 空', '', null],
+    ['stdout 非 JSON', 'not json at all', null],
+    ['stdout 是 JSON 但不是对象', '"done"', null],
+    ['stdout JSON 缺 ok/stage', '{"ok":true}', null],
+    ['stdout ok 不是布尔', '{"ok":"yes","stage":"done"}', null],
+    ['stdout stage 不在 Stage 集合', '{"ok":true,"stage":"nope"}', null],
+    ['ok:false 但缺 problem', '{"ok":false,"stage":"probe"}', null],
+    ['ok:false 且 stage 是 done（自相矛盾的另一面）', '{"ok":false,"stage":"done","problem":"x"}', null],
+    ['ok:false 的 problem 不在封闭集合', '{"ok":false,"stage":"probe","problem":"Access denied to C:\\\\Users"}', null],
+    ['ok:true 带 problem（自相矛盾）', '{"ok":true,"stage":"done","problem":"x"}', null],
+    ['path/sddlReadback 类型不对', '{"ok":true,"stage":"done","path":42}', null],
+    ['tmpLeft 非布尔', '{"ok":false,"stage":"replace","problem":"replace-failed","tmpLeft":"yes"}', null],
+    ['selfSid 形状不是 SID（会被渲染进 hint）', '{"ok":false,"stage":"probe","problem":"parent-writable","selfSid":"S-1\'); rm -rf /"}', null],
+    ['前面有 progress/CLIXML 噪声、JSON 在最后一行', ['#< CLIXML', '<Objs/>', 'noise {"ok":false,"stage":"probe"}', okJson].join('\r\n'), okResult],
+    ['最后一行后有空白/换行', okJson + '\r\n\r\n', okResult],
+    ['噪声在前、失败 JSON 在最后', ['some progress', '{"ok":false,"stage":"create-tmp","problem":"already-exists"}'].join('\n'),
+      { ok: false, stage: 'create-tmp', problem: 'already-exists' }],
+    ['最后一行是噪声、JSON 在中间', [okJson, 'trailing garbage'].join('\n'), null],
+  ]
+  it.each(cases)('%s', (_label, stdout, expected) => {
+    expect(parseWriteOutput(stdout)).toEqual(expected)
+  })
 
-  const CP = CP_PREFIX + JSON.stringify({ stage: 'probe', selfSid: 'S-1-5-21-1' })
+  it('未知字段不透传（结果形状封闭）；tmpLeft 复制', () => {
+    expect(parseWriteOutput('{"ok":true,"stage":"done","secret":"leak?"}')).toEqual({ ok: true, stage: 'done' })
+    expect(parseWriteOutput('QIYU-RESULT ' + JSON.stringify({ ok: false, stage: 'replace', problem: 'replace-failed', tmpLeft: true })))
+      .toMatchObject({ ok: false, stage: 'replace', problem: 'replace-failed', tmpLeft: true })
+  })
+})
+
+describe('runWriteInteractive：secret 只在 READY 之后进入子进程', () => {
+
 
   it('happy path：CP→GO、READY→载荷、RESULT→结果；载荷前没有 secret', async () => {
     const child = new FakeChild()
@@ -370,9 +251,9 @@ describe('runWriteInteractive：secret 只在 READY 之后进入子进程', () =
     })
 
     child.emitLine('noise line')
-    child.emitLine(CP)
+    child.emitLine(REUSE_CP)
     expect(child.writes).toEqual(['GO\n'])
-    expect(decide).toHaveBeenCalledWith({ stage: 'probe', selfSid: 'S-1-5-21-1' })
+    expect(decide).toHaveBeenCalledWith(expect.objectContaining({ stage: 'probe', phase: 'parent', selfSid: USER_SID }))
 
     child.emitLine(READY_LINE)
     expect(child.writes[1]).toBe(JSON.stringify({ config: CONFIG_JSON }) + '\n')
@@ -392,7 +273,7 @@ describe('runWriteInteractive：secret 只在 READY 之后进入子进程', () =
       onCheckpoint: () => ({ go: false, problem: 'parent-writable' }),
       spawnImpl: () => child, timeoutMs: 5000,
     })
-    child.emitLine(CP)
+    child.emitLine(REUSE_CP)
     expect(child.writes).toEqual(['STOP parent-writable\n'])
     child.emitLine(READY_LINE)
     expect(child.writes).toEqual(['STOP parent-writable\n'])
@@ -415,16 +296,107 @@ describe('runWriteInteractive：secret 只在 READY 之后进入子进程', () =
     await expect(runWith(5000, (c) => c.emitLine(RESULT_PREFIX + 'not json'))).resolves.toEqual(FAILED)
   })
 
-  it('checkpoint 出现在载荷之后 → 立即失败（协议被破坏）', async () => {
+  it('checkpoint 出现在载荷之后 → 协议被破坏；载荷已发出，结果未知而不是「未写入」', async () => {
     const child = new FakeChild()
     const p = runWriteInteractive({
       script: renderWriteScript(plan()), configPath: CONFIG, parentDir: PARENT, tmpPath: TMP,
       config: CONFIG_JSON, onCheckpoint: () => ({ go: true }), spawnImpl: () => child, timeoutMs: 5000,
     })
-    child.emitLine(CP)
+    child.emitLine(REUSE_CP)
     child.emitLine(READY_LINE)
-    child.emitLine(CP)
+    child.emitLine(REUSE_CP)
+    await expect(p).resolves.toMatchObject({ ok: false, outcomeUnknown: true })
+  })
+
+  it('没走完 checkpoint 就 READY → 不发载荷（脚本不能跳过判定要 secret）', async () => {
+    const child = new FakeChild()
+    const p = runWriteInteractive({
+      script: renderWriteScript(plan()), configPath: CONFIG, parentDir: PARENT, tmpPath: TMP,
+      config: CONFIG_JSON, onCheckpoint: () => ({ go: true }), spawnImpl: () => child, timeoutMs: 5000,
+    })
+    child.emitLine(READY_LINE)
+    expect(child.writes).toEqual([])
     await expect(p).resolves.toEqual(FAILED)
+  })
+
+  it('parent(created=true) 之后没有 created 相位就 READY → 不发载荷', async () => {
+    const child = new FakeChild()
+    const p = runWriteInteractive({
+      script: renderWriteScript(plan()), configPath: CONFIG, parentDir: PARENT, tmpPath: TMP,
+      config: CONFIG_JSON, onCheckpoint: () => ({ go: true }), spawnImpl: () => child, timeoutMs: 5000,
+    })
+    child.emitLine(CP_PREFIX + JSON.stringify({ stage: 'probe', phase: 'parent', selfSid: USER_SID, created: true, groups: ['S-1-1-0;15'], restricted: [] }))
+    child.emitLine(READY_LINE)
+    expect(child.writes).toEqual(['GO\n'])
+    await expect(p).resolves.toEqual(FAILED)
+  })
+
+  it('checkpoint 形状/次序不合法 → 不发载荷', async () => {
+    const cases: unknown[] = [
+      {}, // 缺 phase
+      { stage: 'probe', phase: 'middle', selfSid: USER_SID, created: false, groups: [], restricted: [] }, // 非法相位
+      { stage: 'probe', phase: 'parent', selfSid: 'tester', created: false, groups: [], restricted: [] }, // selfSid 形状
+      { stage: 'probe', phase: 'parent', selfSid: USER_SID, created: 'yes', groups: [], restricted: [] }, // created 非布尔
+      { stage: 'probe', phase: 'parent', selfSid: USER_SID, created: false, groups: 'x' }, // groups 非数组
+      { stage: 'verify-target', phase: 'parent', selfSid: USER_SID, created: false, groups: [], restricted: [] }, // stage 不是 probe
+    ]
+    for (const cp of cases) {
+      const child = new FakeChild()
+      const p = runWriteInteractive({
+        script: renderWriteScript(plan()), configPath: CONFIG, parentDir: PARENT, tmpPath: TMP,
+        config: CONFIG_JSON, onCheckpoint: () => ({ go: true }), spawnImpl: () => child, timeoutMs: 5000,
+      })
+      child.emitLine(CP_PREFIX + JSON.stringify(cp))
+      expect(child.writes, JSON.stringify(cp)).toEqual([])
+      await expect(p, JSON.stringify(cp)).resolves.toEqual(FAILED)
+    }
+  })
+
+  it('相位重复 / created 夹在中间 → 协议破坏', async () => {
+    const run = (lines: string[]) => {
+      const child = new FakeChild()
+      const p = runWriteInteractive({
+        script: renderWriteScript(plan()), configPath: CONFIG, parentDir: PARENT, tmpPath: TMP,
+        config: CONFIG_JSON, onCheckpoint: () => ({ go: true }), spawnImpl: () => child, timeoutMs: 5000,
+      })
+      for (const l of lines) child.emitLine(l)
+      return p
+    }
+    const cp = (phase: string, created: boolean) => CP_PREFIX + JSON.stringify({
+      stage: 'probe', phase, selfSid: USER_SID, created, groups: ['S-1-1-0;15'], restricted: [],
+    })
+    await expect(run([cp('parent', false), cp('parent', false)])).resolves.toEqual(FAILED)
+    await expect(run([cp('created', true)])).resolves.toEqual(FAILED) // created 前必须有 parent
+  })
+
+  it('没发载荷就报 done（或 write-secret 之后的结果）→ 协议破坏，不采信', async () => {
+    const run = (result: unknown) => {
+      const child = new FakeChild()
+      const p = runWriteInteractive({
+        script: renderWriteScript(plan()), configPath: CONFIG, parentDir: PARENT, tmpPath: TMP,
+        config: CONFIG_JSON, onCheckpoint: () => ({ go: true }), spawnImpl: () => child, timeoutMs: 5000,
+      })
+      child.emitLine(RESULT_PREFIX + JSON.stringify(result))
+      return p
+    }
+    await expect(run({ ok: true, stage: 'done' })).resolves.toEqual(FAILED)
+    await expect(run({ ok: false, stage: 'verify-target', problem: 'target-sddl-mismatch' })).resolves.toEqual(FAILED)
+    // 载荷之前的阶段仍然采信（脚本在判定前后就能失败）
+    await expect(run({ ok: false, stage: 'create-tmp', problem: 'already-exists' }))
+      .resolves.toEqual({ ok: false, stage: 'create-tmp', problem: 'already-exists' })
+  })
+
+  it('结果 problem 只认封闭集合：任意文本（如外部报文）不得经结果行回传给上层', async () => {
+    const pass = (stdout: string): WriteScriptResult | null => parseWriteOutput(`QIYU-RESULT ${stdout}`)
+    // 英文散文 / 路径 / 伪造的分隔符：都不是合法码 → script-failed
+    expect(pass(JSON.stringify({ ok: false, stage: 'probe', problem: 'Access denied to C:\\Users' }))).toBeNull()
+    // ok:true 带 problem 是自相矛盾的结果行
+    expect(pass(JSON.stringify({ ok: true, stage: 'done', problem: 'x' }))).toBeNull()
+    // selfSid 形状不是 SID → 不采信（它会被渲染进 hint）
+    expect(pass(JSON.stringify({ ok: false, stage: 'probe', problem: 'parent-writable', selfSid: "S-1'); rm -rf /" }))).toBeNull()
+    // 合法码照常通过
+    expect(pass(JSON.stringify({ ok: false, stage: 'probe', problem: 'parent-open-failed', selfSid: USER_SID })))
+      .toMatchObject({ ok: false, problem: 'parent-open-failed', selfSid: USER_SID })
   })
 })
 
@@ -446,27 +418,27 @@ describe('judgeCheckpoint / writeConfigFileWin32', () => {
   })
 
   it('复用档全绿 → GO；宽松父目录 → parent-writable', () => {
-    expect(judgeCheckpoint({ stage: 'probe', phase: 'parent', selfSid: USER_SID, groups: ['S-1-1-0;15'], created: false, identityMatch: true, reparse: false, qiyu: aclJson(), parent: parentAcl() }))
+    expect(judgeCheckpoint({ stage: 'probe', phase: 'parent', selfSid: USER_SID, groups: ['S-1-1-0;15'], restricted: [], created: false, identityMatch: true, reparse: false, qiyu: aclJson(), parent: parentAcl() }))
       .toEqual({ go: true })
     const looseParent = JSON.stringify({
       sddl: 'D:AI', daclProtected: false, ownerSid: USER_SID,
       aces: [{ type: 'Allow', cls: 'System.Security.AccessControl.FileSystemAccessRule', sid: 'S-1-1-0', mask: 0x2, inheritOnly: false }],
     })
-    expect(judgeCheckpoint({ stage: 'probe', phase: 'parent', selfSid: USER_SID, groups: ['S-1-1-0;15'], created: false, identityMatch: true, reparse: false, qiyu: aclJson(), parent: looseParent }))
+    expect(judgeCheckpoint({ stage: 'probe', phase: 'parent', selfSid: USER_SID, groups: ['S-1-1-0;15'], restricted: [], created: false, identityMatch: true, reparse: false, qiyu: aclJson(), parent: looseParent }))
       .toEqual({ go: false, problem: 'parent-writable' })
   })
 
   it('身份不符 / 重解析点 / 目录配方不合规 → 各自 STOP', () => {
-    expect(judgeCheckpoint({ stage: 'probe', phase: 'created', selfSid: USER_SID, groups: ['S-1-1-0;15'], created: true, identityMatch: false, reparse: false, qiyu: aclJson(), parent: parentAcl() }))
+    expect(judgeCheckpoint({ stage: 'probe', phase: 'created', selfSid: USER_SID, groups: ['S-1-1-0;15'], restricted: [], created: true, identityMatch: false, reparse: false, qiyu: aclJson(), parent: parentAcl() }))
       .toEqual({ go: false, problem: 'dir-identity-mismatch' })
-    expect(judgeCheckpoint({ stage: 'probe', phase: 'created', selfSid: USER_SID, groups: ['S-1-1-0;15'], created: true, identityMatch: true, reparse: true, qiyu: aclJson(), parent: parentAcl() }))
+    expect(judgeCheckpoint({ stage: 'probe', phase: 'created', selfSid: USER_SID, groups: ['S-1-1-0;15'], restricted: [], created: true, identityMatch: true, reparse: true, qiyu: aclJson(), parent: parentAcl() }))
       .toEqual({ go: false, problem: 'dir-is-reparse' })
-    expect(judgeCheckpoint({ stage: 'probe', phase: 'created', selfSid: USER_SID, groups: ['S-1-1-0;15'], created: true, identityMatch: true, reparse: false, qiyu: aclJson({ daclProtected: false }), parent: parentAcl() }))
+    expect(judgeCheckpoint({ stage: 'probe', phase: 'created', selfSid: USER_SID, groups: ['S-1-1-0;15'], restricted: [], created: true, identityMatch: true, reparse: false, qiyu: aclJson({ daclProtected: false }), parent: parentAcl() }))
       .toEqual({ go: false, problem: 'dacl-inherited' })
   })
 
   it('首次登录：parent 阶段 created=true 时不要求身份（目录尚不存在）', () => {
-    expect(judgeCheckpoint({ stage: 'probe', phase: 'parent', selfSid: USER_SID, groups: ['S-1-1-0;15'], created: true, parent: parentAcl() }))
+    expect(judgeCheckpoint({ stage: 'probe', phase: 'parent', selfSid: USER_SID, groups: ['S-1-1-0;15'], restricted: [], created: true, parent: parentAcl() }))
       .toEqual({ go: true })
   })
 
@@ -486,9 +458,10 @@ describe('judgeCheckpoint / writeConfigFileWin32', () => {
 describe('⓪ 缺失的上级目录（~/.config）', () => {
   it('先尝试打开，缺失时用目录配方创建再重新绑定（顺序钉住）', () => {
     const script = renderWriteScript(plan())
-    const openAt = script.indexOf('OpenDir($up')
+    // 按整行定位：'OpenDir($up' 是 'OpenDir($up2' 的前缀，子串搜索会锚到错误的行
+    const openAt = script.indexOf('$ph = [QiyuWrite]::OpenDir($up, [ref]$err)')
     const createAt = script.indexOf('CreateDir($up')
-    const reopenAt = script.indexOf('OpenDir($up', openAt + 1)
+    const reopenAt = script.indexOf('$ph = [QiyuWrite]::OpenDir($up, [ref]$err)', openAt + 1)
     expect(openAt).toBeGreaterThan(-1)
     expect(createAt).toBeGreaterThan(openAt)
     expect(reopenAt).toBeGreaterThan(createAt)
@@ -511,7 +484,7 @@ describe('judgeCheckpoint：created 阶段不需要 parent', () => {
     const FA = 0x1f01ff
     return {
       stage: 'probe', phase: 'created', selfSid: USER_SID,
-      groups: ['S-1-1-0;15'], created: true,
+      groups: ['S-1-1-0;15'], restricted: [], created: true,
       identityMatch: true, reparse: false,
       qiyu: JSON.stringify({
         sddl: 'D:PAI', daclProtected: true, ownerSid: USER_SID,
@@ -538,13 +511,15 @@ describe('Codex 65 写序修复', () => {
     expect(script).not.toContain('0x12019f')
   })
 
-  it('回读带 AI 时先规范化再比（verify-tmp 与 verify-target 两处）', () => {
+  it('配方按结构化比较（属主相等 + DACL 文本相等），不做整串 Contains', () => {
     const script = renderWriteScript(plan())
-    const NORM = String.raw`-replace ":PAI\(", ":P("`
-    const normCount = script.split(NORM).length - 1
-    expect(normCount).toBe(2)
-    // 规范化必须发生在比较之前
-    expect(script.indexOf(NORM)).toBeLessThan(script.indexOf('$daclOk = $rbTmp.Contains($fileDacl)'))
+    // 整串 Contains 会放过「多一条名单外 ACE」；字符串裁剪 O:/D: 也挡不住组段。
+    expect(script).not.toContain('.Contains($fileDacl)')
+    expect(script).not.toMatch(/StartsWith\("O:/)
+    expect(script).toContain('RecipeProblem($h, $fileSddl)')
+    expect(script).toContain('RecipeProblem($fh, $fileSddl)')
+    // AI 标志只在 DACL 文本的规范化里剔除（保留其余控制位与 ACE 列表）
+    expect(script).toContain('Replace("AI", "")')
   })
 
   it('注释行不得直接跟在续行符之后（反引号会吞注释，续行后语句被消除）', () => {
@@ -561,19 +536,23 @@ describe('Codex 65 写序修复', () => {
     const script = renderWriteScript(plan())
     expect(script).toContain('$createdTmp = $false')
     expect(script).toContain('$createdTmp = $true')
-    expect(script).toContain('if ($createdTmp -and $result.stage -ne "done"')
+    expect(script).toContain('if ($createdTmp -and $result.stage -cne "done")')
   })
 
   it('失败收尾会尝试删除含 secret 的 tmp 并报告残留', () => {
     const script = renderWriteScript(plan())
-    expect(script).toContain('if ($createdTmp -and $result.stage -ne "done" -and [System.IO.File]::Exists($tmp))')
     expect(script).toContain('[System.IO.File]::Delete($tmp)')
-    expect(script).toContain('$result.tmpLeft = [System.IO.File]::Exists($tmp)')
+    expect(script).toContain('$result.tmpLeft = if ($del) { [System.IO.File]::Exists($tmp) } else { $true }')
+    // 删除前必须按 qiyu 句柄相对打开、比对身份：祖先被换时绝对路径会指向别人的同名文件
+    const delAt = script.indexOf('[System.IO.File]::Delete($tmp)')
+    const bindAt = script.lastIndexOf('OpenChildFile($qi, (Split-Path -Leaf $tmp)', delAt)
+    expect(bindAt).toBeGreaterThan(-1)
+    expect(bindAt).toBeLessThan(delAt)
   })
 
   it('关键操作顺序：绑定父目录 → 受限创建 → 同一句柄写入 → 关闭 → 换名', () => {
     const script = renderWriteScript(plan())
-    const order = ['OpenDir($up', 'CreateRestricted($tmp', 'WriteAll($h', 'CloseHandle($h)', 'MoveFileExW($tmp, $file']
+    const order = ['$ph = [QiyuWrite]::OpenDir($up', 'CreateRestricted($tmp', 'WriteAll($h', 'CloseHandle($h)', 'MoveFileExW($tmp, $file']
     const idx = order.map((op) => script.indexOf(op))
     for (let i = 0; i < idx.length; i++) {
       expect(idx[i], `${order[i]} 应在脚本里`).toBeGreaterThan(-1)
@@ -594,19 +573,14 @@ describe('Codex 65 写序修复', () => {
 })
 
 
-describe('Codex 复查：tmpLeft 必须经结果解析器（真实交互通道）', () => {
-  const runner = (stdout: string) => () => ({ status: 0, stdout, stderr: '' })
+describe('Codex 复查：tmpLeft 必须经结果解析器', () => {
   it('结果行里的 tmpLeft 被复制，而不是在 coerceResult 丢弃', () => {
-    const out = runWriteScript(renderWriteScript(plan()), CONFIG, PARENT, payload(), runner(
-      'QIYU-RESULT ' + JSON.stringify({ ok: false, stage: 'replace', problem: 'replace-failed', tmpLeft: true }),
-    ), TMP)
+    const out = parseWriteOutput('QIYU-RESULT ' + JSON.stringify({ ok: false, stage: 'replace', problem: 'replace-failed', tmpLeft: true }))
     expect(out).toMatchObject({ ok: false, stage: 'replace', problem: 'replace-failed', tmpLeft: true })
   })
-  it('tmpLeft 非布尔 → 结果形状不合法（script-failed）', () => {
-    const out = runWriteScript(renderWriteScript(plan()), CONFIG, PARENT, payload(), runner(
-      'QIYU-RESULT ' + JSON.stringify({ ok: false, stage: 'replace', problem: 'replace-failed', tmpLeft: 'yes' }),
-    ), TMP)
-    expect(out).toMatchObject({ ok: false, problem: 'script-failed' })
+  it('tmpLeft 非布尔 → 结果形状不合法（解析失败）', () => {
+    const out = parseWriteOutput('QIYU-RESULT ' + JSON.stringify({ ok: false, stage: 'replace', problem: 'replace-failed', tmpLeft: 'yes' }))
+    expect(out).toBeNull()
   })
 })
 
@@ -630,7 +604,7 @@ describe('CodeRabbit 17：写序安全面修复', () => {
     const script = renderWriteScript(plan())
     expect(script).toContain('OpenFile($file')
     expect(script).toContain('target-identity-mismatch')
-    expect(script).toContain('SddlFromHandle($fh)')
+    expect(script).toContain('RecipeProblem($fh, $fileSddl)')
     expect(script).not.toContain('(Get-Acl -LiteralPath $file)')
   })
 
@@ -641,17 +615,14 @@ describe('CodeRabbit 17：写序安全面修复', () => {
     expect(resetAt).toBeGreaterThan(moveAt)
   })
 
-  it('同步通道把载荷当回复读到时，problem 是固定码而不是回声（secret 不得进错误文本）', () => {
-    const out = runWriteScript(renderWriteScript(plan()), CONFIG, PARENT, payload(), () => ({
-      status: 0,
-      stdout: `${'QIYU-CP'} {}\r\n` + 'QIYU-RESULT ' + JSON.stringify({ ok: false, stage: 'probe', problem: 'unexpected-reply' }),
-      stderr: '',
-    }), TMP)
-    // 脚本侧固定码：回声路径已被固定码取代（脚本断言）
+  it('脚本对意料之外的回复只报固定码，不回显回复内容（secret 不得进错误文本）', () => {
+    // 脚本侧固定码：回声路径已被固定码取代（三条 ReadCtl 判定分支都只给 unexpected-reply）
     const script = renderWriteScript(plan())
-    expect(script).toContain('unexpected-reply')
+    const fixed = script.split('"unexpected-reply"').length - 1
+    expect(fixed).toBe(3)
     expect(script).toContain('$reply.Substring(5)')
-    expect(out.ok).toBe(false)
+    // 且不把 $reply 本身写进结果（只取其 STOP 后缀或固定码）
+    expect(script).not.toMatch(/\$result\.problem = \$r(e|el|eply)/)
   })
 
   it('载荷发出后子进程关闭 stdin 出错 → 结果未知（不能说未写入）', async () => {
@@ -660,7 +631,7 @@ describe('CodeRabbit 17：写序安全面修复', () => {
       script: renderWriteScript(plan()), configPath: CONFIG, parentDir: PARENT, tmpPath: TMP,
       config: CONFIG_JSON, onCheckpoint: () => ({ go: true }), spawnImpl: () => c as never, timeoutMs: 100,
     })
-    c.emitLine('QIYU-CP {}')
+    c.emitLine(REUSE_CP)
     c.emitLine('QIYU-READY')
     c.emitStdinError()
     await expect(p).resolves.toMatchObject({ ok: false, outcomeUnknown: true, stage: 'write-secret' })
@@ -677,7 +648,7 @@ describe('CodeRabbit 17：写序安全面修复', () => {
       drive(c)
       return p
     }
-    await expect(run((c) => { c.emitLine('QIYU-CP {}'); c.emitLine('QIYU-READY'); c.emitClose(1) }))
+    await expect(run((c) => { c.emitLine(REUSE_CP); c.emitLine('QIYU-READY'); c.emitClose(1) }))
       .resolves.toMatchObject({ outcomeUnknown: true })
     const pre = await run((c) => c.emitClose(1))
     expect(pre).toMatchObject({ ok: false, stage: 'probe' })
@@ -727,14 +698,14 @@ describe('Codex CR17 复查：祖先语境 / 结果未知 / 目标被替换', ()
   it('HOME 的 null DACL → ancestor-dacl-missing（不是未加前缀的 dacl-missing）', () => {
     expect(judgeCheckpoint({
       stage: 'probe', phase: 'parent', selfSid: USER_SID,
-      groups: ['S-1-1-0;15'], created: true, home: nullDacl(), parent: goodParent(),
+      groups: ['S-1-1-0;15'], restricted: [], created: true, home: nullDacl(), parent: goodParent(),
     })).toEqual({ go: false, problem: 'ancestor-dacl-missing' })
   })
 
   it('父目录的 null DACL → parent-dacl-missing', () => {
     expect(judgeCheckpoint({
       stage: 'probe', phase: 'parent', selfSid: USER_SID,
-      groups: ['S-1-1-0;15'], created: true, parent: nullDacl(),
+      groups: ['S-1-1-0;15'], restricted: [], created: true, parent: nullDacl(),
     })).toEqual({ go: false, problem: 'parent-dacl-missing' })
   })
 
@@ -753,7 +724,7 @@ describe('Codex CR17 复查：祖先语境 / 结果未知 / 目标被替换', ()
       script: renderWriteScript(plan()), configPath: CONFIG, parentDir: PARENT, tmpPath: TMP,
       config: CONFIG_JSON, onCheckpoint: () => ({ go: true }), spawnImpl: () => c as never, timeoutMs: 5000,
     })
-    c.emitLine('QIYU-CP {}')
+    c.emitLine(REUSE_CP)
     c.emitLine('QIYU-READY')
     c.emitLine('QIYU-RESULT {broken')
     await expect(p).resolves.toMatchObject({ outcomeUnknown: true })
@@ -801,7 +772,7 @@ describe('Codex 第三轮复查：祖先 checkpoint 与会话组', () => {
       sddl: 'D:AI', daclProtected: false, ownerSid: USER_SID,
       aces: [{ type: 'Allow', cls: 'System.Security.AccessControl.FileSystemAccessRule', sid: 'S-1-1-0', mask: 0x2, inheritOnly: false }],
     })
-    expect(judgeCheckpoint({ stage: 'probe', phase: 'ancestor', selfSid: USER_SID, groups: ['S-1-1-0;15'], created: false, home: loose }))
+    expect(judgeCheckpoint({ stage: 'probe', phase: 'ancestor', selfSid: USER_SID, groups: ['S-1-1-0;15'], restricted: [], created: false, home: loose }))
       .toEqual({ go: false, problem: 'ancestor-writable' })
   })
 
@@ -810,18 +781,18 @@ describe('Codex 第三轮复查：祖先 checkpoint 与会话组', () => {
       stage: 'probe', phase: 'created', selfSid: USER_SID,
       created: true,
       identityMatch: true, reparse: false, qiyu: dirWithUsersDeny(),
-      groups: [`${USERS};15`],
+      groups: [`${USERS};15`], restricted: [],
     }
     expect(judgeCheckpoint(cp as never)).toEqual({ go: false, problem: 'dir-recipe-mismatch' })
     // 空组不再等价「没有组」：判定不了（组 deny 会被静默放行）
-    const noGroups = { ...cp, groups: [] }
+    const noGroups = { ...cp, groups: [], restricted: [] }
     expect(judgeCheckpoint(noGroups as never)).toEqual({ go: false, problem: 'groups-unparsable' })
   })
 
   it('组列表形状不对 → groups-unparsable（不能当「没有组」放行）', () => {
     expect(judgeCheckpoint({
       stage: 'probe', phase: 'ancestor', selfSid: USER_SID, created: false, home: goodHome(),
-      groups: ['not-a-pair'] as never,
+      groups: ['not-a-pair'], restricted: [] as never,
     })).toEqual({ go: false, problem: 'groups-unparsable' })
   })
 
@@ -832,7 +803,7 @@ describe('Codex 第三轮复查：祖先 checkpoint 与会话组', () => {
   })
 
   it('可复用的材料齐全时 ancestor 阶段放行', () => {
-    expect(judgeCheckpoint({ stage: 'probe', phase: 'ancestor', selfSid: USER_SID, groups: ['S-1-1-0;15'], created: false, home: goodHome() }))
+    expect(judgeCheckpoint({ stage: 'probe', phase: 'ancestor', selfSid: USER_SID, groups: ['S-1-1-0;15'], restricted: [], created: false, home: goodHome() }))
       .toEqual({ go: true })
   })
 })
@@ -844,7 +815,7 @@ describe('Codex 第四轮：组列表形状必须严格', () => {
     aces: [{ type: 'Allow', cls: 'System.Security.AccessControl.FileSystemAccessRule', sid: USER_SID, mask: 0x1f01ff, inheritOnly: false }],
   })
   const base = (groups: unknown) => ({
-    stage: 'probe', phase: 'ancestor', selfSid: USER_SID, created: false, home: goodHome(), groups,
+    stage: 'probe', phase: 'ancestor', selfSid: USER_SID, created: false, home: goodHome(), groups, restricted: [],
   })
   it.each([
     ['缺组字段', undefined],
@@ -867,13 +838,13 @@ describe('Codex 第五轮：SID 形状', () => {
   it('组 SID 不是合法 SID → groups-unparsable', () => {
     expect(judgeCheckpoint({
       stage: 'probe', phase: 'ancestor', selfSid: USER_SID, created: false, home: goodHome(),
-      groups: ['not-a-sid;15'],
+      groups: ['not-a-sid;15'], restricted: [],
     })).toEqual({ go: false, problem: 'groups-unparsable' })
   })
   it('selfSid 形状不对 → selfsid-unparsable', () => {
     expect(judgeCheckpoint({
       stage: 'probe', phase: 'ancestor', selfSid: 'tester', created: false, home: goodHome(),
-      groups: ['S-1-1-0;15'],
+      groups: ['S-1-1-0;15'], restricted: [],
     })).toEqual({ go: false, problem: 'selfsid-unparsable' })
   })
 })
@@ -888,9 +859,57 @@ describe('CR 第三轮：tmp 绑定与逐字节比较', () => {
     expect(relAt).toBeGreaterThan(createAt)
   })
 
-  it('写后读回用 -cne（PowerShell 比较不区分大小写，内容比较必须区分）', () => {
+  it('写后读回比较原始字节（Base64）+ -cne：UTF-8 文本往返会吞掉「字节不同、文本相同」', () => {
     const script = renderWriteScript(plan())
-    expect(script).toContain('$back -cne [string]$payload.config')
-    expect(script).not.toContain('$back -ne [string]$payload.config')
+    expect(script).toContain('ReadAllBytes($h)')
+    expect(script).toContain('[Convert]::ToBase64String($back)')
+    expect(script).toContain(') -cne ([Convert]::ToBase64String($bytes))')
+    expect(script).not.toContain('[QiyuWrite]::ReadAll($h)')
+  })
+})
+
+describe('Codex 复查：写序拒绝的文案与修法（同一事实不两种说法）', () => {
+  const rejects = ['dir-is-reparse', 'ancestor-is-reparse', 'target-is-reparse', 'dir-identity-mismatch',
+    'ancestor-identity-mismatch', 'ancestor-identity-failed', 'identity-failed', 'tmp-identity-mismatch',
+    'parent-unparsable', 'ancestor-unparsable', 'dir-unparsable', 'groups-unparsable', 'missing-selfsid',
+    'selfsid-unparsable', 'token-groups-failed', 'restricted-token', 'restricted-unparsable',
+    'parent-acl-changed', 'qiyu-acl-changed', 'unexpected-reply', 'no-decision', 'missing-paths']
+  it.each(rejects)('%s 有成因文案与可执行修法（不再落到「盘符可用」兜底）', (p) => {
+    const r = describeWriteRejection(p)
+    expect(r).toBeDefined()
+    expect(r!.what.length).toBeGreaterThan(4)
+    expect(r!.fix.length).toBeGreaterThan(4)
+    // 修法不得是「重建 DACL」——这些成因不是 ACL 不合规，给 icacls 是修错对象
+    expect(r!.fix).not.toContain('SetAccessRuleProtection')
+    expect(r!.fix).not.toContain('icacls')
+  })
+
+  it('不是写序拒绝的成因 → undefined（调用方走 ACL 文案或兜底）', () => {
+    expect(describeWriteRejection('parent-writable')).toBeUndefined()
+    expect(describeWriteRejection('target-sddl-mismatch')).toBeUndefined()
+  })
+})
+
+describe('Codex 复查：受限令牌与读面同口径', () => {
+  const goodHome = (): string => JSON.stringify({
+    sddl: 'D:AI', daclProtected: false, ownerSid: USER_SID,
+    aces: [{ type: 'Allow', cls: 'System.Security.AccessControl.FileSystemAccessRule', sid: USER_SID, mask: 0x1f01ff, inheritOnly: false }],
+  })
+  const base = (over: Record<string, unknown> = {}) => ({
+    stage: 'probe', phase: 'ancestor', selfSid: USER_SID, created: false, home: goodHome(),
+    groups: ['S-1-1-0;15'], restricted: [], ...over,
+  })
+  it('restricting SID 非空 → restricted-token（与读面一致，不按组冒充完整令牌）', () => {
+    expect(judgeCheckpoint(base({ restricted: ['S-1-16-12288'] }) as never)).toEqual({ go: false, problem: 'restricted-token' })
+  })
+  it('checkpoint 没带 restricted 字段 → restricted-unparsable（缺失不等于「已确认为空」）', () => {
+    const cp = base() as Record<string, unknown>
+    delete cp.restricted
+    expect(judgeCheckpoint(cp as never)).toEqual({ go: false, problem: 'restricted-unparsable' })
+  })
+  it('脚本采集受限列表并在三个 checkpoint 里都带上', () => {
+    const script = renderWriteScript(plan())
+    expect(script).toContain('[QiyuWrite]::RestrictedList()')
+    expect(script.split('restricted = $usrRestricted').length - 1).toBe(3)
   })
 })

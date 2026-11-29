@@ -20,3 +20,18 @@ export function pickSafeEnv(source: NodeJS.ProcessEnv = process.env): Record<str
   }
   return out
 }
+
+/**
+ * PowerShell 可执行文件的**绝对路径**（读面 probe 与写序脚本共用）。
+ *
+ * ⚠️ 裸 `powershell.exe` 交给 CreateProcess 的搜索顺序是「应用目录 → 当前目录 →
+ * 系统目录 …」：工作目录里投放一个同名程序就会以当前用户身份被执行。
+ * 只有 SystemRoot/windir 都缺失（非 Windows 或异常环境）才回退裸名。
+ */
+export function powershellPath(source: NodeJS.ProcessEnv = process.env): string {
+  const root = source.SystemRoot ?? source.windir
+  if (typeof root === 'string' && root !== '') {
+    return `${root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`
+  }
+  return 'powershell.exe'
+}

@@ -15,7 +15,7 @@ import { readFileSync, writeFileSync, lstatSync, statSync, existsSync, mkdirSync
 import { homedir } from 'node:os'
 import { join, dirname, isAbsolute, win32 } from 'node:path'
 import { shellArg } from './shell.js'
-import { checkWinAcl, describeAclProblem, type AclProblem } from './win-acl.js'
+import { checkWinAcl, describeAclProblem, isWellFormedSid, type AclProblem } from './win-acl.js'
 import { writeConfigFileWin32 } from './win-acl-write.js'
 
 /** 顶层已知键 —— 未知键 fail-closed（spec §3.3）。 */
@@ -202,7 +202,11 @@ export type PermReason = 'file' | 'dir' | 'unreadable' | 'dir-unreadable' | 'acl
  * 显式/继承授权都删不掉，跑了也修不好；它也改不了属主。这里用 PowerShell 新建一个
  * 受保护、单 ACE、属主=当前用户的 ACL 整体写回，才真正满足契约。
  *
- * ⚠️ 片段本身在 **PowerShell** 里执行（`$` 变量在外面被展开会坏），单引号字符串按 PS 规则转义。
+ * ⚠️ 片段本身在 **PowerShell** 里执行（`$` 变量在外面被展开会坏）。
+ * ⚠️ 路径**不做单引号转义**：PowerShell 5 把 U+2018/U+2019（智能引号）也当作字符串
+ * 定界符，`'` 的转义规则挡不住它们——HOME 里出现一个弯引号就能让 hint 在用户机器上
+ * 变成另一条命令。路径一律以 UTF-8 Base64 嵌入，命令里解码；SID 只接受
+ * `S-\d+(-\d+)+` 形状（`isWellFormedSid`），否则不给命令。
  */
 export function aclFixCommand(
   configPath: string, dir: string,
@@ -218,10 +222,11 @@ export function aclFixCommand(
     ? win32.dirname(win32.dirname(dir))
     : onParent ? (acl?.parentIsDir === true ? dir : win32.dirname(dir))
       : onDir ? dir : configPath
-  const ps = (v: string): string => `'${v.replace(/'/g, "''")}'`
-  if (acl?.selfSid === undefined) {
+  // 路径经 Base64 注入：不需要任何引号规则，也就不存在「哪种引号被 PS 当成定界符」的问题。
+  const b64 = (v: string): string => Buffer.from(v, 'utf8').toString('base64')
+  if (acl?.selfSid === undefined || !isWellFormedSid(acl.selfSid)) {
     return `用「属性 → 安全 → 高级」把 ${target} 的 DACL 重建为只授当前账户（受保护、断开继承）——`
-      + `判定拿不到当前用户 SID，不给出可能半途失败的命令`
+      + `判定拿不到可信的当前用户 SID，不给出可能半途失败的命令`
   }
   const isDir = onAncestor || onParent || onDir
   const aclType = isDir ? 'DirectorySecurity' : 'FileSecurity'
@@ -229,8 +234,8 @@ export function aclFixCommand(
     ? `New-Object System.Security.AccessControl.FileSystemAccessRule($aclSid,'FullControl','ContainerInherit, ObjectInherit','None','Allow')`
     : `New-Object System.Security.AccessControl.FileSystemAccessRule($aclSid,'FullControl','Allow')`
   let cmd = '在 PowerShell 中执行（若提示权限不足，改用管理员 PowerShell）：'
-    + `$aclPath=${ps(target)}; `
-    + `$aclSid=New-Object System.Security.Principal.SecurityIdentifier(${ps(acl.selfSid)}); `
+    + `$aclPath=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(target)}')); `
+    + `$aclSid=New-Object System.Security.Principal.SecurityIdentifier('${acl.selfSid}'); `
     + `$aclObj=New-Object System.Security.AccessControl.${aclType}; `
     + '$aclObj.SetAccessRuleProtection($true,$false); '
     + `$aclObj.AddAccessRule((${rule})); `
@@ -238,7 +243,7 @@ export function aclFixCommand(
   // 改属主需要额外权限（SeRestorePrivilege）；只有 WRITE_DAC 的普通账户只能重建 DACL——
   // 把它拆成独立一步，别让整条修复命令因 SetOwner 失败而全废。
   if (acl.problem === 'untrusted-owner' || acl.problem === 'parent-untrusted-owner' || acl.problem === 'ancestor-untrusted-owner') {
-    cmd += `；随后修属主（需管理员）：icacls ${ps(target)} /setowner "${'*' + acl.selfSid}"`
+    cmd += `；随后修属主（需管理员）：icacls $aclPath /setowner "*${acl.selfSid}"`
   }
   return cmd
 }
