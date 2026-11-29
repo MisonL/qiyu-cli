@@ -32,24 +32,63 @@ function setPrivateAcl(paths: string[], withInherit: boolean): void {
 }
 
 /** 读某个路径的 ACL 事实（独立于产品代码的断言通道）。 */
-function aclFacts(path: string): { owner: string; protected: boolean; aces: number; self: string; aclOwner: boolean } {
+function aclFacts(path: string): {
+  owner: string; protected: boolean; aces: number; self: string; aclOwner: boolean
+  aceSid: string; aceMask: number; aceType: string
+} {
   const ps = [
     "$ErrorActionPreference='Stop'",
     `$a=Get-Acl -LiteralPath '${path.replace(/'/g, "''")}'`,
     '$sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
-    '[ordered]@{ owner=$a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; protected=$a.AreAccessRulesProtected; aces=@($a.Access).Count; self=$sid }'
+    '$x=@($a.Access)',
+    '$aceSid=""; $aceMask=-1; $aceType=""',
+    'if ($x.Count -gt 0) {',
+    '  $aceSid=$x[0].IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value',
+    '  $aceMask=[int]$x[0].FileSystemRights',
+    '  $aceType=[string]$x[0].AccessControlType',
+    '}',
+    '[ordered]@{ owner=$a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;'
+      + ' protected=$a.AreAccessRulesProtected; aces=$x.Count; self=$sid;'
+      + ' aceSid=$aceSid; aceMask=$aceMask; aceType=$aceType }'
       + ' | ConvertTo-Json -Compress',
   ].join('; ')
   const raw = execFileSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 20_000, encoding: 'utf8' })
-  const o = JSON.parse(raw) as { owner: string; protected: boolean; aces: number; self: string }
-  return { owner: o.owner, protected: o.protected, aces: o.aces, self: o.self, aclOwner: o.owner === o.self }
+  const o = JSON.parse(raw) as {
+    owner: string; protected: boolean; aces: number; self: string
+    aceSid: string; aceMask: number; aceType: string
+  }
+  return {
+    ...o,
+    aclOwner: o.owner === o.self,
+  }
 }
 
 describe.runIf(IS_WIN)('写序脚本在真实 PowerShell 上端到端', () => {
   const roots: string[] = []
+  const restores: Array<() => void> = []
   afterEach(() => {
+    for (const r of restores.splice(0)) r()
     for (const r of roots.splice(0)) { try { rmSync(r, { recursive: true, force: true }) } catch { /* 忽略 */ } }
   })
+
+  /**
+   * 子进程的 %TEMP% 也必须是私有的：脚本在 Add-Type 之前先判定它（temp-insecure），
+   * 而 CI 的 TEMP 与开发机的 TEMP 都可能对额外主体可写。这里换成夹具目录并恢复。
+   */
+  function privateTemp(): void {
+    const dir = mkdtempSync(join(tmpdir(), 'qiyu-e2e-temp-'))
+    roots.push(dir)
+    setPrivateAcl([dir], true)
+    const saved = { TEMP: process.env.TEMP, TMP: process.env.TMP }
+    process.env.TEMP = dir
+    process.env.TMP = dir
+    restores.push(() => {
+      if (saved.TEMP === undefined) delete process.env.TEMP
+      else process.env.TEMP = saved.TEMP
+      if (saved.TMP === undefined) delete process.env.TMP
+      else process.env.TMP = saved.TMP
+    })
+  }
 
   /** 搭一套「复用档」目录：.config 与 qiyu 都是受保护、单 ACE 的私有目录。 */
   function fixture(): { cfg: string; parent: string; tmp: string } {
@@ -65,8 +104,9 @@ describe.runIf(IS_WIN)('写序脚本在真实 PowerShell 上端到端', () => {
     return { cfg: join(parent, 'config.json'), parent, tmp: join(parent, '.config.json.tmp-e2e-1') }
   }
 
-  it('复用档全绿 → done：内容逐字、属主=当前用户、受保护、单 ACE', async () => {
+  it('复用档全绿 → done：内容逐字、属主=当前用户、受保护、单 ACE 授予当前用户且掩码=配方值', async () => {
     if (!IS_WIN) return
+    privateTemp()
     const { cfg, parent, tmp } = fixture()
     const config = JSON.stringify({ profiles: { default: { credentials: { appKey: 'k', appSecret: 'SENTINEL-e2e' } } } })
     const phases: string[] = []
@@ -83,12 +123,18 @@ describe.runIf(IS_WIN)('写序脚本在真实 PowerShell 上端到端', () => {
     expect(f.aclOwner).toBe(true)
     expect(f.protected).toBe(true)
     expect(f.aces).toBe(1)
+    // 单 ACE 的**主体与掩码**也要钉住：只数 ACE 个数时，一条授给 Everyone 的 ACE
+    // 同样能通过（Codex 复查 P2）。配方掩码与 win-acl.ts 的写面判据同值。
+    expect(f.aceType).toBe('Allow')
+    expect(f.aceSid).toBe(f.self)
+    expect(f.aceMask).toBe(0x13019f)
     // tmp 不得残留，目录里只剩 config.json
     expect(readdirSync(parent)).toEqual(['config.json'])
-  })
+  }, 120_000)
 
   it('父目录对 Everyone 有写权限 → probe 阶段 STOP，且不落盘（没有半个配置）', async () => {
     if (!IS_WIN) return
+    privateTemp()
     const { cfg, parent, tmp } = fixture()
     // 让 .config 对 Everyone 可写：父目录写面判据必须拒绝
     execFileSync('icacls', [join(parent, '..'), '/grant', '*S-1-1-0:(OI)(CI)M'], { timeout: 20_000 })
@@ -101,5 +147,31 @@ describe.runIf(IS_WIN)('写序脚本在真实 PowerShell 上端到端', () => {
     })
     expect(r).toMatchObject({ ok: false, stage: 'probe', problem: 'parent-writable' })
     expect(readdirSync(parent)).toEqual([])
-  })
+  }, 120_000)
+
+  it('%TEMP% 对 Everyone 可写 → 在 Add-Type 之前拒绝（temp-insecure），不落盘', async () => {
+    if (!IS_WIN) return
+    const { cfg, parent, tmp } = fixture()
+    const open = mkdtempSync(join(tmpdir(), 'qiyu-e2e-temp-open-'))
+    roots.push(open)
+    execFileSync('icacls', [open, '/grant', '*S-1-1-0:(OI)(CI)M'], { timeout: 20_000 })
+    const saved = { TEMP: process.env.TEMP, TMP: process.env.TMP }
+    process.env.TEMP = open
+    process.env.TMP = open
+    restores.push(() => {
+      if (saved.TEMP === undefined) delete process.env.TEMP
+      else process.env.TEMP = saved.TEMP
+      if (saved.TMP === undefined) delete process.env.TMP
+      else process.env.TMP = saved.TMP
+    })
+    const config = JSON.stringify({ profiles: {} })
+    const r = await runWriteInteractive({
+      script: renderWriteScript({ configPath: cfg, parentDir: parent, tmpPath: tmp }),
+      configPath: cfg, parentDir: parent, tmpPath: tmp, config,
+      onCheckpoint: (cp) => judgeCheckpoint(cp),
+      timeoutMs: 60_000,
+    })
+    expect(r).toMatchObject({ ok: false, stage: 'probe', problem: 'temp-insecure' })
+    expect(readdirSync(parent)).toEqual([])
+  }, 120_000)
 })

@@ -199,7 +199,13 @@ shell 历史与 `ps` 输出里）。它把配置写到 `~/.config/qiyu/config.js
 
 `auth login` 在 Windows 走**单进程写序**：先判首个既有祖先再动文件系统 → 受限 SD 建 tmp →
 同句柄写入并按字节读回 → 关闭后换入 → 换入后按句柄复核身份与 ACL。secret 只在 Node 判定通过后
-经 stdin 进入子进程；脚本经 gzip 压缩进 `-EncodedCommand`，不落临时文件。
+经 stdin 进入子进程；脚本经 gzip 压缩进 `-Command`（子进程内自解压执行），不落临时文件。
+
+读面探测与写序脚本在 `Add-Type` 之前都会先判定**系统临时目录**：`Add-Type` 的 C# 编译产物落在
+`%TEMP%`，目录若对不可信主体可写，产物可能在编译与加载之间被替换（以当前用户身份执行）。
+判据是「作用于目录自身的 Allow ACE 里，带写类掩码的主体只有当前用户、SYSTEM、Administrators
+（OWNER RIGHTS 按属主映射）」，判不了同样拒绝。此时写序报 `temp-insecure` 且不落盘，读面归
+「无法判定」；修法是把 `TEMP`/`TMP` 指到一个仅这些主体可写的目录。
 
 两个例外与边界：
 

@@ -16,7 +16,7 @@ import {
   evaluateDirectoryAcl, evaluateParentAcl, isWellFormedSid, parentProblem, parseAclSnapshot,
   type AclProblem, type TokenSnapshot,
 } from './win-acl.js'
-import { pickSafeEnv, powershellPath } from './win-env.js'
+import { pickSafeEnv, powershellPath, tempGuardPs } from './win-env.js'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -84,6 +84,11 @@ export function renderWriteScript(_plan: WritePlan): string {
     "$ErrorActionPreference = 'Stop'",
     "$ProgressPreference = 'SilentlyContinue'",
     '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    '',
+    // Add-Type 的编译产物落在 %TEMP%：目录对不可信主体可写时，对方能在编译与加载
+    // 之间替换产物（真机 2026-11-28 实测 %TEMP% 可含第三方写 ACE）。守卫与读面共用
+    // 一份实现（win-env.ts），拒绝时只输出固定结果行、exit 0。判不了也不放行。
+    ...tempGuardPs('[Console]::Out.WriteLine(\'QIYU-RESULT {"ok":false,"stage":"probe","problem":"temp-insecure"}\')').split('\n'),
     '',
     'Add-Type -TypeDefinition @"',
     'using System;',
@@ -177,9 +182,12 @@ export function renderWriteScript(_plan: WritePlan): string {
     '  // to us too, so the Node-side judgement needs the real group list.',
     '  // Restricted SIDs (TokenRestrictedSids = 11) change access-check semantics; the read face',
     '  // refuses to judge such a token, and so must the write face.',
-    '  public static string[] GroupList() { return SidsOf(2); }',
-    '  public static string[] RestrictedList() { return SidsOf(11); }',
-    '  static string[] SidsOf(int cls) {',
+    '  public static string[] GroupList() { bool ok; return SidsOf(2, out ok); }',
+    '  // ok distinguishes "query failed" from "confirmed empty": an empty restricted list is normal,',
+    '  // so a failed query must not be read as "no restricted SIDs" (that would grant a pass).',
+    '  public static string[] RestrictedList(out bool ok) { return SidsOf(11, out ok); }',
+    '  static string[] SidsOf(int cls, out bool ok) {',
+    '    ok = false;',
     '    IntPtr tok;',
     '    if (!OpenProcessToken(GetCurrentProcess(), 0x8, out tok)) return new string[0];',
     '    try {',
@@ -200,6 +208,7 @@ export function renderWriteScript(_plan: WritePlan): string {
     '          // Attributes are 32-bit flags; SE_GROUP_LOGON_ID is 0xC0000000 and would read as a negative int.',
     '          list.Add(new System.Security.Principal.SecurityIdentifier(sidPtr).Value + ";" + ((uint)attr).ToString());',
     '        }',
+    '        ok = true;',
     '        return list.ToArray();',
     '      } finally { Marshal.FreeHGlobal(buf); }',
     '    } finally { CloseHandle(tok); }',
@@ -422,7 +431,9 @@ export function renderWriteScript(_plan: WritePlan): string {
     '  if ($usrGroups.Length -eq 0) { $result.problem = "token-groups-failed"; throw "stop" }',
     '  # Empty is the normal case; a non-empty list means a restricted token whose access check',
     '  # cannot be evaluated from group membership alone (the read face refuses the same state).',
-    '  $usrRestricted = [QiyuWrite]::RestrictedList()',
+    '  $restrictedOk = $false',
+    '  $usrRestricted = [QiyuWrite]::RestrictedList([ref]$restrictedOk)',
+    '  if (-not $restrictedOk) { $result.problem = "restricted-unparsable"; throw "stop" }',
     '  # Explicit owner: without O: the new object takes the token default owner, which an',
     '  # elevated token may resolve to Administrators and then fail our own owner check.',
     '  $fileDacl = "D:P(A;;0x13019f;;;" + $sid + ")"',
@@ -475,6 +486,9 @@ export function renderWriteScript(_plan: WritePlan): string {
     '      $result.problem = if ($ra.StartsWith("STOP ") -and $ra.Length -gt 5) { $ra.Substring(5) } else { "unexpected-reply" }',
     '      throw "stop"',
     '    }',
+    '    # The ancestor judgement above is only valid for the ACL it read; re-read it right',
+    '    # before the first filesystem change and stop if it changed in between.',
+    '    if (([QiyuWrite]::AclJson($hph)) -cne [string]$homeAcl) { $result.problem = "ancestor-acl-changed"; throw "stop" }',
     '    $pcerr = [QiyuWrite]::CreateDir($up, $dirSddl)',
     '    if ($pcerr -ne 0) { $result.problem = "parent-create-failed"; throw "stop" }',
     '    $err = 0',
@@ -496,6 +510,11 @@ export function renderWriteScript(_plan: WritePlan): string {
     '    if ($err -ne 2 -and $err -ne 3) { $result.problem = "dir-open-failed"; throw "stop" }',
     '    $created = $true',
     '  }',
+    '  # A junction as ~/.config would redirect every child path we later create; check it',
+    '  # BEFORE creating qiyu (the first-login branch already rejected its own reparse case).',
+    '  $rpPh = [QiyuWrite]::IsReparse($ph)',
+    '  if ($rpPh -lt 0) { $result.problem = "reparse-check-failed"; throw "stop" }',
+    '  if ($rpPh -eq 1) { $result.problem = "parent-is-reparse"; throw "stop" }',
     '  $parentAcl = [QiyuWrite]::AclJson($ph)',
     '  if ([string]::IsNullOrEmpty($parentAcl)) { $result.problem = "parent-unparsable"; throw "stop" }',
     '  $cp1 = @{ stage = "probe"; phase = "parent"; selfSid = $sid; created = $created; groups = $usrGroups; restricted = $usrRestricted }',
@@ -634,25 +653,26 @@ export function renderWriteScript(_plan: WritePlan): string {
     '  $result.ok = $false',
     '  if (-not $result.ContainsKey("problem")) { $result.problem = "script-error" }',
     '} finally {',
-    '  # $h was closed explicitly above; zero it so a recycled handle value is never closed twice',
-    '  # (closing a stale numeric handle can close an unrelated handle in this process).',
-    '  $h = [IntPtr]::Zero',
-    '  foreach ($hh in @($fh, $relC, $relD, $qi, $rel, $rel2, $relT, $relUp, $ph, $hph, $hph2)) { if ($hh -ne [IntPtr]::Zero) { [QiyuWrite]::CloseHandle($hh) | Out-Null } }',
     '  # A failed run must not leave the secret in the tmp file. Delete it only if it is still OUR',
     '  # file: resolve it relative to the approved qiyu handle and compare identity first, so an',
     '  # ancestor swap cannot make us delete a same-named file that belongs to someone else.',
+    '  # This block must run BEFORE the handle sweep below - it needs $qi open.',
     '  if ($createdTmp -and $result.stage -cne "done") {',
     '    $del = $false',
     '    $errD = 0',
     '    $relD = [QiyuWrite]::OpenChildFile($qi, (Split-Path -Leaf $tmp), [ref]$errD)',
     '    if ($relD -ne [IntPtr]::Zero) {',
     '      try { $del = ([QiyuWrite]::Identity($relD) -eq $tmpId) } catch { $del = $false }',
-    '      [QiyuWrite]::CloseHandle($relD) | Out-Null',
+    '      [QiyuWrite]::CloseHandle($relD) | Out-Null; $relD = [IntPtr]::Zero',
     '    }',
     '    if ($del) { try { [System.IO.File]::Delete($tmp) } catch { } }',
     '    # $true when the tmp could not be resolved back to our file: the secret may still remain.',
     '    $result.tmpLeft = if ($del) { [System.IO.File]::Exists($tmp) } else { $true }',
     '  }',
+    '  # $h was closed explicitly above; zero it so a recycled handle value is never closed twice',
+    '  # (closing a stale numeric handle can close an unrelated handle in this process).',
+    '  $h = [IntPtr]::Zero',
+    '  foreach ($hh in @($fh, $relC, $relD, $qi, $rel, $rel2, $relT, $relUp, $ph, $hph, $hph2)) { if ($hh -ne [IntPtr]::Zero) { [QiyuWrite]::CloseHandle($hh) | Out-Null } }',
     '}',
     'Emit ("QIYU-RESULT " + ($result | ConvertTo-Json -Compress))',
     'exit 0',
@@ -835,6 +855,10 @@ const WRITE_REJECTION: Readonly<Record<string, { what: string; fix: string }>> =
     what: '配置目录的 ACL 在判定之后、写入之前发生了变化',
     fix: '确认没有其他程序正在改写该目录的权限后重试（本工具会在每次写序前重新判定）',
   },
+  'ancestor-acl-changed': {
+    what: 'HOME 的 ACL 在判定之后、创建 ~/.config 之前发生了变化',
+    fix: '确认没有其他程序正在改写 HOME 的权限后重试（本工具会在每次写序前重新判定）',
+  },
   'unexpected-reply': {
     what: '写序脚本收到了意料之外的控制回复（协议被破坏）',
     fix: '重试；若重复出现，检查是否有程序在干扰子进程的标准输入',
@@ -846,6 +870,99 @@ const WRITE_REJECTION: Readonly<Record<string, { what: string; fix: string }>> =
   'missing-paths': {
     what: '写序脚本缺少路径参数',
     fix: '这是内部错误：请报告该问题（重装 CLI 后重试）',
+  },
+  'temp-insecure': {
+    what: '系统临时目录（%TEMP%）缺失，或对当前用户以外的账户可写',
+    fix: '把 TEMP 与 TMP 指到一个仅当前用户、SYSTEM、Administrators 可写的目录后重试'
+      + '（PowerShell 编译辅助代码要经过它；目录可被他人改写时写入结果不可信）',
+  },
+  'parent-open-failed': {
+    what: '打不开父目录（~/.config 或它的上级）',
+    fix: '确认该目录存在、当前用户可访问；路径过长、盘符未就绪也会失败',
+  },
+  'parent-create-failed': {
+    what: '创建 ~/.config 失败',
+    fix: '确认 HOME 所在盘可用、磁盘未满，且当前用户对 HOME 有创建子目录的权限',
+  },
+  'ancestor-open-failed': {
+    what: '打不开 HOME 或它的上级目录',
+    fix: '确认 HOME 路径存在、当前用户可访问；若 HOME 指向已断开的网络位置，改回本地路径',
+  },
+  'dir-open-failed': {
+    what: '打不开配置目录（~/.config/qiyu）',
+    fix: '确认该目录存在、当前用户可访问，且不是已断开的网络位置',
+  },
+  'dir-create-failed': {
+    what: '创建配置目录（~/.config/qiyu）失败',
+    fix: '确认 ~/.config 可写、磁盘未满，且没有其他 qiyu 进程同时创建它',
+  },
+  'reparse-check-failed': {
+    what: '无法判定路径是否为重解析点（判不了）',
+    fix: '确认 PowerShell 可用后重试；判不了时不会沿链接写入',
+  },
+  'already-exists': {
+    what: '临时文件名已被占用（同一目录下有并发写入或残留）',
+    fix: '确认没有其他 qiyu 进程在写同一份配置；若确知是上次中断残留的 .config.json.tmp-* 文件，删除后重试',
+  },
+  'create-failed': {
+    what: '无法以受限权限创建临时文件',
+    fix: '确认配置目录可写、所在卷为 NTFS（FAT/exFAT 不支持受保护 DACL）',
+  },
+  'sddl-mismatch': {
+    what: '新建临时文件的实际权限与请求的受限权限不一致',
+    fix: '确认配置目录在本地 NTFS 卷上（网络盘/非 NTFS 可能不支持受保护 DACL）',
+  },
+  'missing-payload': {
+    what: '写序脚本没有收到配置载荷（协议被破坏）',
+    fix: '重试；若重复出现，检查是否有程序在干扰子进程的标准输入',
+  },
+  'write-failed': {
+    what: '向临时文件写入配置失败',
+    fix: '确认磁盘未满、文件未被杀毒软件或其他程序占用后重试',
+  },
+  'readback-mismatch': {
+    what: '临时文件读回的内容与写入的不一致',
+    fix: '确认磁盘/文件系统没有损坏后重试；该结果不会被视为写入成功',
+  },
+  'close-failed': {
+    what: '关闭临时文件失败',
+    fix: '重试；若重复出现，检查杀毒软件或文件系统是否在拦截文件操作',
+  },
+  'replace-failed': {
+    what: '无法用临时文件替换目标配置文件（目标被占用或不是普通文件）',
+    fix: '确认 config.json 是普通文件、未被其他程序打开；换名失败时不会留下半个配置',
+  },
+  'target-open-failed': {
+    what: '换名后无法打开目标配置文件复核权限',
+    fix: '确认当前用户对 config.json 有读取权限后重试',
+  },
+  'target-identity-mismatch': {
+    what: '换名后的文件与刚写入的临时文件不是同一个对象',
+    fix: '确认配置目录未被其他程序改写后重试；该结果不会被视为写入成功',
+  },
+  'target-sddl-mismatch': {
+    what: '换名后目标文件的实际权限与受限权限不一致',
+    fix: '确认配置目录的卷支持受保护 DACL，且没有其他程序在改写权限后重试',
+  },
+  'target-owner-mismatch': {
+    what: '换名后目标文件的属主不是当前用户',
+    fix: '在本地 NTFS 卷上重试；若目录被强制继承属主（如某些漫游/重定向配置），换回本地用户目录',
+  },
+  'script-error': {
+    what: '写序脚本执行出错（未归类的异常）',
+    fix: '重试；若重复出现，把本命令的完整输出反馈给维护者',
+  },
+  'script-failed': {
+    what: '写序脚本没有给出可识别的结果（进程异常退出或输出被截断）',
+    fix: '重试；若重复出现，检查安全软件是否在拦截 PowerShell',
+  },
+  'not-done': {
+    what: '写序结果自相矛盾：声称成功却没有走到 done 阶段',
+    fix: '重试；若重复出现，把本命令的完整输出反馈给维护者（不会按已写入处理）',
+  },
+  'interrupted': {
+    what: '写序被中断（进程退出或超时）',
+    fix: '重新执行 auth login；若上次可能已写入，先按失败提示核对 config.json 的权限',
   },
 }
 
@@ -884,19 +1001,19 @@ export type CheckpointDecision = { go: true } | { go: false; problem: string }
 
 const FAILED: WriteScriptResult = { ok: false, stage: 'probe', problem: 'script-failed' }
 
-/**
- * 结果行里允许出现的成因（**封闭集合**）。脚本从命令行进入子进程（见 commandArgs），
+/** 结果行里允许出现的成因（**封闭集合**）。脚本从命令行进入子进程（见 commandArgs），
  * 但 stdout 仍可能被别的进程注入——结果里的 problem 会被渲染进给 Agent 的错误文案，
  * 任意文本在这里就是可控的回声通道。新增成因必须先加进这个集合。
- */
-const WRITE_PROBLEMS: ReadonlySet<string> = new Set([
+ * 导出供不变式测试：集合里每个成因都必须有 `WRITE_REJECTION` 文案。 */
+export const WRITE_PROBLEMS: ReadonlySet<string> = new Set([
+  'temp-insecure',
   'missing-paths', 'parent-open-failed', 'parent-create-failed', 'ancestor-open-failed', 'ancestor-unparsable',
   'ancestor-identity-failed', 'ancestor-identity-mismatch', 'ancestor-is-reparse', 'dir-open-failed',
   'dir-create-failed', 'identity-failed', 'reparse-check-failed', 'token-groups-failed', 'parent-unparsable',
   'dir-unparsable', 'already-exists', 'create-failed', 'sddl-mismatch', 'no-decision', 'unexpected-reply',
   'missing-payload', 'write-failed', 'readback-mismatch', 'close-failed', 'target-is-reparse', 'replace-failed',
   'target-open-failed', 'target-identity-mismatch', 'target-sddl-mismatch', 'target-owner-mismatch',
-  'parent-acl-changed', 'qiyu-acl-changed', 'script-error', 'script-failed', 'interrupted',
+  'parent-acl-changed', 'qiyu-acl-changed', 'ancestor-acl-changed', 'script-error', 'script-failed', 'interrupted',
   // tmp 绑定：创建后与换名前各按 qiyu 句柄相对打开比对身份（祖先被换时绝对路径会改道）。
   'tmp-identity-mismatch',
 ])
@@ -1101,6 +1218,12 @@ export function runWriteInteractive(args: InteractiveArgs): Promise<WriteScriptR
       if (line.startsWith(RESULT_PREFIX)) {
         // 被拒后脚本会把 STOP 文本回显进结果行——那是判定侧的码（不在结果封闭集合里）。
         // 直接采信我们自己的判定，不要让回显参与解析。
+        //
+        // 威胁模型边界（Codex 复查 F1）：本行仍是「子进程自报」。能往这条管道里注入
+        // `done` 的主体，必须已经能以当前用户身份执行代码（管道句柄只随 spawn 继承）
+        // 或是管理员——同一主体本就能直接读子进程内存/环境变量里的 secret，伪造结果
+        // 不构成额外提权。封闭集合/阶段次序/载荷时序挡住的是「脚本被替换或输出被
+        // 非特权注入」一类，而不是同用户攻击者。
         if (denied !== null && !payloadSent) { finish({ ok: false, stage: 'probe', problem: denied }); return }
         let parsed: WriteScriptResult | null
         try {

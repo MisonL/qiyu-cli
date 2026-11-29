@@ -35,3 +35,46 @@ export function powershellPath(source: NodeJS.ProcessEnv = process.env): string 
   }
   return 'powershell.exe'
 }
+
+/**
+ * 依赖 `Add-Type` 的脚本的**共用前置守卫**：判定系统临时目录只对可信主体可写。
+ *
+ * 为什么（真机 2026-11-28 实测）：`Add-Type` 经 CodeDom 把 C# 编译到
+ * `Path.GetTempPath()` 下的随机目录，再 `LoadFile` 加载——编译与加载之间，能写入
+ * `%TEMP%` 的另一主体可以替换产物，以当前用户身份执行。写序脚本随后要经 stdin
+ * 接收 secret，读面探测的结论也要被信任，所以两侧都必须在 `Add-Type` **之前**判定。
+ *
+ * 判据：目录上每一条**作用于目录自身**（非 INHERIT_ONLY）的 Allow ACE，若带写类掩码，
+ * 其主体必须是当前用户、SYSTEM、Administrators（或属主为本人的 OWNER RIGHTS）。
+ * 判不了（`Get-Acl` 失败、主体解不成 SID、TEMP 缺失）= 拒绝，不放行。
+ *
+ * 守卫自带 `exit 0`：`refuseLine` 是脚本自己约定的拒绝输出（写序是固定 JSON 结果行，
+ * 读面是拒绝标记），守卫拒绝时只输出它。
+ */
+export function tempGuardPs(refuseLine: string): string {
+  return [
+    '# Add-Type compiles through the system temp dir: if an untrusted principal can write',
+    '# there, it can swap the compiled assembly between compile and load.',
+    "$qgTmpDir = [System.IO.Path]::GetTempPath().TrimEnd('\\')",
+    '$qgOk = $false',
+    'try {',
+    '  $qgAcl = Get-Acl -LiteralPath $qgTmpDir',
+    '  $qgMe = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
+    '  $qgOwner = $qgAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value',
+    "  $qgTrust = @($qgMe, 'S-1-5-18', 'S-1-5-32-544')",
+    "  if ($qgTrust -contains $qgOwner) { $qgTrust += 'S-1-3-4' }",
+    '  $qgOk = $true',
+    '  foreach ($qgAce in $qgAcl.Access) {',
+    "    if ($qgAce.AccessControlType -ne 'Allow') { continue }",
+    '    # Inherit-only ACEs apply to children, not to the temp directory itself.',
+    '    if (([int]$qgAce.PropagationFlags -band 2) -ne 0) { continue }',
+    '    # Write-class mask: GENERIC_ALL/WRITE, write/append data, write EA/attributes, delete, WRITE_DAC/OWNER.',
+    '    if (([int]$qgAce.FileSystemRights -band 0x500D0116) -eq 0) { continue }',
+    '    $qgSid = $null',
+    '    try { $qgSid = $qgAce.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $qgSid = $null }',
+    '    if ($null -eq $qgSid -or -not ($qgTrust -contains $qgSid)) { $qgOk = $false }',
+    '  }',
+    '} catch { $qgOk = $false }',
+    `if (-not $qgOk) { ${refuseLine}; exit 0 }`,
+  ].join('\n')
+}

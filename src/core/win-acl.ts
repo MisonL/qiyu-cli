@@ -29,7 +29,7 @@
  *   读出——判不了就走 `checked:false`，不按某一档假定。
  */
 import { execFileSync } from 'node:child_process'
-import { pickSafeEnv, powershellPath } from './win-env.js'
+import { pickSafeEnv, powershellPath, tempGuardPs } from './win-env.js'
 
 // ── 位与 SID 常量（MS-DTYP / WinNT.h）───────────────────────────────────────
 const SID_SYSTEM = 'S-1-5-18'
@@ -71,6 +71,7 @@ export type AclProblem =
   | 'dir-recipe-mismatch'
   | 'restricted-token'
   | 'probe-failed'
+  | 'temp-insecure'
   | 'parent-dacl-missing'
   | 'parent-unsupported-ace'
   | 'ancestor-dacl-missing'
@@ -82,6 +83,7 @@ export type AclProblem =
 const ACL_PROBLEM_SET: ReadonlySet<string> = new Set<AclProblem>([
   'dacl-missing', 'dacl-empty', 'unsupported-ace', 'untrusted-owner', 'untrusted-allow', 'read-denied',
   'dacl-inherited', 'parent-untrusted-owner', 'parent-writable', 'dir-recipe-mismatch', 'restricted-token', 'probe-failed',
+  'temp-insecure',
   'parent-dacl-missing', 'parent-unsupported-ace', 'ancestor-dacl-missing', 'ancestor-unsupported-ace',
   'ancestor-untrusted-owner', 'ancestor-writable',
 ])
@@ -157,6 +159,8 @@ export function describeAclProblem(problem: AclProblem): string {
       return '进程是受限令牌，无法判定 restricting SID 的求值档'
     case 'probe-failed':
       return 'ACL 探测执行失败（PowerShell 不可用、超时或输出无法解析）'
+    case 'temp-insecure':
+      return '系统临时目录（%TEMP%）缺失或对不可信主体可写（探测要经 Add-Type 编译辅助代码，产物可被替换）'
     case 'parent-dacl-missing':
       return '父目录 DACL 缺失（null DACL = 所有账户可写，配置可被整体替换）'
     case 'parent-unsupported-ace':
@@ -311,6 +315,7 @@ export function evaluateParentAcl(parent: AclSnapshot, token: TokenSnapshot): { 
 /** 「判不了」的成因：修法是查环境/换权限来源，不是清 ACL——不得与「不安全」混成一个 ok:false。 */
 const UNDECIDABLE: ReadonlySet<AclProblem> = new Set<AclProblem>([
   'unsupported-ace', 'parent-unsupported-ace', 'ancestor-unsupported-ace', 'restricted-token', 'probe-failed',
+  'temp-insecure',
 ])
 
 /**
@@ -399,6 +404,8 @@ const PROBE_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+${tempGuardPs("[Console]::Out.WriteLine('QIYU-PROBE-REFUSED temp-insecure')")}
 
 Add-Type -TypeDefinition @"
 using System;
@@ -500,14 +507,25 @@ function defaultRunner(script: string, env: Record<string, string>): string {
  *
  * 失败（PowerShell 不可用、超时、JSON 畸形、字段缺失）→ `null`；调用方按
  * 清单第 8 条给 `checked:false`，**不得**当成「判定通过」。
+ * 被 `%TEMP%` 前置守卫拒绝 → `{ refused }`：那是**判不了**（探测结论不可信），
+ * 与「输出无法解析」分开归因（修法不同：恢复临时目录的私密性，不是查 NTFS）。
  */
-export function probeWinAcl(configPath: string, dirPath: string, run: ProbeRunner = defaultRunner): ProbeSnapshot | null {
+export type ProbeRefusal = { refused: 'temp-insecure' }
+
+/** 读面守卫的拒绝标记（固定行；见 `tempGuardPs` 的调用处）。 */
+const PROBE_REFUSED_LINE = 'QIYU-PROBE-REFUSED temp-insecure'
+
+export function probeWinAcl(
+  configPath: string, dirPath: string, run: ProbeRunner = defaultRunner,
+): ProbeSnapshot | ProbeRefusal | null {
   let raw: string
   try {
     raw = run(PROBE_SCRIPT, { QIYU_ACL_FILE: configPath, QIYU_ACL_PARENT: dirPath })
   } catch {
     return null
   }
+  // 必须先识别拒绝标记：它是纯文本，交给 JSON 解析只会得到 null（归因成 probe-failed）。
+  if (raw.split(/\r?\n/).some((l) => l.trim() === PROBE_REFUSED_LINE)) return { refused: 'temp-insecure' }
   return parseProbeOutput(raw)
 }
 
@@ -578,5 +596,7 @@ export function checkWinAcl(configPath: string, dirPath: string, run?: ProbeRunn
 } {
   const snapshot = probeWinAcl(configPath, dirPath, run)
   if (snapshot === null) return { verdict: { ok: false, checked: false, problem: 'probe-failed' } }
+  // 守卫拒绝：探测没跑，结论不可信——「判不了」，不是「不安全」。
+  if ('refused' in snapshot) return { verdict: { ok: false, checked: false, problem: snapshot.refused } }
   return { verdict: evaluateWinAcl(snapshot), userSid: snapshot.token.userSid }
 }

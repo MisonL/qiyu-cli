@@ -241,9 +241,12 @@ export function aclFixCommand(
     + `$aclObj.AddAccessRule((${rule})); `
     + 'Set-Acl -LiteralPath $aclPath -AclObject $aclObj'
   // 改属主需要额外权限（SeRestorePrivilege）；只有 WRITE_DAC 的普通账户只能重建 DACL——
-  // 把它拆成独立一步，别让整条修复命令因 SetOwner 失败而全废。
+  // 把它拆成独立一步，别让整条修复命令因 SetOwner 失败而全废。路径在这个独立步骤里
+  // **重新解码**：`$aclPath` 只定义在上一行命令里，单独复制本步执行时它是空的
+  // （Codex 复查 P2 实测：`icacls` 收到空路径只会报参数错误，修法等于没给）。
   if (acl.problem === 'untrusted-owner' || acl.problem === 'parent-untrusted-owner' || acl.problem === 'ancestor-untrusted-owner') {
-    cmd += `；随后修属主（需管理员）：icacls $aclPath /setowner "*${acl.selfSid}"`
+    const pathExpr = `([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(target)}')))`
+    cmd += `；随后修属主（需管理员）：icacls ${pathExpr} /setowner "*${acl.selfSid}"`
   }
   return cmd
 }
@@ -302,7 +305,10 @@ export function insecureConfigError(
   const fix = reason === 'acl'
     ? aclFixCommand(configPath, dir, acl === undefined ? undefined : { ...acl, parentIsDir: true })
     : reason === 'acl-unchecked'
-      ? `icacls ${shellArg(configPath, 'win32')}（先查看当前 ACL；本判据需要 PowerShell 可用且配置放在 NTFS 卷上）`
+      ? acl?.problem === 'temp-insecure'
+        ? '把 TEMP 与 TMP 指到一个仅当前用户、SYSTEM、Administrators 可写的目录后重试'
+          + '（探测要在 %TEMP% 里编译辅助代码；目录可被他人改写时探测结论不可信，按不安全处理）'
+        : `icacls ${shellArg(configPath, 'win32')}（先查看当前 ACL；本判据需要 PowerShell 可用且配置放在 NTFS 卷上）`
       : win && (reason === 'unreadable' || reason === 'dir-unreadable')
         ? `icacls ${shellArg(reason === 'dir-unreadable' ? blocked : configPath, 'win32')} /reset`
           + `（恢复继承的 ACL；也可在「属性 → 安全」里给当前用户授予读取权限）`

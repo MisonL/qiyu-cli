@@ -269,6 +269,23 @@ describe('探测：输出解析与失败映射', () => {
     })
   })
 
+  it('%TEMP% 守卫拒绝 → checked:false + temp-insecure（归因给临时目录，不是 probe-failed/NTFS）', () => {
+    const refused = (): string => 'QIYU-PROBE-REFUSED temp-insecure\r\n'
+    expect(checkWinAcl('C:\\x\\config.json', 'C:\\x', refused)).toEqual({
+      verdict: { ok: false, checked: false, problem: 'temp-insecure' },
+    })
+    // 标记前后有噪声也认（PS 可能先吐 progress 行）。
+    const noisy = (): string => 'progress...\nQIYU-PROBE-REFUSED temp-insecure\n'
+    expect(checkWinAcl('C:\\x\\config.json', 'C:\\x', noisy)).toEqual({
+      verdict: { ok: false, checked: false, problem: 'temp-insecure' },
+    })
+    // 子串不算：整行必须是标记本身（外部字节不能靠「含」冒充拒绝）。
+    const near = (): string => 'QIYU-PROBE-REFUSED temp-insecure-extra\n'
+    expect(checkWinAcl('C:\\x\\config.json', 'C:\\x', near)).toEqual({
+      verdict: { ok: false, checked: false, problem: 'probe-failed' },
+    })
+  })
+
   it('探测成功但 ACL 过宽 → checked:true + 具体成因（两态不混）', () => {
     const loose = JSON.stringify({
       file: { sddl: 'D:AI(A;ID;FA;;;' + EVERYONE + ')', daclProtected: false, ownerSid: USER,

@@ -13,7 +13,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   buildDefaultEnv, buildWritePayload, defaultTmpPath, renderWriteScript, commandText, parseWriteOutput,
   runWriteInteractive, CP_PREFIX, READY_LINE, RESULT_PREFIX, judgeCheckpoint, writeConfigFileWin32,
-  WinWriteError, powershellPath, describeWriteRejection,
+  WinWriteError, powershellPath, describeWriteRejection, WRITE_PROBLEMS,
   type SpawnLike, type WriteScriptResult,
   type Stage, type WritePlan,
 } from '../../src/core/win-acl-write.js'
@@ -107,6 +107,23 @@ describe('renderWriteScript：纯 ASCII 骨架', () => {
     expect(script).toMatch(/Emit \("QIYU-CP "/)
     expect(script).toMatch(/Emit "QIYU-READY"/)
     expect(script.indexOf('Emit "QIYU-READY"')).toBeLessThan(script.indexOf('Emit ("QIYU-RESULT "'))
+  })
+
+  it('%TEMP% 守卫排在 Add-Type 之前：判不了或对不可信主体可写 → 固定结果 + exit 0', () => {
+    const script = renderWriteScript(plan())
+    const guard = script.indexOf('$qgOk')
+    expect(guard).toBeGreaterThan(0)
+    // Add-Type 会把 C# 编译产物落到 %TEMP%；守卫必须在它之前，否则替换已经发生。
+    expect(guard).toBeLessThan(script.indexOf('Add-Type -TypeDefinition'))
+    expect(script).toContain('0x500D0116')
+    const line = script.split(/\r?\n/).find((l) => l.includes('temp-insecure'))
+    expect(line).toBeDefined()
+    // 结果行是固定字面量（不经变量拼接，避免任何外部字节进入协议）。
+    expect(line).toContain('QIYU-RESULT {"ok":false,"stage":"probe","problem":"temp-insecure"}')
+    expect(line).toContain('exit 0')
+    // 判不了也不放行：Get-Acl 异常落进 catch → $qgOk=$false。
+    expect(script).toContain('} catch { $qgOk = $false }')
+    expect(script).toContain('[System.IO.Path]::GetTempPath()')
   })
 })
 
@@ -205,7 +222,7 @@ describe('runWriteInteractive：命令行与环境里都没有 secret', () => {
 
 describe('parseWriteOutput：单行结果的纯解析（最后一行）', () => {
   const okJson = '{"ok":true,"stage":"done","path":"C:\\\\x\\\\config.json","sddlReadback":"D:P(A;;0x13019f;;;S-1-5-21-1)"}'
-  const okResult = { ok: true, stage: 'done', path: 'C:\\x\\config.json', sddlReadback: 'D:P(A;;0x13019f;;;S-1-5-21-1)' }
+  const okResult: WriteScriptResult = { ok: true, stage: 'done', path: 'C:\\x\\config.json', sddlReadback: 'D:P(A;;0x13019f;;;S-1-5-21-1)' }
   const cases: [string, string, WriteScriptResult | null][] = [
     ['stdout 空', '', null],
     ['stdout 非 JSON', 'not json at all', null],
@@ -869,12 +886,9 @@ describe('CR 第三轮：tmp 绑定与逐字节比较', () => {
 })
 
 describe('Codex 复查：写序拒绝的文案与修法（同一事实不两种说法）', () => {
-  const rejects = ['dir-is-reparse', 'ancestor-is-reparse', 'target-is-reparse', 'dir-identity-mismatch',
-    'ancestor-identity-mismatch', 'ancestor-identity-failed', 'identity-failed', 'tmp-identity-mismatch',
-    'parent-unparsable', 'ancestor-unparsable', 'dir-unparsable', 'groups-unparsable', 'missing-selfsid',
-    'selfsid-unparsable', 'token-groups-failed', 'restricted-token', 'restricted-unparsable',
-    'parent-acl-changed', 'qiyu-acl-changed', 'unexpected-reply', 'no-decision', 'missing-paths']
-  it.each(rejects)('%s 有成因文案与可执行修法（不再落到「盘符可用」兜底）', (p) => {
+  // 不变式：封闭集合里的**每一个**成因都必须有文案与修法。此前只挑了 22 个逐个列，
+  // 新增一个码（如 temp-insecure、target-owner-mismatch）就会静默落到「盘符可用」兜底。
+  it.each([...WRITE_PROBLEMS])('%s 有成因文案与可执行修法（不再落到「盘符可用」兜底）', (p) => {
     const r = describeWriteRejection(p)
     expect(r).toBeDefined()
     expect(r!.what.length).toBeGreaterThan(4)
@@ -886,7 +900,19 @@ describe('Codex 复查：写序拒绝的文案与修法（同一事实不两种�
 
   it('不是写序拒绝的成因 → undefined（调用方走 ACL 文案或兜底）', () => {
     expect(describeWriteRejection('parent-writable')).toBeUndefined()
-    expect(describeWriteRejection('target-sddl-mismatch')).toBeUndefined()
+    expect(describeWriteRejection('untrusted-allow')).toBeUndefined()
+  })
+
+  // checkpoint 判定（judgeCheckpoint）返回的成因不走结果行，但同样由 auth 经
+  // describeWriteRejection 渲染——这里逐个钉住（judgeCheckpoint 的返回点是字面量，
+  // 没有可导出的封闭集合；新增返回码时同步加进本表）。
+  it.each([
+    'dir-is-reparse', 'dir-identity-mismatch', 'groups-unparsable', 'missing-selfsid',
+    'selfsid-unparsable', 'restricted-token', 'restricted-unparsable',
+    // 由 Node 侧合成、同样会进 auth 文案的码（见 writeConfigFileWin32 的 `problem ?? 'not-done'`）。
+    'not-done',
+  ])('checkpoint 判定码 %s 也有文案', (p) => {
+    expect(describeWriteRejection(p)).toBeDefined()
   })
 })
 
@@ -907,9 +933,30 @@ describe('Codex 复查：受限令牌与读面同口径', () => {
     delete cp.restricted
     expect(judgeCheckpoint(cp as never)).toEqual({ go: false, problem: 'restricted-unparsable' })
   })
-  it('脚本采集受限列表并在三个 checkpoint 里都带上', () => {
+  it('脚本采集受限列表并在三个 checkpoint 里都带上；查询失败判不了（不当作空）', () => {
     const script = renderWriteScript(plan())
-    expect(script).toContain('[QiyuWrite]::RestrictedList()')
+    expect(script).toContain('[QiyuWrite]::RestrictedList([ref]$restrictedOk)')
+    expect(script).toContain('if (-not $restrictedOk) { $result.problem = "restricted-unparsable"')
     expect(script.split('restricted = $usrRestricted').length - 1).toBe(3)
+  })
+
+  it('finally 先按身份清理 tmp，再统一关闭句柄（清理需要 $qi 还开着）', () => {
+    const script = renderWriteScript(plan())
+    const cleanupAt = script.indexOf('if ($createdTmp -and $result.stage -cne "done")')
+    const sweepAt = script.indexOf('foreach ($hh in @($fh, $relC, $relD, $qi')
+    expect(cleanupAt).toBeGreaterThan(-1)
+    expect(sweepAt).toBeGreaterThan(cleanupAt)
+  })
+
+  it('建 .config 之前重读 HOME 的 ACL；父目录重解析点在创建任何子项之前被拒', () => {
+    const script = renderWriteScript(plan())
+    const homeCheck = script.indexOf('$result.problem = "ancestor-acl-changed"')
+    const mkdir = script.indexOf('CreateDir($up')
+    expect(homeCheck).toBeGreaterThan(-1)
+    expect(homeCheck).toBeLessThan(mkdir)
+    const reparseCheck = script.indexOf('$result.problem = "parent-is-reparse"')
+    const parentAclAt = script.indexOf('$parentAcl = [QiyuWrite]::AclJson($ph)')
+    expect(reparseCheck).toBeGreaterThan(-1)
+    expect(reparseCheck).toBeLessThan(parentAclAt)
   })
 })

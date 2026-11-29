@@ -20,6 +20,14 @@
   载荷发出后中断只能说「结果未知」。
 - **Windows CI 作业**：`test-windows` 跑读面/写序单测并**真实执行**一次写序脚本的端到端
   （复用档 → done 且文件属主/受保护/单 ACE 正确；宽松父目录 → probe 阶段 STOP 且不落盘）。
+- **`%TEMP%` 前置守卫（读面与写序共用一份实现）**：`Add-Type` 把 C# 编译产物落到
+  `Path.GetTempPath()` 再在进程内加载——目录若对不可信主体可写，产物可能在编译与加载之间被
+  替换，以当前用户身份执行。读面探测与写序脚本因此在 `Add-Type` **之前**判定临时目录：
+  作用于目录自身的 Allow ACE 中，带写类掩码的主体必须只有当前用户、SYSTEM、Administrators
+  （OWNER RIGHTS 按属主映射）；判不了同样拒绝。写序报 `temp-insecure` 且不落盘；读面归
+  「无法判定」，hint 指向把 `TEMP`/`TMP` 指到私有目录（不是查 NTFS/PowerShell）。
+  Windows 真机实测：同一台机器上默认 `%TEMP%` 含第三方写 ACE 被拒，私有 TEMP 下首登/复用/
+  读面三档全过。
 
 ### 文档
 

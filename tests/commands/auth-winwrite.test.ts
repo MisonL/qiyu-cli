@@ -84,7 +84,8 @@ describe('auth login：Windows 写序失败的如实报告', () => {
     expect(await login()).toBe(1)
     const e = errorOf()
     expect(e.message).toContain('凭证已写入')
-    expect(e.message).toContain('target-sddl-mismatch')
+    // 文案用的人话（walked through WRITE_REJECTION），不是把成因码原样抛给 Agent。
+    expect(e.message).toContain('实际权限与受限权限不一致')
     expect(e.hint).toContain('Get-Acl')
   })
 
@@ -95,8 +96,10 @@ describe('auth login：Windows 写序失败的如实报告', () => {
     expect(await login()).toBe(1)
     const e = errorOf()
     expect(e.message).toContain('凭证未写入')
-    expect(e.hint).toContain('临时文件仍残留')
+    expect(e.hint).toContain('临时文件可能仍残留')
     expect(e.hint).toContain('.config.json.tmp-1')
+    // 身份未确认的残留不能无条件叫人删除同名文件
+    expect(e.hint).toContain('无法确认时不要删')
   })
 
   it('win32 自检抛异常 → 与 acl-unchecked 同为 config_insecure（退出 1）', async () => {
@@ -115,12 +118,19 @@ describe('auth login：Windows 写序失败的如实报告', () => {
   })
 
   it('写后自检抛异常 → 成功但带 warnings（不能把「没查成」说成「查过且合格」）', async () => {
-    writeConfigFile.mockResolvedValue(undefined)
-    checkPermissions.mockImplementation(() => { throw new Error('probe output null') })
-    expect(await login()).toBe(0)
-    const o = json() as { ok: boolean; meta?: { warnings?: string[] } }
-    expect(o.ok).toBe(true)
-    expect(o.meta?.warnings?.join('\n')).toContain('权限自检未完成')
+    // 显式钉住非 win32：这条测的是 POSIX 分支（win32 的同一异常走 config_insecure）
+    const orig = Object.getOwnPropertyDescriptor(process, 'platform')
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true })
+    try {
+      writeConfigFile.mockResolvedValue(undefined)
+      checkPermissions.mockImplementation(() => { throw new Error('probe output null') })
+      expect(await login()).toBe(0)
+      const o = json() as { ok: boolean; meta?: { warnings?: string[] } }
+      expect(o.ok).toBe(true)
+      expect(o.meta?.warnings?.join('\n')).toContain('权限自检未完成')
+    } finally {
+      if (orig) Object.defineProperty(process, 'platform', orig)
+    }
   })
 })
 

@@ -359,15 +359,20 @@ async function login(argv: string[]): Promise<number> {
       if (aclProblem && !isUndecidableProblem(problem)) {
         aclHint = `${stageText}；可执行：${aclFixCommand(configPath, dirname(configPath), { problem, selfSid: e.selfSid, onDir: e.stage === 'probe' })}`
       } else if (aclProblem) {
-        // 「判不了」（受限令牌/PowerShell 不可用/非 NTFS）：修法是恢复判定能力，不是重建 DACL。
-        aclHint = `${stageText}；判定不了时不会视为「ACL 已合格」：确认 PowerShell 可用、配置位于 NTFS 卷上，`
-          + '并在普通（非受限/非沙箱）会话中重新执行 auth login'
+        // 「判不了」（受限令牌/PowerShell 不可用/非 NTFS/temp 不安全）：修法是恢复判定能力，
+        // 不是重建 DACL。temp-insecure 的修法在临时目录上，不走「查 NTFS/PowerShell」那套。
+        aclHint = problem === 'temp-insecure'
+          ? `${stageText}；${rejection?.fix ?? '把 TEMP 与 TMP 指到仅当前用户可写的目录后重新执行 auth login'}`
+          : `${stageText}；判定不了时不会视为「ACL 已合格」：确认 PowerShell 可用、配置位于 NTFS 卷上，`
+            + '并在普通（非受限/非沙箱）会话中重新执行 auth login'
       } else if (e.wroteTarget) {
         aclHint = `${stageText}；文件内容已更新为新凭证，请用 Get-Acl 复核该文件的 DACL（应受保护、只授当前账户），确认无误后可重新执行 auth login`
       } else {
         aclHint = `${stageText}；${rejection?.fix ?? `请检查 ${dirname(configPath)} 及其上级目录是否存在、盘符可用`}`
         if (e.tmpLeft === true && e.tmpPath !== undefined) {
-          aclHint += `；临时文件仍残留：${e.tmpPath}（受限 ACL，仅当前账户可读），删除后可重试`
+          // 身份未确认时 tmpLeft 也可能是「解不回我们的文件」——不能无条件叫人删同名文件。
+          aclHint += `；临时文件可能仍残留：${e.tmpPath}（受限 ACL，仅当前账户可读）。`
+            + '先确认它确实是本工具创建的那份（受限 ACL、写入时间与本次登录吻合）再删除后重试；无法确认时不要删，它可能是别人的同名文件'
         }
       }
       return fail({
@@ -412,8 +417,11 @@ async function login(argv: string[]): Promise<number> {
         hint: perm.reason === 'acl'
           ? `请执行：${aclFixCommand(configPath, dirname(configPath), aclDetail === undefined ? undefined : { ...aclDetail, parentIsDir: true })}`
           : perm.reason === 'acl-unchecked'
-            ? '请先确认 PowerShell 可用、配置文件放在 NTFS 卷上，再用 icacls 查看当前 ACL；'
-              + '判定不了时本次写入不视为「权限已复核」'
+            ? perm.aclProblem === 'temp-insecure'
+              ? '把 TEMP 与 TMP 指到一个仅当前用户、SYSTEM、Administrators 可写的目录后重新执行 auth login'
+                + '（复核要在 %TEMP% 里编译辅助代码；目录可被他人改写时复核结论不可信）'
+              : '请先确认 PowerShell 可用、配置文件放在 NTFS 卷上，再用 icacls 查看当前 ACL；'
+                + '判定不了时本次写入不视为「权限已复核」'
             : `请执行 chmod ${perm.reason === 'file' ? `600 ${shellPath(configPath)}` : `700 ${shellPath(dirname(configPath))}`}`,
       })
     }

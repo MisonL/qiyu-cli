@@ -567,7 +567,11 @@ describe('aclFixCommand：修复目标必须是真正出事的对象', () => {
   it('属主类成因才追加独立的 /setowner 一步（需管理员权限）', () => {
     const cmd = aclFixCommand(CFG, DIR, { problem: 'untrusted-owner', selfSid: SID })
     expect(cmd).toContain('/setowner "*' + SID + '"')
-    expect(cmd).toContain('icacls $aclPath /setowner')
+    // 这一步必须能**单独复制执行**：不能引用上一行命令里的 $aclPath（未定义时空参）。
+    expect(cmd).not.toContain('icacls $aclPath')
+    expect(cmd).toContain('icacls ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(')
+    // 两个解码点（重建 DACL、改属主）解出的都必须是同一个对象。
+    expect(targets(cmd)).toEqual([CFG, CFG])
   })
   it('读面的 parent-* 指的是 qiyu 目录本身（parentIsDir），不是 ~/.config', () => {
     const cmd = aclFixCommand(CFG, DIR, { problem: 'parent-writable', selfSid: SID, parentIsDir: true })
