@@ -13,7 +13,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   buildDefaultEnv, buildWritePayload, defaultTmpPath, renderWriteScript, commandText, parseWriteOutput,
   runWriteInteractive, CP_PREFIX, READY_LINE, RESULT_PREFIX, judgeCheckpoint, writeConfigFileWin32,
-  WinWriteError, powershellPath, describeWriteRejection, WRITE_PROBLEMS,
+  WinWriteError, powershellPath, describeWriteRejection, WRITE_PROBLEMS, STAGES,
   type SpawnLike, type WriteScriptResult,
   type Stage, type WritePlan,
 } from '../../src/core/win-acl-write.js'
@@ -128,27 +128,33 @@ describe('renderWriteScript：纯 ASCII 骨架', () => {
     expect(script).toContain('[System.IO.Path]::GetTempPath()')
     // null DACL（空 ACE 列表）不是「没人可写」：没有 D: 段 / NO_ACCESS_CONTROL 一律不放行。
     expect(script).toContain('NO_ACCESS_CONTROL')
+    // 属主不受信 → 隐含 WRITE_DAC，判据必须拒绝（不能只看 ACE）。
+    expect(script).toContain('-not ($qgTrust -contains $qgOwner)')
+    // 仅继承给子项的写 ACE 同样致命（Add-Type 产物是子对象）——不允许跳过 INHERIT_ONLY。
+    expect(script).not.toContain('PropagationFlags')
+    // OWNER RIGHTS / CREATOR OWNER 对子对象解析为我们自己，按受信处理。
+    expect(script).toContain("'S-1-3-4'")
+    expect(script).toContain("'S-1-3-0'")
     // 不调用 Get-Acl/Set-Acl（模块在部分宿主加载不了，见 win-env.ts 的注释）。
     expect(script).not.toMatch(/Get-Acl\s+-/)
     expect(script).not.toMatch(/Set-Acl\s+-/)
     expect(script).toContain('GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])')
   })
 
-  it('脚本实际产出的每个成因都在 WRITE_PROBLEMS（漏一个就被 coerceResult 收敛成 script-failed）', () => {
+  it('脚本里每个成因/阶段字面量都在 WRITE_PROBLEMS ∪ STAGES（漏一个就被收敛成 script-failed）', () => {
     const script = renderWriteScript(plan())
-    const emitted = new Set<string>([
-      ...[...script.matchAll(/problem = "([a-z-]+)"/g)].map((m) => m[1]),
-      // 内联三元形态：`{ "already-exists" } else { "create-failed" }`。
-      ...[...script.matchAll(/\{ "([a-z-]+)" \} else \{ "([a-z-]+)" \}/g)].flatMap((m) => [m[1], m[2]]),
-      // 守卫的固定结果行。
-      ...[...script.matchAll(/"problem":"([a-z-]+)"/g)].map((m) => m[1]),
-    ])
-    // 下限：正则本身真的取到了东西（否则空集合恒真）。
-    expect(emitted.size).toBeGreaterThan(25)
-    // 这两码曾漏在集合外（Codex 复查 P2）：脚本会发，Node 不收，结果一律 script-failed。
-    expect(emitted.has('restricted-unparsable')).toBe(true)
-    expect(emitted.has('parent-is-reparse')).toBe(true)
-    for (const code of emitted) expect(WRITE_PROBLEMS.has(code), code).toBe(true)
+    // 机械抽取全部「小写连字符」字符串字面量：成因既有直接赋值，也有动态分支
+    // （`problem = if (...) {..} else { "unexpected-reply" }`）——只匹配 `problem = "..."`
+    // 会漏掉后者（Codex 复查 P3 的 oracle 缺口）。阶段名也是小写连字符，按 STAGES 放行。
+    const literals = new Set<string>([...script.matchAll(/"([a-z]+(?:-[a-z]+)+)"/g)].map((m) => m[1]))
+    // 下限：解析没取到东西时空集合恒真。
+    expect(literals.size).toBeGreaterThan(30)
+    // 这三码分别是：曾漏集合（P2 两码）与动态分支形态（P3）。
+    expect(literals.has('restricted-unparsable')).toBe(true)
+    expect(literals.has('parent-is-reparse')).toBe(true)
+    expect(literals.has('unexpected-reply')).toBe(true)
+    const stages = new Set<string>(STAGES)
+    for (const lit of literals) expect(WRITE_PROBLEMS.has(lit) || stages.has(lit), lit).toBe(true)
   })
 })
 

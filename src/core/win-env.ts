@@ -44,9 +44,11 @@ export function powershellPath(source: NodeJS.ProcessEnv = process.env): string 
  * `%TEMP%` 的另一主体可以替换产物，以当前用户身份执行。写序脚本随后要经 stdin
  * 接收 secret，读面探测的结论也要被信任，所以两侧都必须在 `Add-Type` **之前**判定。
  *
- * 判据：目录上每一条**作用于目录自身**（非 INHERIT_ONLY）的 Allow ACE，若带写类掩码，
- * 其主体必须是当前用户、SYSTEM、Administrators（或属主为本人的 OWNER RIGHTS）。
- * 判不了（访问器抛错、TEMP 缺失）= 拒绝，不放行。
+ * 判据：目录 DACL 存在且非 null；**属主受信**（不受信属主持隐含 WRITE_DAC，能随时改写
+ * 这份 DACL）；并且**任意** Allow ACE（显式/继承/仅继承给子项都算）若带写类掩码，其主体
+ * 必须是当前用户、SYSTEM、Administrators。仅继承给子项的 ACE 同样致命：Add-Type 的编译
+ * 产物正是子对象，别人可以编译后、加载前改它；OWNER RIGHTS / CREATOR OWNER 对子对象解析
+ * 为我们自己，按受信处理。判不了（访问器抛错、TEMP 缺失）= 拒绝，不放行。
  *
  * 守卫自带 `exit 0`：`refuseLine` 是脚本自己约定的拒绝输出（写序是固定 JSON 结果行，
  * 读面是拒绝标记），守卫拒绝时只输出它。
@@ -68,14 +70,19 @@ export function tempGuardPs(refuseLine: string): string {
     '  if (($qgSddl -match "D:") -and ($qgSddl -notmatch "NO_ACCESS_CONTROL")) { $qgOk = $true }',
     '  $qgOwner = $qgAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value',
     "  $qgTrust = @([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544')",
-    "  if ($qgTrust -contains $qgOwner) { $qgTrust += 'S-1-3-4' }",
+    '  # An untrusted owner holds implied WRITE_DAC: it can rewrite this DACL at any time,',
+    '  # so the ACE list below is only as trustworthy as the owner.',
+    '  if (-not ($qgTrust -contains $qgOwner)) { $qgOk = $false }',
+    "  $qgTrust += 'S-1-3-4'",
+    "  $qgTrust += 'S-1-3-0'",
     '  # SID-typed rules: no name translation, so an unresolvable account can never masquerade.',
     '  foreach ($qgAce in $qgAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {',
     "    if ($qgAce.AccessControlType -ne 'Allow') { continue }",
-    '    # Inherit-only ACEs apply to children, not to the temp directory itself.',
-    '    if (([int]$qgAce.PropagationFlags -band 2) -ne 0) { continue }',
     '    # Write-class mask: GENERIC_ALL/WRITE, write/append data, write EA/attributes, delete, WRITE_DAC/OWNER.',
     '    if (([int]$qgAce.FileSystemRights -band 0x500D0116) -eq 0) { continue }',
+    '    # Inherit-only ACEs still matter: the compiled artifacts ARE children, so an ACE that',
+    '    # grants another principal write to children lets it alter the assembly after compile',
+    '    # and before load. (OWNER RIGHTS / CREATOR OWNER above resolve to us for those children.)',
     '    if (-not ($qgTrust -contains $qgAce.IdentityReference.Value)) { $qgOk = $false }',
     '  }',
     '} catch { $qgOk = $false }',

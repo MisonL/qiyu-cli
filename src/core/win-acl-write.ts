@@ -53,7 +53,7 @@ export interface WritePlan {
   tmpPath: string
 }
 
-const STAGES: readonly Stage[] = [
+export const STAGES: readonly Stage[] = [
   'probe', 'create-tmp', 'verify-tmp', 'write-secret', 'close', 'check-reparse', 'replace', 'verify-target', 'done',
 ]
 
