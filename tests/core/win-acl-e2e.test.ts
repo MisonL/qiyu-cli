@@ -132,7 +132,10 @@ describe.runIf(IS_WIN)('写序脚本在真实 PowerShell 上端到端', () => {
       script: renderWriteScript({ configPath: cfg, parentDir: parent, tmpPath: tmp }),
       configPath: cfg, parentDir: parent, tmpPath: tmp, config,
       onCheckpoint: (cp) => { phases.push(cp.phase as string); return judgeCheckpoint(cp) },
-      timeoutMs: 60_000,
+      // 冷启动的 Windows runner 上，第一次 Add-Type 编译（含 csc 与 Defender 扫描）实测
+      // 超过 60s：60s 超时把「正在编译」判成 script-failed（2026-11-29 CI）。这是夹具的
+      // 耐心问题，不是产品行为——放宽到 180s，断言本身不变。
+      timeoutMs: 180_000,
     })
     expect(r).toMatchObject({ ok: true, stage: 'done' })
     expect(phases).toEqual(['parent'])
@@ -148,7 +151,7 @@ describe.runIf(IS_WIN)('写序脚本在真实 PowerShell 上端到端', () => {
     expect(f.aceMask).toBe(0x13019f)
     // tmp 不得残留，目录里只剩 config.json
     expect(readdirSync(parent)).toEqual(['config.json'])
-  }, 120_000)
+  }, 300_000)
 
   it('父目录对 Everyone 有写权限 → probe 阶段 STOP，且不落盘（没有半个配置）', async () => {
     if (!IS_WIN) return
@@ -161,11 +164,11 @@ describe.runIf(IS_WIN)('写序脚本在真实 PowerShell 上端到端', () => {
       script: renderWriteScript({ configPath: cfg, parentDir: parent, tmpPath: tmp }),
       configPath: cfg, parentDir: parent, tmpPath: tmp, config,
       onCheckpoint: (cp) => judgeCheckpoint(cp),
-      timeoutMs: 60_000,
+      timeoutMs: 120_000,
     })
     expect(r).toMatchObject({ ok: false, stage: 'probe', problem: 'parent-writable' })
     expect(readdirSync(parent)).toEqual([])
-  }, 120_000)
+  }, 300_000)
 
   it('%TEMP% 对 Everyone 可写 → 在 Add-Type 之前拒绝（temp-insecure），不落盘', async () => {
     if (!IS_WIN) return
@@ -187,9 +190,9 @@ describe.runIf(IS_WIN)('写序脚本在真实 PowerShell 上端到端', () => {
       script: renderWriteScript({ configPath: cfg, parentDir: parent, tmpPath: tmp }),
       configPath: cfg, parentDir: parent, tmpPath: tmp, config,
       onCheckpoint: (cp) => judgeCheckpoint(cp),
-      timeoutMs: 60_000,
+      timeoutMs: 120_000,
     })
     expect(r).toMatchObject({ ok: false, stage: 'probe', problem: 'temp-insecure' })
     expect(readdirSync(parent)).toEqual([])
-  }, 120_000)
+  }, 300_000)
 })
