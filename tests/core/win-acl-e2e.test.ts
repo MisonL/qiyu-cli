@@ -12,9 +12,19 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runWriteInteractive, judgeCheckpoint, renderWriteScript } from '../../src/core/win-acl-write.js'
-import { powershellPath } from '../../src/core/win-env.js'
+import { pickSafeEnv, powershellPath } from '../../src/core/win-env.js'
 
 const IS_WIN = process.platform === 'win32'
+
+/**
+ * 子进程环境必须与产品一致（白名单，无 `PSModulePath`）。
+ *
+ * GitHub 的 Windows runner 用 pwsh 7 跑步骤，`PSModulePath` 指向 PowerShell 7 的模块目录；
+ * 直接继承时，spawn 出来的 PowerShell 5.1 自动加载会挑中不兼容的 `Microsoft.PowerShell.Security`，
+ * `Set-Acl`/`Get-Acl` 报 "module could not be loaded"（2026-11-29 CI 实测）。产品的
+ * `runWriteInteractive`/`probeWinAcl` 都走 `pickSafeEnv`，夹具必须同口径，否则测的不是产品环境。
+ */
+const PS_ENV = (): NodeJS.ProcessEnv => pickSafeEnv()
 
 /** 用独立的最小 PowerShell 调用做夹具：受保护、单 ACE、全权给当前用户。 */
 function setPrivateAcl(paths: string[], withInherit: boolean): void {
@@ -28,7 +38,7 @@ function setPrivateAcl(paths: string[], withInherit: boolean): void {
       : "$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'FullControl','None','None','Allow')))",
     ...paths.map((p) => `Set-Acl -LiteralPath '${p.replace(/'/g, "''")}' -AclObject $acl`),
   ].join('; ')
-  execFileSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 20_000 })
+  execFileSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 20_000, env: PS_ENV() })
 }
 
 /** 读某个路径的 ACL 事实（独立于产品代码的断言通道）。 */
@@ -52,7 +62,7 @@ function aclFacts(path: string): {
       + ' aceSid=$aceSid; aceMask=$aceMask; aceType=$aceType }'
       + ' | ConvertTo-Json -Compress',
   ].join('; ')
-  const raw = execFileSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 20_000, encoding: 'utf8' })
+  const raw = execFileSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 20_000, encoding: 'utf8', env: PS_ENV() })
   const o = JSON.parse(raw) as {
     owner: string; protected: boolean; aces: number; self: string
     aceSid: string; aceMask: number; aceType: string
