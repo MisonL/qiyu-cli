@@ -9,22 +9,26 @@
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runWriteInteractive, judgeCheckpoint, renderWriteScript } from '../../src/core/win-acl-write.js'
-import { pickSafeEnv, powershellPath } from '../../src/core/win-env.js'
+import { powershellPath } from '../../src/core/win-env.js'
 
 const IS_WIN = process.platform === 'win32'
 
 /**
- * 子进程环境必须与产品一致（白名单，无 `PSModulePath`）。
+ * 夹具子进程的环境：继承当前环境，但把 `PSModulePath` 钉到 **PowerShell 5.1 自己的**模块目录。
  *
- * GitHub 的 Windows runner 用 pwsh 7 跑步骤，`PSModulePath` 指向 PowerShell 7 的模块目录；
- * 直接继承时，spawn 出来的 PowerShell 5.1 自动加载会挑中不兼容的 `Microsoft.PowerShell.Security`，
- * `Set-Acl`/`Get-Acl` 报 "module could not be loaded"（2026-11-29 CI 实测）。产品的
- * `runWriteInteractive`/`probeWinAcl` 都走 `pickSafeEnv`，夹具必须同口径，否则测的不是产品环境。
+ * 为什么（2026-11-29 CI 实测两次）：GitHub 的 Windows runner 用 pwsh 7 跑步骤，`PSModulePath`
+ * 指向 PowerShell 7 的模块；继承时 PS 5.1 的自动加载会挑中不兼容的 `Microsoft.PowerShell.Security`
+ * （`Set-Acl` 报 "module could not be loaded"）；而换成极简白名单又会整段挂住（20s 超时、零输出，
+ * 具体缺哪个变量未定位）。只覆写这一个变量是把「已知能启动」的环境与「正确的模块路径」拼起来。
+ * 产品侧的 spawn 走 `pickSafeEnv`（不含 `PSModulePath`，PS 会用默认路径），不受这个 runner 特性影响。
  */
-const PS_ENV = (): NodeJS.ProcessEnv => pickSafeEnv()
+const PS_ENV = (): NodeJS.ProcessEnv => ({
+  ...process.env,
+  PSModulePath: join(dirname(powershellPath()), 'Modules'),
+})
 
 /** 用独立的最小 PowerShell 调用做夹具：受保护、单 ACE、全权给当前用户。 */
 function setPrivateAcl(paths: string[], withInherit: boolean): void {
@@ -38,7 +42,7 @@ function setPrivateAcl(paths: string[], withInherit: boolean): void {
       : "$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'FullControl','None','None','Allow')))",
     ...paths.map((p) => `Set-Acl -LiteralPath '${p.replace(/'/g, "''")}' -AclObject $acl`),
   ].join('; ')
-  execFileSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 20_000, env: PS_ENV() })
+  execFileSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 60_000, env: PS_ENV() })
 }
 
 /** 读某个路径的 ACL 事实（独立于产品代码的断言通道）。 */
@@ -62,7 +66,7 @@ function aclFacts(path: string): {
       + ' aceSid=$aceSid; aceMask=$aceMask; aceType=$aceType }'
       + ' | ConvertTo-Json -Compress',
   ].join('; ')
-  const raw = execFileSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 20_000, encoding: 'utf8', env: PS_ENV() })
+  const raw = execFileSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 60_000, encoding: 'utf8', env: PS_ENV() })
   const o = JSON.parse(raw) as {
     owner: string; protected: boolean; aces: number; self: string
     aceSid: string; aceMask: number; aceType: string
