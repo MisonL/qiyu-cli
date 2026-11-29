@@ -17,47 +17,51 @@ import { powershellPath } from '../../src/core/win-env.js'
 const IS_WIN = process.platform === 'win32'
 
 /**
- * 夹具子进程的环境：继承当前环境，但把 `PSModulePath` 钉到 **PowerShell 5.1 自己的**模块目录。
- *
- * 为什么（2026-11-29 CI 实测两次）：GitHub 的 Windows runner 用 pwsh 7 跑步骤，`PSModulePath`
- * 指向 PowerShell 7 的模块；继承时 PS 5.1 的自动加载会挑中不兼容的 `Microsoft.PowerShell.Security`
- * （`Set-Acl` 报 "module could not be loaded"）；而换成极简白名单又会整段挂住（20s 超时、零输出，
- * 具体缺哪个变量未定位）。只覆写这一个变量是把「已知能启动」的环境与「正确的模块路径」拼起来。
- * 产品侧的 spawn 走 `pickSafeEnv`（不含 `PSModulePath`，PS 会用默认路径），不受这个 runner 特性影响。
+ * 夹具子进程的环境：继承当前环境，但把 `PSModulePath` 钉到 **PowerShell 5.1 自己的**模块目录
+ * （runner 用 pwsh 7 跑步骤，继承的模块路径指向 PS7 的模块）。
  */
 const PS_ENV = (): NodeJS.ProcessEnv => ({
   ...process.env,
   PSModulePath: join(dirname(powershellPath()), 'Modules'),
 })
 
-/** 用独立的最小 PowerShell 调用做夹具：受保护、单 ACE、全权给当前用户。 */
+/**
+ * 夹具只用 .NET 访问器，**不用** `Get-Acl`/`Set-Acl`。
+ *
+ * 这两个 cmdlet 来自 `Microsoft.PowerShell.Security`；GitHub 的 Windows runner 加载不了该模块
+ * （2026-11-29 两次 CI 实测："module could not be loaded"，与 `PSModulePath` 无关），
+ * 而 `System.IO.*Info` 的访问器没有模块依赖。产品代码同口径（`win-acl.ts` 的探测脚本、
+ * `win-env.ts` 的 %TEMP% 守卫也改成了 .NET）。
+ */
 function setPrivateAcl(paths: string[], withInherit: boolean): void {
   const ps = [
     "$ErrorActionPreference='Stop'",
     '$sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User',
-    '$acl=New-Object System.Security.AccessControl.DirectorySecurity',
+    '$acl=[System.Security.AccessControl.DirectorySecurity]::new()',
     '$acl.SetAccessRuleProtection($true,$false)',
     withInherit
-      ? "$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'FullControl','ContainerInherit, ObjectInherit','None','Allow')))"
-      : "$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'FullControl','None','None','Allow')))",
-    ...paths.map((p) => `Set-Acl -LiteralPath '${p.replace(/'/g, "''")}' -AclObject $acl`),
+      ? "$acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit, ObjectInherit','None','Allow'))"
+      : "$acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','None','None','Allow'))",
+    ...paths.map((p) => `[System.IO.DirectoryInfo]::new('${p.replace(/'/g, "''")}').SetAccessControl($acl)`),
   ].join('; ')
   execFileSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 60_000, env: PS_ENV() })
 }
 
-/** 读某个路径的 ACL 事实（独立于产品代码的断言通道）。 */
+/** 读某个路径的 ACL 事实（独立于产品代码的断言通道；同样只用 .NET 访问器）。 */
 function aclFacts(path: string): {
   owner: string; protected: boolean; aces: number; self: string; aclOwner: boolean
   aceSid: string; aceMask: number; aceType: string
 } {
+  const q = path.replace(/'/g, "''")
   const ps = [
     "$ErrorActionPreference='Stop'",
-    `$a=Get-Acl -LiteralPath '${path.replace(/'/g, "''")}'`,
+    `if ([System.IO.File]::Exists('${q}')) { $a=[System.IO.FileInfo]::new('${q}').GetAccessControl() }`
+      + ` else { $a=[System.IO.DirectoryInfo]::new('${q}').GetAccessControl() }`,
+    '$x=@($a.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]))',
     '$sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
-    '$x=@($a.Access)',
     '$aceSid=""; $aceMask=-1; $aceType=""',
     'if ($x.Count -gt 0) {',
-    '  $aceSid=$x[0].IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value',
+    '  $aceSid=$x[0].IdentityReference.Value',
     '  $aceMask=[int]$x[0].FileSystemRights',
     '  $aceType=[string]$x[0].AccessControlType',
     '}',

@@ -392,15 +392,18 @@ export function evaluateWinAcl(snapshot: ProbeSnapshot): WinAclVerdict {
 /**
  * PowerShell 侧脚本：一次调用同时取文件、父目录的安全描述符与进程令牌。
  *
- * 为什么用 `Get-Acl` 而不是 `icacls`：icacls 的权限文本是本地化的（中文 Windows 输出
- * 不同 token），按文本分流是旧红线；`.Sddl`/ACE 的 SID 与掩码与语言无关。
+ * 为什么用 .NET 的安全描述符访问器而不是 `icacls`：icacls 的权限文本是本地化的（中文
+ * Windows 输出不同 token），按文本分流是旧红线；SDDL/ACE 的 SID 与掩码与语言无关。
+ * 也不用 `Get-Acl`：它来自 Microsoft.PowerShell.Security，部分宿主加载不了该模块
+ * （GitHub Windows runner 2026-11-29 实测），会让探测把「模块不可用」误报成 probe-failed。
  * 路径经环境变量传入，避免命令行引号在中文/空格路径下被吞。
  *
  * 令牌组属性与 restricting SID 用 P/Invoke `GetTokenInformation` 读取——.NET 的
  * `WindowsIdentity.Groups` 不暴露 `SE_GROUP_USE_FOR_DENY_ONLY`，用它会把
  * 「受保护 DACL 只授 deny-only 的 Administrators」判成可读（假绿）。
  */
-const PROBE_SCRIPT = String.raw`
+/** 导出供静态不变式测试：不依赖 Security 模块、守卫排在 Add-Type 之前。 */
+export const PROBE_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -457,20 +460,28 @@ public static class QiyuTok {
 }
 "@
 
+# Do not use Get-Acl: it lives in Microsoft.PowerShell.Security, which some hosts cannot
+# load (GitHub Windows runner, 2026-11-29: "module could not be loaded"), and a probe that
+# fails there would misreport the module problem as probe-failed. The .NET accessors have
+# no module dependency.
 function Get-AclNode([string]$p) {
-  $acl = Get-Acl -LiteralPath $p
+  if ([System.IO.File]::Exists($p)) {
+    $acl = [System.IO.FileInfo]::new($p).GetAccessControl()
+  } else {
+    $acl = [System.IO.DirectoryInfo]::new($p).GetAccessControl()
+  }
   $aces = @()
-  foreach ($ace in $acl.Access) {
+  foreach ($ace in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
     $aces += [pscustomobject]@{
       type        = $ace.AccessControlType.ToString()
       cls         = $ace.GetType().FullName
-      sid         = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+      sid         = $ace.IdentityReference.Value
       mask        = [int]$ace.FileSystemRights
       inheritOnly = ((($ace.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0))
     }
   }
   [pscustomobject]@{
-    sddl          = $acl.Sddl
+    sddl          = $acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::All)
     daclProtected = $acl.AreAccessRulesProtected
     ownerSid      = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
     aces          = $aces

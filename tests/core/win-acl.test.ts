@@ -6,7 +6,7 @@
 
 import { describe, it, expect, beforeEach } from 'vitest'
 import {
-  checkWinAcl, evaluateWinAcl, parseProbeOutput, evaluateDirectoryAcl, isAclProblem,
+  checkWinAcl, evaluateWinAcl, parseProbeOutput, evaluateDirectoryAcl, isAclProblem, PROBE_SCRIPT,
   type AceSnapshot, type AclSnapshot, type ProbeSnapshot, type TokenSnapshot,
 } from '../../src/core/win-acl.js'
 import { __resetPermissionWarnings, checkPermissions } from '../../src/core/config.js'
@@ -260,6 +260,25 @@ describe('探测：输出解析与失败映射', () => {
     expect(parseProbeOutput('not json')).toBeNull()
     expect(parseProbeOutput('{"file":{}}')).toBeNull()
     expect(parseProbeOutput(JSON.stringify({ file: { sddl: 'D:', daclProtected: true, ownerSid: USER, aces: [{ type: 'Allow' }] } }))).toBeNull()
+  })
+
+  it('探测脚本纯 ASCII（PS 5.1 按 ANSI 解码无 BOM UTF-8，中文注释会吞行/报错）', () => {
+    // 2026-11-29 真机：脚本里混进一行中文 // 注释，PS 把 “//” 当命令 → 整段探测失败。
+    expect(PROBE_SCRIPT).toMatch(/^[\x00-\x7F]*$/)
+  })
+
+  it('探测脚本不调用 Get-Acl/Set-Acl（该模块在部分宿主加载不了），%TEMP% 守卫排在 Add-Type 之前', () => {
+    const script = PROBE_SCRIPT
+    // 模块不可用的宿主上，cmdlet 调用会把「环境问题」伪装成 probe-failed；只用 .NET 访问器。
+    expect(script).not.toMatch(/Get-Acl\s+-(LiteralPath|Path)/)
+    expect(script).not.toMatch(/Set-Acl\s+-/)
+    expect(script).toContain('GetAccessControl()')
+    // 守卫必须在 Add-Type 之前判定，否则编译产物可能已被替换（注释里也会出现 "Add-Type"，
+    // 所以锚要落在真正的调用形态上）。
+    const guard = script.indexOf('$qgOk')
+    expect(guard).toBeGreaterThan(0)
+    expect(guard).toBeLessThan(script.indexOf('Add-Type -TypeDefinition'))
+    expect(script).toContain('QIYU-PROBE-REFUSED temp-insecure')
   })
 
   it('探测进程失败 → checked:false + probe-failed（环境问题不归「不安全」）', () => {

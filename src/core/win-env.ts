@@ -46,7 +46,7 @@ export function powershellPath(source: NodeJS.ProcessEnv = process.env): string 
  *
  * 判据：目录上每一条**作用于目录自身**（非 INHERIT_ONLY）的 Allow ACE，若带写类掩码，
  * 其主体必须是当前用户、SYSTEM、Administrators（或属主为本人的 OWNER RIGHTS）。
- * 判不了（`Get-Acl` 失败、主体解不成 SID、TEMP 缺失）= 拒绝，不放行。
+ * 判不了（访问器抛错、TEMP 缺失）= 拒绝，不放行。
  *
  * 守卫自带 `exit 0`：`refuseLine` 是脚本自己约定的拒绝输出（写序是固定 JSON 结果行，
  * 读面是拒绝标记），守卫拒绝时只输出它。
@@ -55,24 +55,28 @@ export function tempGuardPs(refuseLine: string): string {
   return [
     '# Add-Type compiles through the system temp dir: if an untrusted principal can write',
     '# there, it can swap the compiled assembly between compile and load.',
+    '# Pure .NET on purpose: Get-Acl/Set-Acl live in Microsoft.PowerShell.Security, which some',
+    '# hosts cannot load (GitHub Windows runner, 2026-11-29: "module could not be loaded"),',
+    '# and a guard that fails there would refuse every write for the wrong reason.',
     "$qgTmpDir = [System.IO.Path]::GetTempPath().TrimEnd('\\')",
     '$qgOk = $false',
     'try {',
-    '  $qgAcl = Get-Acl -LiteralPath $qgTmpDir',
-    '  $qgMe = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
+    '  $qgAcl = [System.IO.DirectoryInfo]::new($qgTmpDir).GetAccessControl()',
+    '  # A null DACL (no D: section / NO_ACCESS_CONTROL) grants every principal full access;',
+    '  # an empty ACE list must not read as "nobody else can write".',
+    '  $qgSddl = $qgAcl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)',
+    '  if (($qgSddl -match "D:") -and ($qgSddl -notmatch "NO_ACCESS_CONTROL")) { $qgOk = $true }',
     '  $qgOwner = $qgAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value',
-    "  $qgTrust = @($qgMe, 'S-1-5-18', 'S-1-5-32-544')",
+    "  $qgTrust = @([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544')",
     "  if ($qgTrust -contains $qgOwner) { $qgTrust += 'S-1-3-4' }",
-    '  $qgOk = $true',
-    '  foreach ($qgAce in $qgAcl.Access) {',
+    '  # SID-typed rules: no name translation, so an unresolvable account can never masquerade.',
+    '  foreach ($qgAce in $qgAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {',
     "    if ($qgAce.AccessControlType -ne 'Allow') { continue }",
     '    # Inherit-only ACEs apply to children, not to the temp directory itself.',
     '    if (([int]$qgAce.PropagationFlags -band 2) -ne 0) { continue }',
     '    # Write-class mask: GENERIC_ALL/WRITE, write/append data, write EA/attributes, delete, WRITE_DAC/OWNER.',
     '    if (([int]$qgAce.FileSystemRights -band 0x500D0116) -eq 0) { continue }',
-    '    $qgSid = $null',
-    '    try { $qgSid = $qgAce.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $qgSid = $null }',
-    '    if ($null -eq $qgSid -or -not ($qgTrust -contains $qgSid)) { $qgOk = $false }',
+    '    if (-not ($qgTrust -contains $qgAce.IdentityReference.Value)) { $qgOk = $false }',
     '  }',
     '} catch { $qgOk = $false }',
     `if (-not $qgOk) { ${refuseLine}; exit 0 }`,

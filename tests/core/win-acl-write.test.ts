@@ -121,9 +121,32 @@ describe('renderWriteScript：纯 ASCII 骨架', () => {
     // 结果行是固定字面量（不经变量拼接，避免任何外部字节进入协议）。
     expect(line).toContain('QIYU-RESULT {"ok":false,"stage":"probe","problem":"temp-insecure"}')
     expect(line).toContain('exit 0')
-    // 判不了也不放行：Get-Acl 异常落进 catch → $qgOk=$false。
+    // 判不了也不放行：访问器异常落进 catch → $qgOk=$false。
     expect(script).toContain('} catch { $qgOk = $false }')
     expect(script).toContain('[System.IO.Path]::GetTempPath()')
+    // null DACL（空 ACE 列表）不是「没人可写」：没有 D: 段 / NO_ACCESS_CONTROL 一律不放行。
+    expect(script).toContain('NO_ACCESS_CONTROL')
+    // 不调用 Get-Acl/Set-Acl（模块在部分宿主加载不了，见 win-env.ts 的注释）。
+    expect(script).not.toMatch(/Get-Acl\s+-/)
+    expect(script).not.toMatch(/Set-Acl\s+-/)
+    expect(script).toContain('GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])')
+  })
+
+  it('脚本实际产出的每个成因都在 WRITE_PROBLEMS（漏一个就被 coerceResult 收敛成 script-failed）', () => {
+    const script = renderWriteScript(plan())
+    const emitted = new Set<string>([
+      ...[...script.matchAll(/problem = "([a-z-]+)"/g)].map((m) => m[1]),
+      // 内联三元形态：`{ "already-exists" } else { "create-failed" }`。
+      ...[...script.matchAll(/\{ "([a-z-]+)" \} else \{ "([a-z-]+)" \}/g)].flatMap((m) => [m[1], m[2]]),
+      // 守卫的固定结果行。
+      ...[...script.matchAll(/"problem":"([a-z-]+)"/g)].map((m) => m[1]),
+    ])
+    // 下限：正则本身真的取到了东西（否则空集合恒真）。
+    expect(emitted.size).toBeGreaterThan(25)
+    // 这两码曾漏在集合外（Codex 复查 P2）：脚本会发，Node 不收，结果一律 script-failed。
+    expect(emitted.has('restricted-unparsable')).toBe(true)
+    expect(emitted.has('parent-is-reparse')).toBe(true)
+    for (const code of emitted) expect(WRITE_PROBLEMS.has(code), code).toBe(true)
   })
 })
 

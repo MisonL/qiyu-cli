@@ -1007,10 +1007,12 @@ const FAILED: WriteScriptResult = { ok: false, stage: 'probe', problem: 'script-
  * 导出供不变式测试：集合里每个成因都必须有 `WRITE_REJECTION` 文案。 */
 export const WRITE_PROBLEMS: ReadonlySet<string> = new Set([
   'temp-insecure',
-  'missing-paths', 'parent-open-failed', 'parent-create-failed', 'ancestor-open-failed', 'ancestor-unparsable',
+  'missing-paths', 'parent-open-failed', 'parent-create-failed', 'parent-is-reparse', 'ancestor-open-failed', 'ancestor-unparsable',
   'ancestor-identity-failed', 'ancestor-identity-mismatch', 'ancestor-is-reparse', 'dir-open-failed',
   'dir-create-failed', 'identity-failed', 'reparse-check-failed', 'token-groups-failed', 'parent-unparsable',
   'dir-unparsable', 'already-exists', 'create-failed', 'sddl-mismatch', 'no-decision', 'unexpected-reply',
+  // 脚本直接产出、必须放行的两码（此前漏在集合外，被 coerceResult 收敛成 script-failed）。
+  'restricted-unparsable',
   'missing-payload', 'write-failed', 'readback-mismatch', 'close-failed', 'target-is-reparse', 'replace-failed',
   'target-open-failed', 'target-identity-mismatch', 'target-sddl-mismatch', 'target-owner-mismatch',
   'parent-acl-changed', 'qiyu-acl-changed', 'ancestor-acl-changed', 'script-error', 'script-failed', 'interrupted',
