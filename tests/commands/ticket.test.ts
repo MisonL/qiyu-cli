@@ -1,0 +1,302 @@
+// tests/commands/ticket.test.ts —— 2026-12-01 工单写命令族：`qiyu ticket <sub>`。
+//
+// 形态沿 tests/commands/kb.test.ts：隔离 HOME + fetch 打桩 + spy stdout/stderr；
+// 名称解析用临时 DuckDB 夹具。**全程不打真实七鱼服务**（fetch 被 vi.stubGlobal 替换）。
+import { describe, expect, vi, beforeEach, afterEach } from 'vitest'
+import { it, captureSinks } from '../helpers/capture.js'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { ticketCommand } from '../../src/commands/ticket.js'
+import { createDuckDbStore } from '../../src/store/duckdb.js'
+import { __resetBuckets } from '../../src/core/http.js'
+
+vi.setConfig({ testTimeout: 20_000 })
+
+let home = ''
+let out = ''
+let err = ''
+const dbPath = (): string => join(home, 'q.db')
+
+beforeEach(() => {
+  out = ''; err = ''
+  home = mkdtempSync(join(tmpdir(), 'qiyu-ticket-'))
+  vi.stubEnv('HOME', home); vi.stubEnv('USERPROFILE', home); vi.stubEnv('QIYU_PROFILE', '')
+  vi.stubEnv('QIYU_APP_KEY', 'k-test'); vi.stubEnv('QIYU_APP_SECRET', 's-test')
+  __resetBuckets()
+  captureSinks((s) => { out += s }, (s) => { err += s })
+})
+afterEach(() => {
+  vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals()
+  rmSync(home, { recursive: true, force: true })
+})
+
+const parsed = (): Record<string, unknown> => JSON.parse(out) as Record<string, unknown>
+const errorOf = (): Record<string, unknown> => parsed().error as Record<string, unknown>
+const meta = (): Record<string, unknown> => (parsed().meta ?? {}) as Record<string, unknown>
+
+/** fetch 打桩：返回给定 JSON body（200），记录调用。 */
+function stubFetch(body: unknown = { code: 200, data: { id: 1 } }): ReturnType<typeof vi.fn> {
+  const spy = vi.fn(() => Promise.resolve(new Response(JSON.stringify(body),
+    { status: 200, headers: { 'content-type': 'application/json' } })))
+  vi.stubGlobal('fetch', spy)
+  return spy
+}
+function bodyOf(spy: ReturnType<typeof vi.fn>, n = 1): Record<string, unknown> {
+  expect(spy).toHaveBeenCalledTimes(n)
+  const init = (spy.mock.calls[n - 1] as unknown[])[1] as RequestInit
+  return JSON.parse(String(init.body)) as Record<string, unknown>
+}
+
+async function seed(): Promise<void> {
+  const s = await createDuckDbStore({ backend: 'duckdb', path: dbPath(), readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+  await s.init()
+  const staffRow = (id: string, username: string, realname: string | null, nickname: string | null) => ({
+    id, username, realname, nickname, role: '0', roleId: null, status: '1',
+    createtime: null, updateTime: null, email: null, phone: null, workNumber: null,
+    maxServiceCount: null, skillScoreChat: null, skillScoreIpcc: null, groupInfo: null,
+    synchronized_at: '2026-12-01T00:00:00.000Z',
+  })
+  await s.upsert('staff', [
+    staffRow('1001', 'u001', '张三', '小三'),
+    staffRow('3002', 'u002', '张三', '阿二'), // realname 与 1001 撞名
+  ])
+  await s.upsert('staff_groups', [
+    { id: '4001', name: '客服中心/售后', synchronized_at: '2026-12-01T00:00:00.000Z' },
+    { id: '4002', name: '区域/华东/售后', synchronized_at: '2026-12-01T00:00:00.000Z' },
+  ])
+  await s.close()
+}
+const DB = (): string[] => ['--db', dbPath()]
+
+describe('ticket —— 门禁与 preview', () => {
+  it('无 --yes → 退出码 4、带 preview、确认字段齐全、fetch 零调用', async () => {
+    const spy = stubFetch()
+    expect(await ticketCommand(['reply', '--ticket-id', '42', '--staff', '1001', '--comment', '已处理'])).toBe(4)
+    expect(spy).not.toHaveBeenCalled()
+    const e = errorOf()
+    expect(e.kind).toBe('needs_confirmation')
+    expect(e.confirm_required).toBe(true)
+    expect(e.confirm_arg).toBe('--yes')
+    expect(e.risk).toBe('irreversible')
+    expect(e.target).toBe('ticket.reply')
+    expect(e.preview).toMatchObject({ ticketId: 42, staffId: 1001, comment: '已处理', attachments: [] })
+    expect(String(e.hint)).toContain('人类')
+  })
+
+  it('preview 与真实发送体逐键相等（不同阶段跑同一参数）', async () => {
+    await ticketCommand(['apply', '--ticket-id', '7', '--staff', '1001'])
+    const preview = errorOf().preview as Record<string, unknown>
+    out = ''
+    const spy = stubFetch()
+    expect(await ticketCommand(['apply', '--ticket-id', '7', '--staff', '1001', '--yes'])).toBe(0)
+    expect(bodyOf(spy)).toEqual(preview)
+  })
+
+  it('有 --yes → 恰一次 POST，body 逐键断言，meta 带 unverified_endpoint 与 applied', async () => {
+    const spy = stubFetch({ code: 200, data: { ok: true } })
+    expect(await ticketCommand(['reply', '--ticket-id', '42', '--staff', '1001', '--comment', '已处理', '--yes'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ ticketId: 42, staffId: 1001, comment: '已处理', attachments: [] })
+    expect(meta().unverified_endpoint).toBe(true)
+    expect(meta().endpoint).toBe('ticket.reply')
+    expect(meta().applied).toEqual({ ticketId: 42, staffId: 1001, comment: '已处理', attachments: [] })
+  })
+})
+
+describe('ticket —— 本地校验（触网前）', () => {
+  it('控制字符（除换行/制表符）→ 退出码 2：保证 preview 与真实发送体逐字节一致', async () => {
+    const spy = stubFetch()
+    expect(await ticketCommand(['reply', '--ticket-id', '1', '--staff', '1',
+      '--comment', '坏\u0007字节'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    expect(err).toContain('控制字符')
+    // 换行是合法的（多行回复很常见）。
+    expect(await ticketCommand(['reply', '--ticket-id', '1', '--staff', '1',
+      '--comment', '第一行\n第二行', '--yes'])).toBe(0)
+    expect(bodyOf(spy)).toMatchObject({ comment: '第一行\n第二行' })
+  })
+
+  it('properties 按字符串发送（文档 ≤1024 字符）；非法 JSON / 超长 → 退出码 2', async () => {
+    const spy = stubFetch()
+    await ticketCommand(['create', '--title', 't', '--content', 'c', '--unique-id', 'u', '--staff', '1',
+      '--uid', 'x', '--properties', '[{"k":"v"}]', '--yes'])
+    // 原样字符串（不是解析后的数组）：服务端按「json格式字符串」接收。
+    expect(bodyOf(spy)).toMatchObject({ properties: '[{"k":"v"}]' })
+    expect(await ticketCommand(['create', '--title', 't', '--content', 'c', '--unique-id', 'u',
+      '--staff', '1', '--uid', 'x', '--properties', '{坏'])).toBe(2)
+    expect(await ticketCommand(['create', '--title', 't', '--content', 'c', '--unique-id', 'u',
+      '--staff', '1', '--uid', 'x', '--properties', JSON.stringify({ k: 'v'.repeat(1024) })])).toBe(2)
+  })
+
+  it('create 的 typeId=0 合法（文档：0 表示未分类）', async () => {
+    const spy = stubFetch()
+    await ticketCommand(['create', '--title', 't', '--content', 'c', '--unique-id', 'u', '--staff', '1',
+      '--uid', 'x', '--type-id', '0', '--yes'])
+    expect(bodyOf(spy)).toMatchObject({ typeId: 0 })
+  })
+
+  it('create 缺 title → 退出码 2 且 fetch 零调用', async () => {
+    const spy = stubFetch()
+    expect(await ticketCommand(['create', '--content', 'c', '--unique-id', 'u', '--staff', '1', '--uid', 'x'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    expect(err).toContain('--title')
+  })
+
+  it('create 的 title 超 30 字符 → 退出码 2（文档上限）', async () => {
+    const spy = stubFetch()
+    expect(await ticketCommand(['create', '--title', 'x'.repeat(31), '--content', 'c', '--unique-id', 'u',
+      '--staff', '1', '--uid', 'x'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    expect(err).toContain('30')
+  })
+
+  it('create 的 uid/userMobile 都没有 → 退出码 2', async () => {
+    expect(await ticketCommand(['create', '--title', 't', '--content', 'c', '--unique-id', 'u', '--staff', '1'])).toBe(2)
+  })
+
+  it('create 的 priority 不在 5/8/10 → 退出码 2', async () => {
+    expect(await ticketCommand(['create', '--title', 't', '--content', 'c', '--unique-id', 'u', '--staff', '1',
+      '--uid', 'x', '--priority', '7'])).toBe(2)
+  })
+
+  it('reopen 目标两个都给 / 都不给 → 退出码 2', async () => {
+    expect(await ticketCommand(['reopen', '--ticket-id', '1', '--staff', '1', '--comment', 'c'])).toBe(2)
+    expect(await ticketCommand(['reopen', '--ticket-id', '1', '--staff', '1', '--comment', 'c',
+      '--assignee', '1', '--group', '2'])).toBe(2)
+  })
+
+  it('modify 非 custom 却给 --custom-id → 退出码 2', async () => {
+    expect(await ticketCommand(['modify', '--ticket-id', '1', '--staff', '1', '--type', 'title',
+      '--value', 'x', '--custom-id', '3'])).toBe(2)
+  })
+
+  it('followers 的 --follow/--unfollow 同给 → 退出码 2', async () => {
+    expect(await ticketCommand(['followers', '--ticket-id', '1', '--staff', '1', '--follow', '--unfollow',
+      '--follower', '2'])).toBe(2)
+  })
+})
+
+describe('ticket —— body 映射', () => {
+  it('modify title → type=1、customId/fieldId=0', async () => {
+    const spy = stubFetch()
+    expect(await ticketCommand(['modify', '--ticket-id', '5', '--staff', '1001', '--type', 'title',
+      '--value', '新标题', '--yes'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ ticketId: 5, staffId: 1001, type: 1, customId: 0, fieldId: 0, value: '新标题' })
+  })
+
+  it('modify custom → type=0、customId/fieldId 来自参数', async () => {
+    const spy = stubFetch()
+    await ticketCommand(['modify', '--ticket-id', '5', '--staff', '1001', '--type', 'custom',
+      '--custom-id', '30', '--field-id', '40', '--value', 'v', '--yes'])
+    expect(bodyOf(spy)).toMatchObject({ type: 0, customId: 30, fieldId: 40 })
+  })
+
+  it('transfer → targetStaffId；reopen → targetStaff（字段名按 params 表原样）', async () => {
+    let spy = stubFetch()
+    await ticketCommand(['transfer', '--ticket-id', '5', '--staff', '1001', '--assignee', '3002', '--yes'])
+    expect(bodyOf(spy)).toMatchObject({ targetStaffId: 3002 })
+    out = ''
+    spy = stubFetch()
+    await ticketCommand(['reopen', '--ticket-id', '5', '--staff', '1001', '--comment', 'c', '--group', '4001', '--yes'])
+    expect(bodyOf(spy)).toMatchObject({ targetGroup: 4001 })
+  })
+
+  it('finish 未给 comment/attachments → body 不含这两个键（不补空数组）', async () => {
+    const spy = stubFetch()
+    await ticketCommand(['finish', '--ticket-id', '5', '--staff', '1001', '--yes'])
+    expect(bodyOf(spy)).toEqual({ ticketId: 5, staffId: 1001 })
+  })
+
+  it('batch-modify 超 20 项 → 退出码 2', async () => {
+    const fields = JSON.stringify(Array.from({ length: 21 }, (_, i) => ({ fieldId: i })))
+    expect(await ticketCommand(['batch-modify', '--ticket-id', '1', '--staff', '1',
+      '--custom-fields', fields, '--yes'])).toBe(2)
+  })
+})
+
+describe('ticket —— 名称解析（本地库）', () => {
+  it('数字 id 不读库（库不存在也能构造 preview）', async () => {
+    stubFetch()
+    expect(await ticketCommand(['apply', '--ticket-id', '1', '--staff', '999', '--db', join(home, 'nope.db')])).toBe(4)
+    expect(errorOf().preview).toMatchObject({ staffId: 999 })
+  })
+
+  it('username 唯一命中 → body.staffId 为解析 id、meta.resolved 带 matched_by', async () => {
+    await seed()
+    const spy = stubFetch()
+    expect(await ticketCommand(['apply', '--ticket-id', '1', '--staff', 'u001', ...DB(), '--yes'])).toBe(0)
+    expect(bodyOf(spy)).toMatchObject({ staffId: 1001 })
+    expect(meta().resolved).toMatchObject({ staff: { input: 'u001', id: '1001',
+      matched_by: ['username'], synchronized_at: '2026-12-01T00:00:00.000Z' } })
+  })
+
+  it('展示名重名 → kind: ambiguous，拒发（fetch 零调用）', async () => {
+    await seed()
+    const spy = stubFetch()
+    expect(await ticketCommand(['apply', '--ticket-id', '1', '--staff', '张三', ...DB(), '--yes'])).toBe(1)
+    expect(spy).not.toHaveBeenCalled()
+    const e = errorOf()
+    expect(e.kind).toBe('ambiguous')
+    expect((e.candidates as unknown[])).toHaveLength(2)
+  })
+
+  it('名字 0 命中 → 退出码 2 且 hint 点名同步诊断（含本次库路径）', async () => {
+    await seed()
+    expect(await ticketCommand(['apply', '--ticket-id', '1', '--staff', '不存在', ...DB()])).toBe(2)
+    expect(err).toContain('不存在')
+    const hint = String(errorOf().hint)
+    expect(hint).toContain('sync run')
+    expect(hint).toContain(dbPath()) // 复现本次 --db 选择
+  })
+
+  it('组名完整路径 → targetGroupId；裸叶子跨父撞名 → ambiguous', async () => {
+    await seed()
+    let spy = stubFetch()
+    await ticketCommand(['transfer', '--ticket-id', '1', '--staff', '1001', '--group', '客服中心/售后', ...DB(), '--yes'])
+    expect(bodyOf(spy)).toMatchObject({ targetGroupId: 4001 })
+    out = ''
+    spy = stubFetch()
+    expect(await ticketCommand(['transfer', '--ticket-id', '1', '--staff', '1001', '--group', '售后', ...DB(), '--yes'])).toBe(1)
+    expect(errorOf().kind).toBe('ambiguous')
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('followers 的 --follower 可重复并逐个解析', async () => {
+    await seed()
+    const spy = stubFetch()
+    await ticketCommand(['followers', '--ticket-id', '1', '--staff', '1001', '--follow',
+      '--follower', 'u001', '--follower', '3002', ...DB(), '--yes'])
+    expect(bodyOf(spy)).toMatchObject({ optype: 0, followers: [1001, 3002] })
+  })
+})
+
+describe('ticket —— 通用行为', () => {
+  it('凭证缺失 → 错误信封与 api call 同口径带 unverified_endpoint', async () => {
+    vi.stubEnv('QIYU_APP_KEY', '')
+    vi.stubEnv('QIYU_APP_SECRET', '')
+    expect(await ticketCommand(['apply', '--ticket-id', '1', '--staff', '1', '--yes'])).toBe(1)
+    expect(errorOf().kind).toBe('auth_missing')
+    expect(errorOf().unverified_endpoint).toBe(true)
+  })
+
+  it('未知子命令 → 退出码 2 并列出可用子命令', async () => {
+    expect(await ticketCommand(['serch'])).toBe(2)
+    expect(err).toContain('serch')
+    expect(err).toContain('create')
+  })
+
+  it('--help 走 stdout 退出码 0（纯文本，不含 Markdown 加粗）', async () => {
+    expect(await ticketCommand(['--help'])).toBe(0)
+    expect(out).toContain('qiyu ticket')
+    expect(out).not.toContain('**')
+  })
+
+  it('图例覆盖 data/meta 关键键', async () => {
+    stubFetch()
+    await ticketCommand(['apply', '--ticket-id', '1', '--staff', '1', '--yes'])
+    const notes = meta().field_notes as Record<string, string>
+    for (const k of ['data', 'endpoint', 'applied', 'unverified_endpoint', 'preview']) {
+      expect(notes[k], `图例缺 ${k}`).toBeTruthy()
+    }
+  })
+})

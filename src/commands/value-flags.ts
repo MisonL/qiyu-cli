@@ -29,6 +29,12 @@ export interface ParsedValueFlags {
   values: Map<string, string>
   /** 出现过的布尔 flag（`--pretty` / `--help` 等）。 */
   bools: Set<string>
+  /**
+   * `kind: 'repeatable'` 的 flag 的全部取值，按出现顺序（`--follower a --follower b`
+   * → `multi.get('--follower') === ['a','b']`）。普通 `kind: 'value'` 不在这里出现 ——
+   * 重复给仍然报错（静默丢值比报错糟）。
+   */
+  multi: Map<string, string[]>
 }
 
 /**
@@ -46,6 +52,7 @@ export function parseValueFlags(
   const known = new Map(flags.map((f) => [f.name, f]))
   const values = new Map<string, string>()
   const bools = new Set<string>()
+  const multi = new Map<string, string[]>()
   const unknown: string[] = []
   const positionals: string[] = []
 
@@ -55,7 +62,10 @@ export function parseValueFlags(
     const spec = known.get(a)
     if (spec === undefined) { unknown.push(a); continue }
     if (spec.kind === 'bool') { bools.add(a); continue }
-    if (values.has(a)) throw new ValueFlagError(`${a} 只能出现一次（重复出现会静默丢掉其中一个取值）`)
+    const repeatable = spec.kind === 'repeatable'
+    if (!repeatable && values.has(a)) {
+      throw new ValueFlagError(`${a} 只能出现一次（重复出现会静默丢掉其中一个取值）`)
+    }
     const next = argv[i + 1]
     if (next === undefined) throw new ValueFlagError(`${a} 缺少取值`)
     // 取值以 `-` 开头时按缺值处理（否则 `--name --pretty` 会把 flag 静默吞成取值）。
@@ -65,7 +75,13 @@ export function parseValueFlags(
       throw new ValueFlagError(`${a} 缺少取值：下一个参数 ${describeArgs([next])} 以 - 开头，`
         + '会被当作参数名（本 CLI 没有 --flag=value 写法，取值不能以 - 开头）')
     }
-    values.set(a, next)
+    if (repeatable) {
+      const arr = multi.get(a) ?? []
+      arr.push(next)
+      multi.set(a, arr)
+    } else {
+      values.set(a, next)
+    }
     i++   // 取值已消费：它不是位置参数
   }
 
@@ -76,7 +92,7 @@ export function parseValueFlags(
   if (positionals.length > 0) {
     throw new ValueFlagError(`未知参数：${describeArgs(positionals)}。qiyu ${opts.command} 不接受位置参数`)
   }
-  return { values, bools }
+  return { values, bools, multi }
 }
 
 /**

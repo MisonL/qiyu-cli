@@ -7,7 +7,7 @@
 //
 // 排序不是契约（`path` 自描述），消费者自行按需索引。但**不得**在这里合并/改写任何
 // spec：它是各模块声明的并集，唯一性由 `tests/commands/command-tree.test.ts` 钉住
-// （24 条叶命令 + tree 不变量；2026-11-30 只读语义层交付后由 20 增至 24）。
+// （34 条叶命令 + tree 不变量；2026-12-01 工单写族交付后由 24 增至 34）。
 //
 // skill 三条（`skill install/check/where`）的 spec 在 `skill-specs.ts` 这个**叶子模块**里，
 // 而不是 `commands/skill.ts`：G3 审查 C1。本文件 import 各命令模块，若再 import
@@ -23,11 +23,12 @@ import { STATS_SPECS } from './stats.js'
 import { SKILL_SPECS } from './skill-specs.js'
 import { KB_SPECS } from './kb.js'
 import { RESOLVE_SPECS } from './resolve.js'
+import { TICKET_SPECS } from './ticket.js'
 import type { CommandSpec } from './spec-types.js'
 
 export const COMMAND_TREE: CommandSpec[] = [
   ...AUTH_SPECS, ...API_SPECS, ...STORE_SPECS, ...SYNC_SPECS, ...DB_SPECS, ...QUERY_SPECS, ...STATS_SPECS,
   ...SKILL_SPECS,
   // 只读语义层（2026-11-30）：`kb` 走实时通道（零 DuckDB）、`resolve` 走本地库（零外呼）。
-  ...KB_SPECS, ...RESOLVE_SPECS,
+  ...KB_SPECS, ...RESOLVE_SPECS, ...TICKET_SPECS,
 ]

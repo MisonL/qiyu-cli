@@ -36,6 +36,7 @@ import { runFieldNotes, statusFieldNotes, verifyFieldNotes, tasksFieldNotes, syn
 import { createDuckDbStore } from '../src/store/duckdb.js'
 import { resolveCommand } from '../src/commands/resolve.js'
 import { kbCommand } from '../src/commands/kb.js'
+import { ticketCommand } from '../src/commands/ticket.js'
 
 vi.setConfig({ testTimeout: 40_000 })
 
@@ -219,6 +220,12 @@ const OPAQUE: Record<string, string[]> = {
   // `kb detail` 的厂商载荷：字段集合随接口文档变化（本 CLI 不裁剪），图例以 `data` 为锚
   // 解释整块对象，不逐字段承诺 —— 与 `api call` 的 `data` 同形。
   'kb detail': ['data'],
+  // ticket 写端点的响应载荷从未实测（envelope:null）：data 是 normalize 解包后的厂商载荷，
+  // 形状未知 —— 图例以 `data` 为锚整块解释并点破宽松信封误判成功，不逐字段承诺。
+  'ticket apply': ['data'],
+  'ticket transfer': ['data'],
+  'ticket reopen': ['data'],
+  'ticket followers': ['data'],
 }
 
 describe.each([
@@ -318,6 +325,106 @@ describe.each([
       { status: 200, headers: { 'content-type': 'application/json' } }))))
     try {
       await ok(() => kbCommand(['categories', '--robot-id', '1']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  // ticket 写族：10 条子命令共用同一 ticketFieldNotes() 与同一输出形状
+  // （data=payload / endpoint / applied / resolved / unverified_endpoint），
+  // 差异只在 applied 的键集（它是容器粗说明，不逐键枚举）与 resolved 的子树。
+  // 这里覆盖三种 resolved 形态：①最小 body（apply，staff）；②目标二选一（transfer，
+  // assignee+group）；③数组（followers，多员工解析）。其余七条形状同源不逐条列。
+  ['ticket apply', async (): Promise<void> => {
+    // staff 用**名字**解析（数字 id 不解析、不开库，resolved.staff 就不会出现，
+    // 该子树的图例也就永远不被检查）。
+    await fresh()
+    const st = await createDuckDbStore(
+      { backend: 'duckdb', path: dbPath(), readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    await st.upsert('staff', [{
+      id: '1001', username: 'u001', realname: null, nickname: null, role: '0', roleId: null,
+      status: '1', createtime: null, updateTime: null, email: null, phone: null, workNumber: null,
+      maxServiceCount: null, skillScoreChat: null, skillScoreIpcc: null, groupInfo: null,
+      synchronized_at: '2026-12-01T00:00:00.000Z',
+    }])
+    await st.close()
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, data: { id: 9 } }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      await ok(() => ticketCommand(['apply', '--ticket-id', '5', '--staff', 'u001', '--db', dbPath(), '--yes']))
+      expect((meta().resolved as Record<string, unknown>).staff, 'fixture 必须真的产生 staff 解析')
+        .toBeTruthy()
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  ['ticket transfer', async (): Promise<void> => {
+    await fresh()
+    const st = await createDuckDbStore(
+      { backend: 'duckdb', path: dbPath(), readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    await st.upsert('staff', [{
+      id: '1001', username: 'u001', realname: null, nickname: null, role: '0', roleId: null,
+      status: '1', createtime: null, updateTime: null, email: null, phone: null, workNumber: null,
+      maxServiceCount: null, skillScoreChat: null, skillScoreIpcc: null, groupInfo: null,
+      synchronized_at: '2026-12-01T00:00:00.000Z',
+    }])
+    await st.upsert('staff_groups', [{ id: '4001', name: '客服中心/售后', synchronized_at: '2026-12-01T00:00:00.000Z' }])
+    await st.close()
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, data: { ok: true } }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      await ok(() => ticketCommand(['transfer', '--ticket-id', '5', '--staff', 'u001',
+        '--assignee', '1001', '--db', dbPath(), '--yes']))
+      expect((meta().resolved as Record<string, unknown>).assignee, 'fixture 必须真的产生 assignee 解析')
+        .toBeTruthy()
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  ['ticket reopen', async (): Promise<void> => {
+    await fresh()
+    const st = await createDuckDbStore(
+      { backend: 'duckdb', path: dbPath(), readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    await st.upsert('staff', [{
+      id: '1001', username: 'u001', realname: null, nickname: null, role: '0', roleId: null,
+      status: '1', createtime: null, updateTime: null, email: null, phone: null, workNumber: null,
+      maxServiceCount: null, skillScoreChat: null, skillScoreIpcc: null, groupInfo: null,
+      synchronized_at: '2026-12-01T00:00:00.000Z',
+    }])
+    await st.upsert('staff_groups', [{ id: '4001', name: '客服中心/售后', synchronized_at: '2026-12-01T00:00:00.000Z' }])
+    await st.close()
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, data: { ok: true } }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      await ok(() => ticketCommand(['reopen', '--ticket-id', '5', '--staff', '1001', '--comment', 'c',
+        '--group', '客服中心/售后', '--db', dbPath(), '--yes']))
+      expect((meta().resolved as Record<string, unknown>).group, 'fixture 必须真的产生 group 解析')
+        .toBeTruthy()
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  ['ticket followers', async (): Promise<void> => {
+    await fresh()
+    const st = await createDuckDbStore(
+      { backend: 'duckdb', path: dbPath(), readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    await st.upsert('staff', [
+      { id: '1001', username: 'u001', realname: null, nickname: null, role: '0', roleId: null,
+        status: '1', createtime: null, updateTime: null, email: null, phone: null, workNumber: null,
+        maxServiceCount: null, skillScoreChat: null, skillScoreIpcc: null, groupInfo: null,
+        synchronized_at: '2026-12-01T00:00:00.000Z' },
+      { id: '3002', username: 'u002', realname: null, nickname: null, role: '0', roleId: null,
+        status: '1', createtime: null, updateTime: null, email: null, phone: null, workNumber: null,
+        maxServiceCount: null, skillScoreChat: null, skillScoreIpcc: null, groupInfo: null,
+        synchronized_at: '2026-12-01T00:00:00.000Z' },
+    ])
+    await st.close()
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, data: { ok: true } }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      await ok(() => ticketCommand(['followers', '--ticket-id', '5', '--staff', '1001', '--follow',
+        '--follower', 'u001', '--follower', 'u002', '--db', dbPath(), '--yes']))
+      const r = (meta().resolved as Record<string, unknown>).followers as unknown[]
+      expect(r?.length, 'fixture 必须真的产生 followers 解析数组').toBe(2)
     } finally { vi.stubGlobal('fetch', realFetch) }
   }],
   // resolve 的两种形态（客服 / 组）字段集不同 —— 一次运行无法覆盖两者，所以 body 里

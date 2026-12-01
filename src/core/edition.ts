@@ -28,8 +28,12 @@
  *     `kind: ambiguous` 动作（含 `candidates` 处理）。**必须递增**：新正文引用
  *     `qiyu kb …` / `qiyu resolve …` 两类命令、并要求按 `ambiguous` 分支 —— 0.2.4 的 CLI
  *     既没有这两类命令，也从不会产出该 kind，旧 CLI 配新正文会把 Agent 引向不存在的入口。
+ *   · 4 —— 2026-12-01：工单写命令族交付。`SKILL.md` 路由表新增 `ticket` 写族行及判据
+ *     （--yes 门禁、preview、只读复核、快照 id 可能过期）；`errors.md` 补写族专用
+ *     `needs_confirmation` 与 ambiguous 拒发语义。**必须递增**：0.2.4 的 CLI 没有 ticket
+ *     命令，旧 CLI 配新正文会把 Agent 引向不存在的入口。
  */
-export const SKILL_CONTRACT_VERSION = 3
+export const SKILL_CONTRACT_VERSION = 4
 
 /** 包版本占位值；构建期被 copy-assets.mjs 替换为 package.json 的 version。 */
 export const PACKAGE_VERSION = '0.0.0-dev'

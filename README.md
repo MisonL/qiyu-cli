@@ -292,6 +292,29 @@ qiyu kb detail --robot-id <id> --knowledge-id <id>
 qiyu kb categories --robot-id <id>   知识库分类树（按 robotId 隔离）
 qiyu resolve --name <名字> [--by auto|username|realname|nickname]
                                      名字 → id（客服/客服组；本地库零外呼，重名返回候选不替你选）
+qiyu ticket create --title T --content C --unique-id U --staff S (--uid I | --user-mobile M) [...]
+                                     建工单（title≤30、content≤3000；uid/userMobile 至少一个）
+qiyu ticket reply --ticket-id <id> --staff S --comment C
+                                     回复工单（attachments 文档标必填，未给时发 []）
+qiyu ticket finish --ticket-id <id> --staff S [--comment C]
+                                     完成工单（comment/attachments 可选，未给不发该键）
+qiyu ticket reopen --ticket-id <id> --staff S --comment C (--assignee S | --group G)
+                                     重开工单并指派（目标二选一）
+qiyu ticket transfer --ticket-id <id> --staff S (--assignee S | --group G)
+                                     转交工单（目标二选一）
+qiyu ticket apply --ticket-id <id> --staff S
+                                     认领工单
+qiyu ticket modify --ticket-id <id> --staff S --type T --value V
+                                     修改工单字段（type: title/priority/category/custom）
+qiyu ticket reminder --ticket-id <id> --staff S --comment C
+                                     催单
+qiyu ticket followers --ticket-id <id> --staff S --follow 或 --unfollow --follower F...
+                                     关注/取消关注（--follower 可重复）
+qiyu ticket batch-modify --ticket-id <id> --staff S --custom-fields JSON
+                                     批量修改自定义字段（≤20 项）
+
+工单写命令不可逆：全部需要 --yes 确认（未给时返回 needs_confirmation + preview，不发请求）；
+名字参数（--staff/--assignee/--group/--follower）走本地库解析，歧义拒绝发送。
 qiyu skill install [--dir <path>] [--link <agent>]... [--no-link] [--force] [--dry-run]
                                      安装 skill 正文并链接进各 Agent 的 skills 目录
 qiyu skill check [--installed [--dir <path>] | --compare [--dir <path>]]

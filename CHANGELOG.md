@@ -9,6 +9,32 @@
 
 ### 功能
 
+- **工单写命令族 `qiyu ticket`（G2b，10 条子命令）**：create / reply / finish / reopen / transfer /
+  apply / modify / reminder / followers / batch-modify，逐一对应 registry 的 10 条 ticket 写端点。
+  每条都是一次 HTTP 写调用，固定流程：本地校验（必填、文档长度上限、闭集、二选一）→ 名称解析 →
+  `assertConfirmed`（门禁唯一实现点）→ `call()` → 输出。
+  - **确认门禁**：未给 `--yes` 时不发请求，返回 `kind: needs_confirmation`（退出码 4）+
+    `error.preview`（将要发送的完整请求体）。
+  - **名称解析**：`--staff` / `--assignee` / `--group` / `--follower` 接受数字 id 或名字；
+    数字直用、不查库；名字走本地库（复用 `resolve` 的判据，抽成唯一实现点
+    `commands/name-resolve.ts`），重名返回 `kind: ambiguous` + 候选并**拒绝发送**。
+  - **诚实标注**：写端点响应信封从未实测（`envelope:null`），成功 `meta.unverified_endpoint: true`
+    且图例点破「HTTP 200 + 纯文本 message 可能被判成功、data 为 null」；厂商载荷包在 `data` 键下
+    透传（与 `api call` / `kb detail` 同形）。
+  - **重试语义如实**：网络故障对 dangerous 端点不自动重发；14003 时间戳超期仍会重签重发一次
+    （服务端执行前拒绝，刻意设计）。
+  - 未做（待用户单独授权，见 spec §9）：真实建单 E2E、写路径 GET 路由探针。
+- **`parseValueFlags` 支持 `kind: 'repeatable'`**：`--follower` 可重复给、按序收集；
+  普通值位重复仍报错（不静默丢值）。
+
+### 文档
+
+- skill 正文契约版本 3 → 4：`SKILL.md` 路由表新增 ticket 写族行与三条纪律（preview 确认、
+  只读复核、快照 id 可能过期）；`errors.md` 补 `needs_confirmation` 的 preview 说明。
+- 设计稿 §2 交付状态注回写（2026-12-01）：工单族由「未交付」翻转为「已交付」，边界如实写明。
+- 独立 spec：`docs/superpowers/specs/2026-12-01-工单写命令族-design.md`（v2，含 Codex 对抗评审
+  处置记录）。
+
 - **只读语义层：`kb` 三命令（知识库实时通道）**：`qiyu kb search` / `qiyu kb detail` /
   `qiyu kb categories` 直连 `ai.knowledge.search` / `getDetail` / `getCategoryTree`，输出形状与坑
   按设计稿 §10.5 实测写进图例：search 显式发送 `pageSize`/`curPage` 并在 `meta.applied` 回显

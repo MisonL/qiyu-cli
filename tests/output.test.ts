@@ -137,6 +137,34 @@ describe('失败输出', () => {
     expect(JSON.parse(out).error).not.toHaveProperty('candidates')
   })
 
+  it('preview（写族确认门禁的预发送体）随错误透传并逐层净化，不给定键', async () => {
+    // preview 含 comment 原文与附件 JSON —— comment 是用户输入、可能带控制字符，必须净化。
+    const code = fail({
+      code: 'confirm_required', kind: 'needs_confirmation', retryable: false,
+      message: '危险操作需要确认',
+      confirmRequired: true, target: 'ticket.reply',
+      preview: { ticketId: 42, staffId: 7, comment: '催！\u001b[2J单', attachments: [{ name: 'a\u0007.txt' }] },
+    })
+    const parsed = JSON.parse(out)
+    expect(code).toBe(4)
+    expect(parsed.error.preview).toEqual(
+      { ticketId: 42, staffId: 7, comment: '催！·[2J单', attachments: [{ name: 'a·.txt' }] })
+    // 键也净化：--custom-fields 这类用户 JSON 的对象键可以带控制字符（JSON.parse 不拒绝）。
+    out = ''
+    fail({
+      code: 'confirm_required', kind: 'needs_confirmation', retryable: false,
+      message: 'x', confirmRequired: true, target: 't',
+      preview: { customFields: [{ '坏\u0007键': 1 }] },
+    })
+    const kf = (JSON.parse(out).error.preview as { customFields: Array<Record<string, unknown>> })
+      .customFields[0]!
+    expect(Object.keys(kf)).toEqual(['坏·键'])
+    // preview 不能被误发到成功信封：成功路径没有它。
+    out = ''
+    fail({ code: 'param', kind: 'usage', retryable: false, message: 'x' })
+    expect(JSON.parse(out).error).not.toHaveProperty('preview')
+  })
+
   it('未设 confirmRequired 时，四个确认字段一个都不出现', () => {
     // 反向：普通业务错误里冒出 confirm_required 会让 Agent 去等一个不存在的确认。
     // ⚠️ `target` 也算确认字段 —— 它是"被拦下的接口 id"，只在 needs_confirmation 语义下
