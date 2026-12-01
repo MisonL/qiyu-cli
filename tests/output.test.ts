@@ -115,6 +115,28 @@ describe('失败输出', () => {
     expect(parsed.error.retryable).toBe(false)
   })
 
+  it('ambiguous 错误透传 candidates（歧义候选是 Agent 契约），并逐层净化字符串', () => {
+    // 候选是**库内数据**（人名/组名由外部同步写入）：控制字符可能出现在任意一层
+    // （这里是 `groups[].name`）。只净化顶层会留下第二层注入面。
+    const code = fail({
+      code: 'ambiguous', kind: 'ambiguous', retryable: false, message: '多个候选',
+      candidates: [
+        { id: '1', realname: '张\u001b[2J三', groups: [{ id: '9', name: '组\u0007A' }] },
+        { id: '2', realname: '张三', groups: [] },
+      ],
+    })
+    const parsed = JSON.parse(out)
+    expect(code).toBe(1)
+    expect(parsed.error.candidates).toHaveLength(2)
+    expect(parsed.error.candidates[0].realname).toBe('张·[2J三')
+    expect(parsed.error.candidates[0].groups[0].name).toBe('组·A')
+    expect(parsed.error.candidates[1]).toEqual({ id: '2', realname: '张三', groups: [] })
+    // 没给 candidates 的错误不得凭空多出这个键（否则 Agent 会在非歧义分支读到空数组）
+    out = ''
+    fail({ code: 'param', kind: 'param', retryable: false, message: 'x' })
+    expect(JSON.parse(out).error).not.toHaveProperty('candidates')
+  })
+
   it('未设 confirmRequired 时，四个确认字段一个都不出现', () => {
     // 反向：普通业务错误里冒出 confirm_required 会让 Agent 去等一个不存在的确认。
     // ⚠️ `target` 也算确认字段 —— 它是"被拦下的接口 id"，只在 needs_confirmation 语义下
@@ -253,6 +275,7 @@ describe('失败输出', () => {
       ['network', 3],
       ['usage', 2],
       // 其余一律是业务错误（1）—— 兜住 default 分支这一路
+      ['ambiguous', 1],
       ['auth', 1],
       ['auth_missing', 1],
       ['bad_time', 1],

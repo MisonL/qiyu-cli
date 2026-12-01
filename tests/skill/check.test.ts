@@ -87,8 +87,10 @@ describe('checkSkillDoc', () => {
     expect(r.violations[0]).toMatchObject({ rule: 'sql_sequence' })
   })
   it('不存在的 kind → unknown_kind', () => {
-    const r = checkSkillDoc('`kind: ambiguous`', ctx)
-    expect(r.violations[0]).toMatchObject({ rule: 'unknown_kind', detail: expect.stringContaining('ambiguous') })
+    // ⚠️ 样本不能再用 `ambiguous`：它自 2026-11-30 起是**已交付**的 kind（resolve 命令产出），
+    // 拿它当「不存在」的样本，这条用例会在 kind 交付后变成在测一个合法值。
+    const r = checkSkillDoc('`kind: no_such_kind`', ctx)
+    expect(r.violations[0]).toMatchObject({ rule: 'unknown_kind', detail: expect.stringContaining('no_such_kind') })
   })
   it('无法静态判定的进 warnings 而非 violations', () => {
     const r = checkSkillDoc('`qiyu sync run | head`', ctx)
@@ -258,7 +260,7 @@ describe('checkSkillDoc', () => {
   })
   it('violations 按行升序（跨规则合并后排序）', () => {
     // kind 在第 1 行、表名在第 5 行；收集顺序是「表名先于 kind」，不排序时表名会排前面。
-    const r = checkSkillDoc('`kind: ambiguous`\n\n\n\n查 `sessions` 表', ctx)
+    const r = checkSkillDoc('`kind: no_such_kind`\n\n\n\n查 `sessions` 表', ctx)
     expect(r.violations.map((v) => v.rule)).toEqual(['unknown_kind', 'table_name'])
     expect(r.violations.map((v) => v.line)).toEqual([1, 5])
   })

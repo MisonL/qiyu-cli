@@ -1,0 +1,202 @@
+// tests/commands/kb.test.ts —— 2026-11-30 只读语义层：`kb search|detail|categories`。
+//
+// 形态沿 tests/commands/api.test.ts：隔离 HOME（凭证合流读 `~/.config/qiyu/config.json`）+
+// fetch 打桩 + spy stdout/stderr。全程不打真实七鱼服务：fetch 被 `vi.stubGlobal` 替换。
+import { describe, expect, vi, beforeEach, afterEach } from 'vitest'
+import { it, captureSinks } from '../helpers/capture.js'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { kbCommand } from '../../src/commands/kb.js'
+import { __resetBuckets } from '../../src/core/http.js'
+
+let home = ''
+let out = ''
+let err = ''
+
+beforeEach(() => {
+  out = ''; err = ''
+  home = mkdtempSync(join(tmpdir(), 'qiyu-kb-'))
+  vi.stubEnv('HOME', home)
+  vi.stubEnv('USERPROFILE', home)
+  vi.stubEnv('QIYU_PROFILE', '')
+  vi.stubEnv('QIYU_APP_KEY', 'k-test')
+  vi.stubEnv('QIYU_APP_SECRET', 's-test')
+  __resetBuckets()
+  captureSinks((s) => { out += s }, (s) => { err += s })
+})
+afterEach(() => {
+  vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals()
+  rmSync(home, { recursive: true, force: true })
+})
+
+const parsed = (): Record<string, unknown> => JSON.parse(out) as Record<string, unknown>
+const data = (): unknown => parsed().data
+const meta = (): Record<string, unknown> => (parsed().meta ?? {}) as Record<string, unknown>
+
+/** fetch 打桩：返回给定 JSON body（200）。记录收到的请求，供断言 body 内容。 */
+function stubFetch(body: unknown): ReturnType<typeof vi.fn> {
+  const spy = vi.fn(() => Promise.resolve(new Response(JSON.stringify(body),
+    { status: 200, headers: { 'content-type': 'application/json' } })))
+  vi.stubGlobal('fetch', spy)
+  return spy
+}
+
+/** 从 fetch 打桩的调用里取出请求体（POST body 是 JSON 字符串）。 */
+function bodyOf(spy: ReturnType<typeof vi.fn>): Record<string, unknown> {
+  expect(spy).toHaveBeenCalledTimes(1)
+  const init = (spy.mock.calls[0] as unknown[])[1] as RequestInit
+  return JSON.parse(String(init.body)) as Record<string, unknown>
+}
+
+describe('kb search', () => {
+  it('参数映射：--page-size/--page → pageSize/curPage，关键词/分类按需带上', async () => {
+    const spy = stubFetch({ code: 200, data: [{ id: 1, name: 'q', answer: 'a', categoryId: 2, questionStatus: 1, updateTime: 1700000000000 }] })
+    expect(await kbCommand(['search', '--robot-id', '1000001', '--keyword', '退款',
+      '--category-id', '7', '--page-size', '20', '--page', '3'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({
+      robotId: 1000001, keyWord: '退款', categoryId: 7, pageSize: 20, curPage: 3,
+    })
+    expect(data()).toHaveLength(1)
+    // 回显「实际发送」的参数（含默认/显式），用来算下一页 —— Agent 契约的一部分。
+    expect(meta().applied).toEqual({
+      robot_id: 1000001, keyword: '退款', category_id: 7, page_size: 20, page: 3,
+    })
+    expect(meta().endpoint).toBe('ai.knowledge.search')
+  })
+
+  it('省略分页参数 → 默认 page_size=10、page=1 显式发送（不依赖服务端默认值）', async () => {
+    const spy = stubFetch({ code: 200, data: [{ id: 1 }] })
+    expect(await kbCommand(['search', '--robot-id', '1000001'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ robotId: 1000001, pageSize: 10, curPage: 1 })
+    expect(meta().applied).toMatchObject({ keyword: null, category_id: null, page_size: 10, page: 1 })
+  })
+
+  it('空数组 → 成功信封 + not_found（0 行是查询结果不是错误）', async () => {
+    stubFetch({ code: 200, data: [] })
+    expect(await kbCommand(['search', '--robot-id', '1000001'])).toBe(0)
+    expect(meta().not_found).toBe(true)
+    expect(meta().warning).toContain('本页没有匹配')
+  })
+
+  it('缺 --robot-id → 退出码 2 且点名它（不发请求）', async () => {
+    const spy = stubFetch({ code: 200, data: [] })
+    expect(await kbCommand(['search', '--keyword', 'x'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    expect(err).toContain('--robot-id')
+  })
+
+  it('--page-size 超实测上限 200 → 退出码 2（不替用户发出未验证的请求）', async () => {
+    const spy = stubFetch({ code: 200, data: [] })
+    expect(await kbCommand(['search', '--robot-id', '1', '--page-size', '201'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    expect(err).toContain('200')
+  })
+
+  it('非整数 id → 退出码 2（不被 Number() 静默转成别的 id）', async () => {
+    const spy = stubFetch({ code: 200, data: [] })
+    expect(await kbCommand(['search', '--robot-id', '1000001abc'])).toBe(2)
+    expect(await kbCommand(['search', '--robot-id', '1', '--page', '0'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('图例覆盖 data 的每个元素键（图例必须解释真实发出去的字段）', async () => {
+    stubFetch({ code: 200, data: [{ id: 1, name: 'q', answer: 'a', categoryId: 2, questionStatus: 1, updateTime: 1700000000000 }] })
+    await kbCommand(['search', '--robot-id', '1'])
+    const notes = meta().field_notes as Record<string, string>
+    for (const k of ['id', 'name', 'answer', 'categoryId', 'questionStatus', 'updateTime', 'applied', 'note']) {
+      expect(notes[k], `图例缺 ${k}`).toBeTruthy()
+    }
+    // 图例键必须对应真实输出：note 曾被写进图例而 meta 里从不发出（Codex 2026-12-01）。
+    expect(meta().note, '图例声明了 note 就必须真的发出 meta.note').toBeTruthy()
+  })
+})
+
+describe('kb detail', () => {
+  it('参数映射：robotId + knowledgeId，data 原样透传', async () => {
+    const spy = stubFetch({ code: 200, data: { id: 9, name: 'q', answer: 'A', validitySwitch: 1 } })
+    expect(await kbCommand(['detail', '--robot-id', '1000001', '--knowledge-id', '9'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ robotId: 1000001, knowledgeId: 9 })
+    // 厂商载荷原样放在 data.data 下（外层 data 是本 CLI 信封，内层是接口载荷）。
+    expect((data() as { data: unknown }).data).toEqual({ id: 9, name: 'q', answer: 'A', validitySwitch: 1 })
+    expect(meta().applied).toEqual({ robot_id: 1000001, knowledge_id: 9 })
+  })
+
+  it('相似问 id（服务端静默空返回）→ not_found + 可执行 warning', async () => {
+    // 设计稿 §10.5.1 实测：getDetail 收到相似问 id 返回 `{code:200,message:"success"}` 且无 data。
+    stubFetch({ code: 200, message: 'success' })
+    expect(await kbCommand(['detail', '--robot-id', '1', '--knowledge-id', '42'])).toBe(0)
+    expect((data() as { data: unknown }).data).toBeNull()
+    expect(meta().not_found).toBe(true)
+    expect(meta().warning).toContain('相似问')
+  })
+
+  it('缺 --knowledge-id → 退出码 2', async () => {
+    const spy = stubFetch({})
+    expect(await kbCommand(['detail', '--robot-id', '1'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    expect(err).toContain('--knowledge-id')
+  })
+})
+
+describe('kb categories', () => {
+  it('参数映射：只有 robotId；树形 data 原样透传', async () => {
+    const spy = stubFetch({ code: 200, data: [{ id: 1, name: '根', children: [{ id: 2, name: '子', children: null }] }] })
+    expect(await kbCommand(['categories', '--robot-id', '1000001'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ robotId: 1000001 })
+    expect(data()).toEqual([{ id: 1, name: '根', children: [{ id: 2, name: '子', children: null }] }])
+  })
+
+  it('空树（服务端丢 data 键）→ not_found + 点名 robotId 写错的常见成因', async () => {
+    stubFetch({ code: 200, message: 'success' })
+    expect(await kbCommand(['categories', '--robot-id', '1'])).toBe(0)
+    expect(meta().not_found).toBe(true)
+    expect(meta().warning).toContain('robotId')
+  })
+})
+
+describe('kb 通用行为', () => {
+  it('未知子命令 → 退出码 2，点名并列出可用子命令', async () => {
+    expect(await kbCommand(['serch'])).toBe(2)
+    expect(err).toContain('serch')
+    expect(err).toContain('search')
+  })
+
+  it('--help 走 stdout 退出码 0（不是错误）', async () => {
+    expect(await kbCommand(['--help'])).toBe(0)
+    expect(out).toContain('qiyu kb search')
+  })
+
+  it('子命令级 --help 同样给帮助（常规写法不该失败）', async () => {
+    expect(await kbCommand(['search', '--help'])).toBe(0)
+    expect(out).toContain('--page-size')
+  })
+
+  it('未知参数 → 退出码 2 且点名（拼错的 flag 不得被静默吞掉）', async () => {
+    const spy = stubFetch({ code: 200, data: [] })
+    expect(await kbCommand(['search', '--robot-id', '1', '--keywordx', 'a'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    expect(err).toContain('--keywordx')
+  })
+
+  it('重复的值位 flag → 退出码 2（不静默丢掉其中一个取值）', async () => {
+    expect(await kbCommand(['search', '--robot-id', '1', '--robot-id', '2'])).toBe(2)
+  })
+
+  it('位置参数 → 退出码 2（kb 只接受 flag 形式的参数）', async () => {
+    expect(await kbCommand(['search', '--robot-id', '1', 'bare'])).toBe(2)
+  })
+
+  it('限流（14009）→ kind: rate_limit 透传（与 api call 同一错误出口）', async () => {
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 14009, message: '单位时间内请求过于频繁' }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    // search 实测算进本地限流策略；单次调用若被本地令牌桶挡下会得到 local_rate_limit，
+    // 两者都是 kind: rate_limit —— 判据只钉 kind，不钉来源。
+    const code = await kbCommand(['search', '--robot-id', '1'])
+    const e = parsed().error as Record<string, unknown>
+    expect(code).toBe(1)
+    expect(e.kind).toBe('rate_limit')
+    expect(e.retry_after ?? meta().retry_after).toBeDefined()
+  })
+})

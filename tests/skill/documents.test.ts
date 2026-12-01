@@ -99,6 +99,12 @@ describe('skill 文档', () => {
         file: 'SKILL.md',
         pattern: /`data\.entity\.installed\.compatible`/,
       },
+      {
+        since: 3,
+        name: '只读语义层：路由表指向 kb / resolve，且歧义信号已启用',
+        file: 'SKILL.md',
+        pattern: /`qiyu resolve --name <名字>`/,
+      },
     ]
 
     it('标记条数 == 契约号 - 1（版本 1 为初版，无标记）', () => {

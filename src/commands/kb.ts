@@ -1,0 +1,345 @@
+// src/commands/kb.ts —— 知识库的**只读语义命令**（2026-11-30）：`kb search|detail|categories`。
+//
+// 定位：把知识库三个实时只读接口包成 Agent 直接可用的命令，并把**只在同步任务里存在的
+// 强制护栏**（设计稿 §10.5）带给实时通道 —— 这是语义层相对 `api call` 的增量价值
+// （设计稿 §2 状态注与 2026-11-22 裁决记录 §2 的裁定）：
+//   · `search` 没有 `total`/`isEnd`（设计稿 §10.5.1）→ 输出里明说翻页判据，
+//     不让 Agent 等一个永远不来的 `total`；
+//   · `pageSize` 文档写 50、实测服务端接受至 200 → 两者都写出来，超界按实测值拒绝；
+//   · `getDetail` 的 `knowledgeId` **只接受标准问 id**，相似问 id 返回 `{code:200}`
+//     且无 `data`（静默 not_found）→ 转成显式 `not_found:true` + 可执行 warning；
+//   · `getDetail` 的 `robotId` 必填但**不校验** → 图例明说，避免 Agent 以为它在过滤；
+//   · `search` 只返回标准问（type=1）、不按 enabled 过滤 → 图例明说。
+//
+// ⚠️ 零 DuckDB：本命令走实时 HTTP 通道（与 `api call` 同族），**不 import** store/sync/query
+// 任何模块（`commands/api.ts` 的同类红线；`tests/store/layering.test.ts` 之外，
+// `command-legends` 与启动成本都依赖这一点）。历史数据/聚合请走 `query --table`。
+//
+// 错误出口复用 `api.ts` 的 `mapThrownToExit`（导出）：限流建议/未实测信封/用法错误
+// 双通道等口径必须与 `api call` **同一实现**，两家各写一份必然漂移。
+import { byId } from '../core/registry/index.js'
+import type { EndpointSpec } from '../core/registry/index.js'
+import { call } from '../core/http.js'
+import { resolveCredentialsUsingFile, currentCredentialEnv } from './credentials-source.js'
+import { mapThrownToExit } from './api.js'
+import { ok, fail, usageFail, sanitizeControlChars, describeArgs, setPretty, EXIT } from '../output.js'
+import {
+  GLOBAL_FLAGS, helpArgsError, prettyAfterSubcommand, prettyPositionalProblem, REJECTED_FLAGS,
+} from './spec-types.js'
+import type { CommandSpec, FlagSpec } from './spec-types.js'
+import { parseValueFlags, parsePositiveInt, requireFlags, ValueFlagError } from './value-flags.js'
+
+/** `kb search` 的业务 flag。 */
+const SEARCH_FLAGS: FlagSpec[] = [
+  { name: '--robot-id', kind: 'value' },
+  { name: '--keyword', kind: 'value' },
+  { name: '--category-id', kind: 'value' },
+  { name: '--page-size', kind: 'value' },
+  { name: '--page', kind: 'value' },
+]
+/** `kb detail` 的业务 flag。 */
+const DETAIL_FLAGS: FlagSpec[] = [
+  { name: '--robot-id', kind: 'value' },
+  { name: '--knowledge-id', kind: 'value' },
+]
+/** `kb categories` 的业务 flag。 */
+const CATEGORIES_FLAGS: FlagSpec[] = [{ name: '--robot-id', kind: 'value' }]
+
+/**
+ * 命令契约（F 组 D4）：`skill check` 据此判断 skill 正文里的 `qiyu kb …` 是否真的存在。
+ * `flags` 是**完整接受集**（含全局 flag）。三条命令都**没有位置参数**（id 一律走 flag，
+ * 避免把自由文本位置参数塞进 `skill check` 的闭集域机制 —— 那是给枚举值准备的）。
+ */
+export const KB_SPECS: CommandSpec[] = [
+  { path: ['kb', 'search'], flags: [...GLOBAL_FLAGS, ...SEARCH_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
+  { path: ['kb', 'detail'], flags: [...GLOBAL_FLAGS, ...DETAIL_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
+  { path: ['kb', 'categories'], flags: [...GLOBAL_FLAGS, ...CATEGORIES_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
+]
+
+const KB_USAGE = `用法：qiyu kb <search|detail|categories> [参数]
+
+  qiyu kb search --robot-id <id> [--keyword <词>] [--category-id <id>] [--page-size <n>] [--page <n>]
+                           检索标准问题（实时通道；返回没有 total/isEnd）
+  qiyu kb detail --robot-id <id> --knowledge-id <id>
+                           取单个标准问题的详情（knowledgeId 只接受标准问 id）
+  qiyu kb categories --robot-id <id>
+                           取某个机器人（robotId）的知识分类树
+
+--robot-id     机器人 id（三条命令都必填）。search/categories 实测按它隔离；
+               detail 必填但服务端不校验 —— 用别的机器人的 robotId 查同一个
+               knowledgeId 返回相同内容
+--keyword      关键词（服务端子串匹配；省略 = 不限）
+--category-id  只查该分类（id 取自 kb categories 的分类树）
+--page-size    每页条数，默认 10；文档写上限 50，实测服务端接受至 200
+--page         页码，从 1 开始（服务端字段名 curPage）
+
+⚠️ 本命令走实时 API：需要有效凭证，且受该接口限频约束（search/categories 实测 1 次/秒）。
+⚠️ search 只返回标准问题（type=1），不返回相似问，也不按启用状态过滤。
+⚠️ 历史/聚合/跨表分析请走本地通道（query --table / query --sql），本命令不做。
+
+出错时 stdout 是 {"ok":false,"error":{code,kind,retryable,message,hint?}}；按 kind 分支，不要按 code。
+退出码：0 成功 · 1 业务错误 · 2 用法错误 · 3 网络错误
+`
+
+/** `search` 的默认分页（服务端文档默认值；本 CLI 总是显式发送，避免「默认到底是多少」的歧义）。 */
+const DEFAULT_PAGE_SIZE = 10
+/** 实测服务端接受的最大 pageSize（设计稿 §10.5.1；文档写 50，以实测为准并两者都说明）。 */
+const MAX_PAGE_SIZE_OBSERVED = 200
+
+/** 三个 leaf 共用的执行体：凭证 → call → 成功信封；错误走 `api call` 同一出口。 */
+async function runKb(
+  specId: string,
+  body: Record<string, unknown>,
+  onSuccess: (r: { payload: unknown; notFound: boolean }, spec: EndpointSpec) => number,
+): Promise<number> {
+  let spec: EndpointSpec | undefined
+  try {
+    spec = byId(specId)
+    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv())
+    if (!credOutcome.ok) return fail(credOutcome.error)
+    const r = await call(spec, body, { credentials: credOutcome.creds })
+    return onSuccess(r, spec)
+  } catch (e) {
+    // 与 `api call` 共用唯一出口（限流本地建议 / 未实测信封 / usage 双通道）。
+    return mapThrownToExit(e, spec)
+  }
+}
+
+/** 图例：`kb search` 的 data 元素键（六个键，设计稿 §10.5.1 实测返回形状）。
+ * ⚠️ data 是**根数组**，图例键就是元素字段名本身（与 `api list` 同口径，不带 `data[].` 前缀）。 */
+export function kbSearchFieldNotes(): Record<string, string> {
+  return {
+    id: '标准问 id。把它作为 `kb detail --knowledge-id` 的取值 —— 相似问 id 不受支持'
+      + '（会静默返回空，见 kb detail 的 warning）',
+    name: '问题文本（标准问题，type=1）',
+    answer: '答案（HTML）。相似问不会出现在本命令的结果里（服务端只返回标准问）',
+    categoryId: '所属分类 id（分类树见 `qiyu kb categories`）',
+    questionStatus: '派生状态枚举（实测出现 1/2/3）。⚠️ 它是状态词、**不是布尔**：'
+      + '厂商未文档化各值的业务含义，不要把它读成 enabled/有效，也不要当成「已发布」',
+    updateTime: '最后更新时间（毫秒时间戳）',
+    applied: '本次**实际发送**的分页参数（含默认值），用来把结果与请求对上、并计算下一页'
+      + '（`page + 1`）。`keyword`/`category_id` 为 null = 本次没有该筛选条件',
+    'applied.robot_id': '本次查询的机器人 id（回显输入）',
+    'applied.keyword': '本次的关键词；null = 未传（不限）',
+    'applied.category_id': '本次的分类筛选；null = 未传（不限）',
+    'applied.page_size': '本次请求的每页条数',
+    'applied.page': '本次请求的页码（从 1 开始）',
+    note: '本命令的翻页语义。⚠️ 响应**没有 total/isEnd**（设计稿 §10.5.1 实测）：'
+      + '只能按「返回条数是否小于 page_size」判断是否还有下一页；page_size 文档写 50、'
+      + '实测服务端接受至 200。本命令的作用域是标准问题（type=1），且服务端不按启用状态过滤',
+    endpoint: '本次调用的接口 id',
+    not_found: '接口返回成功但无数据（结构性为空）。对 search 而言意味着「本页/本次筛选没有匹配」'
+      + '（不是「整个知识库为空」）；换关键词/分类或翻页再看',
+    warning: '与 not_found 配套的人读说明',
+  }
+}
+
+export function kbDetailFieldNotes(): Record<string, string> {
+  return {
+    data: '**原样透传**的问题详情对象（含答案、有效期等字段）。本 CLI 不裁剪形状；'
+      + '字段集合以厂商文档 `ai.knowledge.getDetail` 页为准'
+      + '（该接口是唯一返回 `validitySwitch` 的接口 —— 写 `editKnowledge` 必须从它取这个值）。'
+      + '⚠️ `knowledgeId` 只接受**标准问** id：传相似问 id 会得到成功响应但无 data'
+      + '（本 CLI 会报 not_found:true，见 warning）',
+    applied: '本次实际发送的参数（回显输入，用来把结果与请求对上）',
+    'applied.robot_id': '本次查询的机器人 id。⚠️ 服务端**必填但不校验**：用别的机器人的 '
+      + 'robotId 查同一个 knowledgeId 返回相同内容（设计稿 §10.5.2 实测）—— 不要把它当过滤条件',
+    'applied.knowledge_id': '本次查询的知识 id（回显输入）',
+    endpoint: '本次调用的接口 id',
+    not_found: '接口返回成功但无 data。最常见成因：`knowledgeId` 是**相似问** id（服务端静默'
+      + '空返回，不会自动解析到所属标准问）；也可能该 id 不存在。先用 `qiyu kb search` 取标准问 id',
+    warning: '与 not_found 配套的人读说明',
+  }
+}
+
+export function kbCategoriesFieldNotes(): Record<string, string> {
+  return {
+    id: '分类 id。作为 `qiyu kb search --category-id` 的取值',
+    name: '分类名（分类树是**按 robotId 隔离**的：换 robotId 得到另一棵树，'
+      + '不要从知识条目里推断分类树）',
+    children: '子分类数组，与父节点同形、可任意递归（叶子节点的 children 实测为 null —— '
+      + 'null 与空数组都表示没有子分类）',
+    applied: '本次实际发送的参数（回显输入）',
+    'applied.robot_id': '本次查询的机器人 id（回显输入）',
+    endpoint: '本次调用的接口 id',
+    not_found: '接口返回成功但无数据：该 robotId 下**没有分类**（空树时服务端丢弃 data 键，'
+      + '设计稿 §10.5.1 实测）。⚠️ 常见成因是 robotId 写错 —— 先确认机器人 id',
+    warning: '与 not_found 配套的人读说明',
+  }
+}
+
+async function kbSearch(argv: string[]): Promise<number> {
+  const flags = KB_SPECS[0]!.flags
+  let parsed: ReturnType<typeof parseValueFlags>
+  try {
+    parsed = parseValueFlags(argv, flags, { command: 'kb search' })
+    if (parsed.bools.has('--help') || parsed.bools.has('-h')) {
+      process.stdout.write(KB_USAGE)
+      return EXIT.OK
+    }
+    requireFlags(parsed.values, ['--robot-id'])
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+  if (parsed.bools.has('--pretty')) setPretty(true)
+
+  let robotId: number
+  let categoryId: number | undefined
+  let pageSize: number
+  let page: number
+  try {
+    robotId = parsePositiveInt(parsed.values.get('--robot-id')!, '--robot-id')
+    const rawCat = parsed.values.get('--category-id')
+    categoryId = rawCat === undefined ? undefined : parsePositiveInt(rawCat, '--category-id')
+    const rawSize = parsed.values.get('--page-size')
+    pageSize = rawSize === undefined ? DEFAULT_PAGE_SIZE : parsePositiveInt(rawSize, '--page-size')
+    if (pageSize > MAX_PAGE_SIZE_OBSERVED) {
+      throw new ValueFlagError(
+        `--page-size 超出上限 ${MAX_PAGE_SIZE_OBSERVED}（收到 ${pageSize}）。`
+        + '该上限是**实测**服务端接受的最大值（文档写 50，实测接受至 200）—— '
+        + '超过它服务端行为未验证，本 CLI 不替你发出去',
+      )
+    }
+    const rawPage = parsed.values.get('--page')
+    page = rawPage === undefined ? 1 : parsePositiveInt(rawPage, '--page')
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+
+  const keyword = parsed.values.get('--keyword')
+  const body: Record<string, unknown> = {
+    robotId,
+    pageSize,
+    curPage: page,
+    ...(keyword !== undefined && keyword !== '' ? { keyWord: keyword } : {}),
+    ...(categoryId !== undefined ? { categoryId } : {}),
+  }
+  return runKb('ai.knowledge.search', body, (r, spec) => ok(r.payload, {
+    endpoint: spec.id,
+    field_notes: kbSearchFieldNotes(),
+    // 图例键 note 解释的正是这个键 —— 必须真的发出（Codex 2026-12-01：此前只写进
+    // field_notes、输出里没有 meta.note，「声明了但没人读」）。
+    note: '翻页语义：响应没有 total/isEnd（设计稿 §10.5.1 实测），按「返回条数 < page_size」'
+      + '判断是否还有下一页；page_size 文档写 50、实测服务端接受至 200；'
+      + '只返回标准问题（type=1），不按启用状态过滤',
+    applied: {
+      robot_id: robotId,
+      keyword: keyword !== undefined && keyword !== '' ? keyword : null,
+      category_id: categoryId ?? null,
+      page_size: pageSize,
+      page,
+    },
+    ...(r.notFound
+      ? { not_found: true, warning: '本页没有匹配的标准问题（接口返回成功但载荷为空）——'
+        + '换关键词/分类，或回到第 1 页；这不等于「整个知识库为空」' }
+      : {}),
+  }))
+}
+
+async function kbDetail(argv: string[]): Promise<number> {
+  const flags = KB_SPECS[1]!.flags
+  let parsed: ReturnType<typeof parseValueFlags>
+  try {
+    parsed = parseValueFlags(argv, flags, { command: 'kb detail' })
+    if (parsed.bools.has('--help') || parsed.bools.has('-h')) {
+      process.stdout.write(KB_USAGE)
+      return EXIT.OK
+    }
+    requireFlags(parsed.values, ['--robot-id', '--knowledge-id'])
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+  if (parsed.bools.has('--pretty')) setPretty(true)
+
+  let robotId: number
+  let knowledgeId: number
+  try {
+    robotId = parsePositiveInt(parsed.values.get('--robot-id')!, '--robot-id')
+    knowledgeId = parsePositiveInt(parsed.values.get('--knowledge-id')!, '--knowledge-id')
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+
+  // 厂商载荷包在 `data` 键下（与 `api call` 的透传惯例一致）：图例以 `data` 为锚解释
+  // 「这是一整块原样透传的对象」，形状随厂商变化、不逐字段承诺。
+  return runKb('ai.knowledge.getDetail', { robotId, knowledgeId }, (r, spec) => ok({ data: r.payload ?? null }, {
+    endpoint: spec.id,
+    field_notes: kbDetailFieldNotes(),
+    applied: { robot_id: robotId, knowledge_id: knowledgeId },
+    ...(r.notFound
+      ? { not_found: true, warning: '该 knowledgeId 没有返回数据 —— 最常见成因是它是**相似问** id'
+        + '（服务端只接受标准问 id，相似问 id 会静默空返回，不会解析到所属标准问）。'
+        + '用 `qiyu kb search` 查到标准问 id 后重试' }
+      : {}),
+  }))
+}
+
+async function kbCategories(argv: string[]): Promise<number> {
+  const flags = KB_SPECS[2]!.flags
+  let parsed: ReturnType<typeof parseValueFlags>
+  try {
+    parsed = parseValueFlags(argv, flags, { command: 'kb categories' })
+    if (parsed.bools.has('--help') || parsed.bools.has('-h')) {
+      process.stdout.write(KB_USAGE)
+      return EXIT.OK
+    }
+    requireFlags(parsed.values, ['--robot-id'])
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+  if (parsed.bools.has('--pretty')) setPretty(true)
+
+  let robotId: number
+  try {
+    robotId = parsePositiveInt(parsed.values.get('--robot-id')!, '--robot-id')
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+
+  return runKb('ai.knowledge.getCategoryTree', { robotId }, (r, spec) => ok(r.payload ?? null, {
+    endpoint: spec.id,
+    field_notes: kbCategoriesFieldNotes(),
+    applied: { robot_id: robotId },
+    ...(r.notFound
+      ? { not_found: true, warning: '该 robotId 下没有任何分类（空树时服务端丢弃 data 键）。'
+        + '⚠️ 常见成因是 robotId 写错 —— 先确认机器人在本租户里的 id' }
+      : {}),
+  }))
+}
+
+export async function kbCommand(argv: string[]): Promise<number> {
+  setPretty(false) // G1：每条命令入口重置输出格式（同进程多次 run 不残留）。
+  const [sub, ...rest] = argv
+  if (sub === undefined) {
+    return usageFail('用法：qiyu kb <search|detail|categories> [参数]（`qiyu kb --help` 查看全部）',
+      '可用子命令：search、detail、categories')
+  }
+  if (sub === '--help' || sub === '-h') {
+    const problem = helpArgsError(rest, KB_SPECS.flatMap((sp) => sp.flags), '。--help 不接受额外参数')
+    if (problem !== undefined) return usageFail(problem)
+    process.stdout.write(KB_USAGE)
+    return EXIT.OK
+  }
+  if (sub === '--pretty') {
+    const problem = helpArgsError(rest, KB_SPECS.flatMap((sp) => sp.flags))
+    if (problem !== undefined) return usageFail(`${problem}。--pretty 不接受额外参数`)
+    const badPos = prettyPositionalProblem(rest, KB_SPECS)
+    if (badPos !== undefined) return usageFail(badPos)
+    if (rest.includes('--help') || rest.includes('-h')) {
+      process.stdout.write(KB_USAGE)
+      return EXIT.OK
+    }
+    return usageFail(prettyAfterSubcommand('kb'))
+  }
+  if (sub === 'search') return kbSearch(rest)
+  if (sub === 'detail') return kbDetail(rest)
+  if (sub === 'categories') return kbCategories(rest)
+  return usageFail(`未知子命令：${describeArgs([sub])}\n可用子命令：search、detail、categories`,
+    '`qiyu kb --help` 查看完整用法')
+}

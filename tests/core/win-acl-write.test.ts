@@ -141,6 +141,19 @@ describe('renderWriteScript：纯 ASCII 骨架', () => {
     expect(script).toContain('GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])')
   })
 
+  it('replace 失败按 GetLastError=5 区分成 replace-denied（权限）与 replace-failed（其他）', () => {
+    const script = renderWriteScript(plan())
+    expect(script).toContain('GetLastWin32Error() -eq 5')
+    expect(script).toContain('"replace-denied"')
+    expect(WRITE_PROBLEMS.has('replace-denied')).toBe(true)
+    const d = describeWriteRejection('replace-denied')
+    // 错误 5 不止 ACL 一种成因：只读属性同样让换名被拒。文案必须两种成因都点名，
+    // 不能把「拒绝访问」直接说成「缺 DELETE」（CodeRabbit 2026-12-01）。
+    expect(d?.what).toContain('删除权限')
+    expect(d?.what).toContain('只读')
+    expect(d?.fix).toContain('icacls')
+  })
+
   it('脚本里每个成因/阶段字面量都在 WRITE_PROBLEMS ∪ STAGES（漏一个就被收敛成 script-failed）', () => {
     const script = renderWriteScript(plan())
     // 机械抽取全部「小写连字符」字符串字面量：成因既有直接赋值，也有动态分支
@@ -947,6 +960,9 @@ describe('CR 第三轮：tmp 绑定与逐字节比较', () => {
 })
 
 describe('Codex 复查：写序拒绝的文案与修法（同一事实不两种说法）', () => {
+  // 「权限不足」是 ACL/权限成因，不是「修错对象」——豁免要显式登记（见下条断言）。
+  const PERMISSION_CAUSE_PROBLEMS = new Set<string>(['replace-denied'])
+
   // 不变式：封闭集合里的**每一个**成因都必须有文案与修法。此前只挑了 22 个逐个列，
   // 新增一个码（如 temp-insecure、target-owner-mismatch）就会静默落到「盘符可用」兜底。
   it.each([...WRITE_PROBLEMS])('%s 有成因文案与可执行修法（不再落到「盘符可用」兜底）', (p) => {
@@ -954,9 +970,18 @@ describe('Codex 复查：写序拒绝的文案与修法（同一事实不两种�
     expect(r).toBeDefined()
     expect(r!.what.length).toBeGreaterThan(4)
     expect(r!.fix.length).toBeGreaterThan(4)
-    // 修法不得是「重建 DACL」——这些成因不是 ACL 不合规，给 icacls 是修错对象
-    expect(r!.fix).not.toContain('SetAccessRuleProtection')
-    expect(r!.fix).not.toContain('icacls')
+    // 修法不得是「重建 DACL」——这些成因不是 ACL 不合规，给 icacls 是修错对象。
+    // 唯一的例外是**权限成因**（目标文件缺少 DELETE）：那种成因的正确修法就是补权限，
+    // 给 icacls 不是修错对象。豁免名单是显式的，新增权限类成因要同时改这里和下一条断言。
+    if (!PERMISSION_CAUSE_PROBLEMS.has(p)) {
+      expect(r!.fix).not.toContain('SetAccessRuleProtection')
+      expect(r!.fix).not.toContain('icacls')
+    }
+  })
+
+  it('权限成因豁免名单恰好是 replace-denied（新增必须被这条挡住）', () => {
+    expect([...PERMISSION_CAUSE_PROBLEMS].sort()).toEqual(['replace-denied'])
+    expect(WRITE_PROBLEMS.has('replace-denied')).toBe(true)
   })
 
   it('不是写序拒绝的成因 → undefined（调用方走 ACL 文案或兜底）', () => {

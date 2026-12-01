@@ -225,11 +225,13 @@ describe('命令行入口', () => {
     // ⚠️ 旧断言以「`auth login` 未实现」为由要求它**缺席** —— 那条理由早已失效：
     // `auth login` 2026-10-25 已实现（`auth --help` 与 README 都列它），只剩顶层
     // help 不列。Agent 只读 `qiyu --help` 时因此学不到这个能力。
-    // 双向：已实现必须列；未实现的仍不得列（`ticket`/`kb` 是挂账未交付的语义命令族）。
+    // 双向：已实现必须列；未实现的仍不得列。`kb` 2026-11-30 随只读语义层交付
+    // （原先与 `ticket` 同列在未交付名单里）；`ticket` 仍是挂账未交付的写族。
     await run(['--help'])
     expect(out).toContain('auth login')
     expect(out).toContain('auth whoami')
-    expect(out, '未交付的命令族不得出现在 help').not.toMatch(/^\s+(ticket|kb)\s/m)
+    expect(out, '已交付的 kb 必须出现在 help').toMatch(/^\s+kb\s/m)
+    expect(out, '未交付的命令族不得出现在 help').not.toMatch(/^\s+ticket\s/m)
   })
 
   it('原型链上的键（toString/constructor/valueOf…）按未知子命令处理，不是处理器', async () => {
