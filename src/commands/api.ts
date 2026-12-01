@@ -98,7 +98,7 @@ const API_USAGE = `用法：qiyu api <list|call|schema> [参数]
 出错时 stdout 是 {"ok":false,"error":{code,kind,retryable,message,hint?}}。
   ⚠️ 请按 kind 分支，不要按 code —— code 只是个标签：它可能是服务端的
      数字码（如 14009），也可能是本 CLI 合成的词（usage / network / internal /
-     auth_missing / config_insecure / config_invalid / confirm_required / store_locked / store_not_initialized / local_rate_limit / sync_not_run / unknown）。合成词查不到官方错误码表。
+     auth_missing / config_insecure / config_invalid / ambiguous / confirm_required / store_locked / store_not_initialized / local_rate_limit / sync_not_run / unknown）。合成词查不到官方错误码表。
 
 退出码：0 成功 · 1 业务错误 · 2 用法错误 · 3 网络错误 · 4 需要 --yes
 `
@@ -828,8 +828,10 @@ function unverifiedMark(spec: EndpointSpec | undefined): { id: string; verified:
  *        ② 其余（未知 id、不可调用、校验硬拒、`--no-validate`/`--strict` 冲突等）→ usage 双通道 + 退出码 2。
  *  ⚠️ 不含 needsConfirmation 分支 —— 那是 callOne 独有（schema 不过门禁），由 callOne 在调本函数前先判。
  *  ⚠️ `spec` 可选：只有 `callOne` 传（限流错误的本地 fallback 建议需要它，G1）；
- *     `api schema` 不经过网络层，永远产不出 `rate_limit`，不传。 */
-function mapThrownToExit(e: unknown, spec?: EndpointSpec): number {
+ *     `api schema` 不经过网络层，永远产不出 `rate_limit`，不传。
+ *  ⚠️ `kb` 命令族（2026-11-30）也走它：实时通道的错误口径（限流建议 / 未实测信封 /
+ *     usage 双通道）必须与 `api call` 同一实现 —— 两家各写一份必然漂移。 */
+export function mapThrownToExit(e: unknown, spec?: EndpointSpec): number {
   // ⚠️ 用 `Partial<QiyuError>`（src/core/errors.ts:53，`retryAfter` 是 `{seconds,source}` 对象）——
   // 不要写成 `retryAfter: number`（fail() 的入参类型是对象，tsc 会 TS2322 红）。
   const err = e as Partial<QiyuError>

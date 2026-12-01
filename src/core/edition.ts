@@ -23,8 +23,13 @@
  *     `data.entity.installed` 与 `data.cli_contract_version`，而 0.2.0 的 CLI 没有这些
  *     字段 —— 若不递增，新正文配旧 CLI 会被 `compatible` 判成「配套」，Agent 照着读
  *     会拿到 `undefined`（正是本字段要防的那种「看起来能用、实际不能用」）。
+ *   · 3 —— 2026-11-30：只读语义层交付。`SKILL.md` 的通道路由表新增「知识库实时语义命令」
+ *     与「名称解析」两行及相应判据；`errors.md` 的歧义段由「尚未启用」翻转为已启用的
+ *     `kind: ambiguous` 动作（含 `candidates` 处理）。**必须递增**：新正文引用
+ *     `qiyu kb …` / `qiyu resolve …` 两类命令、并要求按 `ambiguous` 分支 —— 0.2.4 的 CLI
+ *     既没有这两类命令，也从不会产出该 kind，旧 CLI 配新正文会把 Agent 引向不存在的入口。
  */
-export const SKILL_CONTRACT_VERSION = 2
+export const SKILL_CONTRACT_VERSION = 3
 
 /** 包版本占位值；构建期被 copy-assets.mjs 替换为 package.json 的 version。 */
 export const PACKAGE_VERSION = '0.0.0-dev'

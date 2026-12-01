@@ -96,11 +96,10 @@ describe('联动文案 —— C1 交付后不得说假话', () => {
       // 新 code 插在 confirm_required 后 —— 锚定「confirm_required / store_locked」
       // 相邻，注释里的孤立词命中不了这个形态。
       expect(s, f).toMatch(/confirm_required \/ store_locked \/ store_not_initialized/)
-      // ⚠️ `config_invalid` 是真实会出现的 kind（`auth login` 读到畸形/半坏配置时给），
-      // 但 cli.ts 有、auth.ts / api.ts 的 USAGE 清单此前都漏了（2026-11-14，历史审查 PR#71
-      // 复核）。锚定「config_insecure / config_invalid / confirm_required」这个相邻形态 ——
+      // ⚠️ `config_invalid` / `ambiguous` 都是当前版本真实会出现的 kind。新增 ambiguous 后，
+      // 清单应在 `config_invalid` 与 `confirm_required` 之间点名它；锚定这两个相邻项与新增成员，
       // 注释里孤立的词不算数（与上面同一条判据的口径）。
-      expect(s, f).toMatch(/config_insecure \/ config_invalid \/ confirm_required/)
+      expect(s, f).toMatch(/config_invalid \/ ambiguous \/ confirm_required/)
     }
   })
   it('README 含两个新 code 与 store 命令', () => {
@@ -707,27 +706,37 @@ describe('PR5 文档一致性回写 —— 陈旧声明与承诺收窄（2026-10
   // 故每条都配一个正锚（回写后的措辞必须在场）。
   const design = (): string => read('docs/qiyu-cli-design.md')
 
-  it('设计稿 §2：语义化命令的「未交付挂账」状态注在场，且点名两条未交付项', () => {
+  it('设计稿 §2：语义化命令的交付状态注（工单未交付 / 知识库只读已交付），不得合并读', () => {
     const s = design()
-    expect(s, '§2 必须带交付状态注').toMatch(/交付状态（2026-10-30 回写）/)
+    // 2026-11-30：状态注首次回写于 2026-10-30；本轮交付知识库只读语义命令后**同 PR 反转**。
+    // 判据从「两条都未交付」改为「状态分开写」：工单仍未交付、知识库只读部分已交付。
+    expect(s, '§2 必须带交付状态注（2026-11-30 回写）').toMatch(/交付状态（2026-11-30 回写/)
     // ⚠️ 判据必须锚在**状态注那一块**（连续的 `>` 引用块），不能写成
     // `/工单领域的语义化命令[\s\S]{0,400}未交付/` —— 实测那个写法虽然能过（间距 391 < 400），
     // 但它匹配的起点是**范围清单那一行**（§2 的 `<li>`），不是状态注：真正被断言的只是
     // 「清单行的 400 字之内出现过『未交付』」。清单多一行就变红、状态注写成别的意思也能过，
     // 两种失效方向都错。这里把块先切出来，再在块内断言。
-    const start = s.indexOf('> **⚠️ 交付状态（2026-10-30 回写）**')
+    const start = s.indexOf('> **⚠️ 交付状态（2026-11-30 回写')
     expect(start, '§2 交付状态注必须存在').toBeGreaterThanOrEqual(0)
     const rest = s.slice(start)
     // 块在第一个非 `>` 开头的非空行处结束（Markdown 引用块的自然边界）
     const blockEnd = rest.split('\n').findIndex((l, i) => i > 0 && l.trim() !== '' && !l.startsWith('>'))
     const block = blockEnd === -1 ? rest : rest.split('\n').slice(0, blockEnd).join('\n')
-    // 状态注的语义是「上面两条……未交付」，两条是它下面的两个分点 —— 所以判据分两步：
-    // ① 块内必须有一句「两条……未交付」的论断；② 块内必须逐个点名两条命令。
-    expect(block, '状态注必须写明「上面两条……未交付」').toMatch(/两条\*\*语义化命令\*\*未交付/)
+    // 状态注的语义是「上面两条……当前状态不同」，两条是它下面的两个分点 —— 判据分两步：
+    // ① 块内必须有一句「当前状态不同」的论断；② 块内必须逐个点名两条并给出各自的**具体状态**。
+    expect(block, '状态注必须写明「上面两条……当前状态不同」').toMatch(/两条\*\*语义化命令\*\*当前状态不同/)
     expect(block, '状态注必须点名工单领域').toMatch(/工单领域的语义化命令/)
+    expect(block, '状态注必须写明工单族**未交付**').toMatch(/工单领域的语义化命令\*\* —— \*\*未交付/)
     expect(block, '状态注必须点名知识库领域').toMatch(/知识库领域的语义化命令（只读）/)
+    // 知识库只读部分已交付：必须点名 kb 三条，且说清原清单里哪两项**没有**做成命令
+    // （否则读者会以为「按 group_id 聚合 / 标准问切换」也已有专用命令）。
+    expect(block, '状态注必须点名已交付的 kb 三条').toMatch(/`kb search` \/ `kb detail` \/[\s\S]{0,40}`kb categories`/)
+    expect(block, '状态注必须写明 group_id 聚合等没有做成独立命令').toMatch(/\*\*没有\*\*做成独立命令/)
     // 反向：不得再出现「本节范围内」被读成已交付的旧错觉 —— 状态注明写「不是交付清单」
     expect(block, '状态注必须写明「不是交付清单」').toMatch(/本节是\*\*范围声明\*\*，不是交付清单/)
+    // ★ 旧口径的反向钉：两条**同时**未交付的说法必须消失（那在 2026-11-30 之后是假话，
+    // 而假话比缺话坏：读者会以为连 kb search 都没有）。
+    expect(block).not.toMatch(/两条\*\*语义化命令\*\*未交付/)
   })
 
   it('设计稿 §11.2 E：`--pretty` 不再是「未实现」，且醒目写明它已实现', () => {
@@ -847,7 +856,7 @@ describe('PR5 文档一致性回写 —— 陈旧声明与承诺收窄（2026-10
       .not.toMatch(/from '\.\.\/(?:store|query)\//)
   })
 
-  it('设计稿 §2：未交付的两条语义化命令不得被说成「只能经 api call 访问」（本地通道也要提）', () => {
+  it('设计稿 §2：未交付的工单族不得被说成「只能经 api call 访问」（本地通道也要提）', () => {
     const s = design()
     // ⚠️ CodeRabbit #50 指出并核实成立：只写「只能经逃生通道 api call 访问」会让读的人
     // 以为工单/知识库数据全都拿不到 —— 实际数据两条路都有（api call 拉远程 / query 查本地库，
@@ -855,16 +864,19 @@ describe('PR5 文档一致性回写 —— 陈旧声明与承诺收窄（2026-10
     const ACCIDENT = '两条都只能经逃生通道（`api call`）访问'
     expect(ACCIDENT.includes('只能经逃生通道')).toBe(true)
     expect(s, '「只能经逃生通道访问」的旧措辞不得回归').not.toMatch(/只能经逃生通道/)
-    expect(s).toMatch(/\*\*缺的是"语义层"，不是"数据"\*\*/)
+    // 全文判的短语在 2026-11-30 收窄到工单族（知识库已有实时语义命令）—— 全文里
+    // 允许出现的是收窄后的形态，不是旧的无限定形态。
+    expect(s).toMatch(/\*\*工单领域缺的是"语义层"，不是"数据"\*\*/)
     // ⚠️ CodeRabbit #50 round 10 指出并核实成立：这条对**全文** `s` 断言四个表名 ——
     // 四张表在 §6（报表/TABLES）等别处也逐字出现，把它们从**状态注**里整段删掉后
     // 全文判照样绿。假护栏。必须与上面第一条 §2 用例一样，先把状态注那一块切出来。
-    const start = s.indexOf('> **⚠️ 交付状态（2026-10-30 回写）**')
+    const start = s.indexOf('> **⚠️ 交付状态（2026-11-30 回写')
     expect(start, '§2 交付状态注必须存在').toBeGreaterThanOrEqual(0)
     const rest = s.slice(start)
     const blockEnd = rest.split('\n').findIndex((l, i) => i > 0 && l.trim() !== '' && !l.startsWith('>'))
     const block = blockEnd === -1 ? rest : rest.split('\n').slice(0, blockEnd).join('\n')
-    expect(block).toMatch(/\*\*缺的是"语义层"，不是"数据"\*\*/)
+    // 短语保留、适用范围收窄到工单族（知识库已有实时语义命令，「缺语义层」对它不再成立）。
+    expect(block).toMatch(/\*\*工单领域缺的是"语义层"，不是"数据"\*\*/)
     expect(block, '本地通道的两条路（--table / --sql）必须在状态注块内').toMatch(/落库后走 `query --table`/)
     for (const t of ['`tickets`', '`ticket_logs`', '`knowledge_items`', '`knowledge_categories`']) {
       expect(block, `§2 状态注块内必须点名本地表 ${t}`).toContain(t)

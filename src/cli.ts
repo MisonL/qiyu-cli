@@ -18,6 +18,8 @@ import { dbCommand } from './commands/db.js'
 import { queryCommand } from './commands/query.js'
 import { statsCommand } from './commands/stats.js'
 import { skillCommand } from './commands/skill.js'
+import { kbCommand } from './commands/kb.js'
+import { resolveCommand } from './commands/resolve.js'
 // `COMMAND_TREE` 的**权威位置**是 `commands/tree.ts`（worktree 裁定，见那里顶部注释）：
 // 它只 import 各命令模块、不含入口逻辑，将来 `src/skill/check.ts` 从**那里**消费。
 // 本文件 re-export 只是兼容入口（计划原文写的是 `cli.ts` 汇总），免得调用方改路径。
@@ -60,6 +62,9 @@ const COMMANDS: Record<string, (argv: string[]) => Promise<number>> = {
   db: dbCommand,
   query: queryCommand,
   stats: statsCommand,
+  // 只读语义层（2026-11-30）：kb = 知识库实时通道；resolve = 名字 → id（本地库，零外呼）。
+  kb: kbCommand,
+  resolve: resolveCommand,
   // skill 是 F 子项目对用户的正式门面（install/check/where 三子命令）。
   // `commands/skill.ts` 是全仓唯一允许 import `skill/` 的 commands 文件（分层豁免）。
   skill: skillCommand,
@@ -115,6 +120,14 @@ const USAGE = `用法：qiyu <子命令> [参数]
   query --table <表> [--since <时间>] [--until <时间>] [--group-by <列>]
                            受约束查询通道（列白名单、时间列语义化、精确脱敏）
   stats fields <报表表>     指标声明（带出处）+ 本地观测分布 + -1 哨兵
+  kb search --robot-id <id> [--keyword <词>] [--page-size <n>] [--page <n>]
+                           知识库检索（实时通道；只返回标准问题，响应没有 total/isEnd）
+  kb detail --robot-id <id> --knowledge-id <id>
+                           知识库条目详情（knowledgeId 只接受标准问 id）
+  kb categories --robot-id <id>
+                           知识库分类树（按 robotId 隔离）
+  resolve --name <名字> [--by auto|username|realname|nickname]
+                           名字 → id（客服/客服组；本地库零外呼；重名返回候选，不替你选）
   skill install [--dir <path>] [--link <agent>]... [--no-link] [--force] [--dry-run]
                            安装 skill 正文并链接到已存在的 agent 目录
   skill check [--installed [--dir <path>] | --compare [--dir <path>]]
@@ -132,7 +145,7 @@ const USAGE = `用法：qiyu <子命令> [参数]
 出错时 stdout 是 {"ok":false,"error":{code,kind,retryable,message,hint?}}。
   ⚠️ 请按 kind 分支，不要按 code —— code 只是个标签：它可能是服务端的
      数字码（如 14009），也可能是本 CLI 合成的词（usage / network / internal /
-     auth_missing / config_insecure / config_invalid / confirm_required / store_locked / store_not_initialized /
+     auth_missing / config_insecure / config_invalid / ambiguous / confirm_required / store_locked / store_not_initialized /
      local_rate_limit / query_error / sandbox_blocked / query_timeout / sync_not_run / unknown）。
      合成词查不到官方错误码表。
 

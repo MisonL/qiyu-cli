@@ -40,6 +40,14 @@ export interface ErrorInput {
    * 其余命令永远不传。
    */
   unverifiedEndpoint?: { id: string; verified: boolean }
+  /**
+   * 名称解析的歧义候选（`kind: 'ambiguous'` 专用，设计稿 §9.4）。每条是一个**完整**的
+   * 候选对象（`resolve` 命令构造：staff 含 id/username/realname/nickname/status/groups，
+   * group 含 id/name）。给了 `candidates` 就等于声明「这个名字对应多个对象，我不替你选」——
+   * 收件方原样交给人类，绝不自行取第一条。
+   * ⚠️ 候选里的字符串是**库内数据**（人名/组名可由外部同步写入），出口统一净化。
+   */
+  candidates?: readonly unknown[]
 }
 
 /** 真正写进 stdout 的形态：下划线命名。这是 Agent 契约的一部分，不可随意改名。 */
@@ -59,6 +67,8 @@ export interface ErrorPayload {
   /** 错误信封：已定位接口时**显式给出** true/false（见 `ErrorInput.unverifiedEndpoint`）。 */
   unverified_endpoint?: boolean
   endpoint?: string
+  /** 歧义候选（见 `ErrorInput.candidates`）。只在 `kind: 'ambiguous'` 的错误里出现。 */
+  candidates?: unknown[]
 }
 
 /**
@@ -361,6 +371,24 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/**
+ * 深度净化候选清单里的**字符串**（`ErrorInput.candidates` 的唯一出口）。
+ *
+ * 为什么必须递归而不是只净化顶层：候选是 `resolve` 命令从本地库查出的**库内数据**
+ * （人名/组名由外部同步写入，不受本 CLI 控制），控制字符可能出现在任何一层字段里
+ * （`groups[].name`、`realname`…）。只净化顶层等于把注入面留在第二层 —— 与本文件
+ * `fail()` 头注释里「同一份规则复制到多处」是同一族。
+ * 非字符串标量（数字/布尔/null）原样保留；对象按自有键递归（不触碰原型）。
+ */
+function sanitizeDeep(value: unknown): unknown {
+  if (typeof value === 'string') return sanitizeMessage(value)
+  if (Array.isArray(value)) return value.map((v) => sanitizeDeep(v))
+  if (isPlainObject(value)) {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, sanitizeDeep(v)]))
+  }
+  return value
+}
+
 function exitCodeFor(kind: string): number {
   switch (kind) {
     case 'network': return EXIT.NETWORK
@@ -404,6 +432,7 @@ export function fail(error: ErrorInput): number {
     message: sanitizeMessage(error.message),
   }
   if (error.hint) e.hint = sanitizeMessage(error.hint)
+  if (error.candidates) e.candidates = sanitizeDeep(error.candidates) as unknown[]
   if (error.retryAfter) e.retry_after = error.retryAfter
   if (error.retryStrategy) e.retry_strategy = error.retryStrategy
   if (error.fallback) e.fallback = error.fallback

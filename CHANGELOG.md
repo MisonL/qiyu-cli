@@ -5,6 +5,44 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 功能
+
+- **只读语义层：`kb` 三命令（知识库实时通道）**：`qiyu kb search` / `qiyu kb detail` /
+  `qiyu kb categories` 直连 `ai.knowledge.search` / `getDetail` / `getCategoryTree`，输出形状与坑
+  按设计稿 §10.5 实测写进图例：search 显式发送 `pageSize`/`curPage` 并在 `meta.applied` 回显
+  （响应无 total/isEnd，只能按「返回条数 < page_size」判下一页）；`--page-size` 上限 200（实测
+  接受值，文档写 50）；detail 的相似问 id 会**静默空返回** → `not_found` + 点名成因的 warning；
+  categories 空树时服务端丢 `data` 键 → `not_found`。厂商载荷包在 `data` 键下原样透传
+  （与 `api call` 同形）。全程错误走 `api call` 同一出口（限流 14500/14009 → `kind: rate_limit`）
+- **只读语义层：`qiyu resolve --name <名字>`（§9.4 读侧化）**：本地通道零外呼，名字 → id。
+  `--by auto|username|realname|nickname`（默认 auto：username 唯一命中即止，否则 realname ∪
+  nickname 合并）；组名支持完整路径（`区域/华东/售后`）与裸叶子名（`售后`，跨父节点撞名报歧义）。
+  命中**多个**对象时新增错误 `kind: ambiguous` + `candidates`（每个候选都是完整对象，Agent 不得
+  自行挑选）；0 命中是成功信封 + `meta.not_found`，不是错误
+- **错误体系新增 `kind: ambiguous`**（退出码 1）：错误信封带 `candidates[]`，`fail()` 对候选里
+  的字符串逐层净化（与 message/hint 同口径）
+
+### 文档
+
+- skill 正文契约版本 2 → 3：路由表新增知识库实时行与名称解析行（名字 → id 一律走
+  `qiyu resolve`；kb 实时口径 vs 本地表口径分开）；`errors.md` 的「歧义信号（尚未启用）」翻转
+  为已启用的 `kind: ambiguous` 动作说明（含 `--by username` 消歧；不得写 SQL 取第一条）
+- README 命令一览补 kb 三命令与 resolve；设计稿 §2 交付状态回写（工单族仍未交付、group_id
+  聚合等仍由 `query` 覆盖）
+- README「配置文件权限规则」补 Windows 读面边界：三态判据只证明**读取那一刻**安全描述符的当前状态，
+  不排除收紧 ACL 前已持有句柄的历史改写，也不与本地其他写者互斥；多用户共享主机不在保证范围
+  （裁决与理由见设计稿 §6.128）。
+
+### 修复
+
+- **Windows 写序：replace 阶段的权限成因不再混进 `replace-failed`**：`MoveFileExW(REPLACE_EXISTING)`
+  因目标缺少删除权限失败（Win32 码 5）时产出 `replace-denied`——message 点名「当前用户对目标缺少删除
+  权限（需要目标文件的 DELETE，或父目录的『删除子项』）」，hint 给出可执行的修法；其余失败仍是
+  `replace-failed`。失败后旧配置逐字保留（真机标准账户端到端：先退出 1 并点名权限，补权限后同一条
+  命令退出 0）。此前权限不足会被读成「目标被占用或不是普通文件」，修法也指错方向。
+
 ## [0.2.4] - 2026-11-29
 
 > 2026-11-29 发布：tag `v0.2.4`（指向 main `8d6e7f3`，GitHub/GitLab 双远端，签名验证通过）+

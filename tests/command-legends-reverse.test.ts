@@ -34,6 +34,8 @@ import { syncCommand } from '../src/commands/sync.js'
 import { taskOut } from '../src/commands/sync-run.js'
 import { runFieldNotes, statusFieldNotes, verifyFieldNotes, tasksFieldNotes, syncInstallFieldNotes } from '../src/commands/sync-notes.js'
 import { createDuckDbStore } from '../src/store/duckdb.js'
+import { resolveCommand } from '../src/commands/resolve.js'
+import { kbCommand } from '../src/commands/kb.js'
 
 vi.setConfig({ testTimeout: 40_000 })
 
@@ -201,6 +203,8 @@ const SELF_EVIDENT: Record<string, string[]> = {
   'sync tasks': ['tasks[].id', 'tasks[].table', 'tasks[].primaryKey'],
   // `observed[]` 的元素键是契约（固定六个）；`field` 就是这个对象自己的键名，无需释义。
   'stats fields': ['declared.<字段>', 'observed[].field'],
+  // 候选/成员的「名字即含义」部分：id/username 是要拿去用的身份键，groups[].id 同。
+  'resolve': ['query.name', 'target.id', 'target.groups[].id', 'target.members[].id'],
 }
 
 /**
@@ -212,6 +216,9 @@ const SELF_EVIDENT: Record<string, string[]> = {
  */
 const OPAQUE: Record<string, string[]> = {
   'query': ['rows'],
+  // `kb detail` 的厂商载荷：字段集合随接口文档变化（本 CLI 不裁剪），图例以 `data` 为锚
+  // 解释整块对象，不逐字段承诺 —— 与 `api call` 的 `data` 同形。
+  'kb detail': ['data'],
 }
 
 describe.each([
@@ -285,10 +292,78 @@ describe.each([
       .toBeGreaterThan(0)
   }],
   ['sync uninstall', async (): Promise<void> => { await ok(() => syncCommand(['uninstall'])) }],
+  // kb 三命令都走实时通道：fetch 打桩固定载荷，命令本体（含图例）照常走。
+  ['kb search', async (): Promise<void> => {
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, data: [{ id: 1, name: 'q', answer: 'a', categoryId: 2, questionStatus: 1, updateTime: 1 }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      await ok(() => kbCommand(['search', '--robot-id', '1']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  ['kb detail', async (): Promise<void> => {
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, data: { id: 9, name: 'q', answer: 'A', validitySwitch: 1 } }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      await ok(() => kbCommand(['detail', '--robot-id', '1', '--knowledge-id', '9']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  ['kb categories', async (): Promise<void> => {
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, data: [{ id: 1, name: '根', children: [{ id: 2, name: '子', children: null }] }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      await ok(() => kbCommand(['categories', '--robot-id', '1']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  // resolve 的两种形态（客服 / 组）字段集不同 —— 一次运行无法覆盖两者，所以 body 里
+  // **连跑两次**并把两棵 data 树都交给断言？不行：`assertAllCovered` 只读当前 out。
+  // 这里跑**组**形态（含 members[] 元素键——客服形态的 target.groups[] 由下面的专项用例覆盖）。
+  ['resolve', async (): Promise<void> => {
+    await fresh()
+    const st = await createDuckDbStore(
+      { backend: 'duckdb', path: dbPath(), readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    await st.upsert('staff', [{
+      id: '1001', username: 'u001', realname: null, nickname: null, role: '0', roleId: null,
+      status: '1', createtime: null, updateTime: null, email: null, phone: null, workNumber: null,
+      maxServiceCount: null, skillScoreChat: null, skillScoreIpcc: null, groupInfo: null,
+      synchronized_at: '2026-11-30T00:00:00.000Z',
+    }])
+    await st.upsert('staff_groups', [{ id: '4001', name: '客服组/售后', synchronized_at: '2026-11-30T00:00:00.000Z' }])
+    await st.upsert('staff_group_members', [{ group_id: '4001', staff_id: '1001', synchronized_at: '2026-11-30T00:00:00.000Z' }])
+    await st.close()
+    await ok(() => resolveCommand(['--name', '客服组/售后', '--db', dbPath()]))
+    expect((data() as { target: { members: unknown[] } }).target.members.length, 'fixture 必须真的产生成员，否则 members[] 子键不被检查')
+      .toBeGreaterThan(0)
+  }],
 ])('%s：data 与 meta 的每个叶子字段都必须被图例覆盖（反向，含元素层）', (label, body) => {
   it('全覆盖', async () => {
     await body()
     assertAllCovered(label as string, SELF_EVIDENT[label as string] ?? [], OPAQUE[label as string] ?? [])
+  })
+})
+
+describe('resolve：客服形态的 target 子树（组形态已由上面的 describe.each 覆盖）', () => {
+  it('staff 命中时 target 的每个叶子（含 groups[] 元素键）都有释义', async () => {
+    await fresh()
+    const st = await createDuckDbStore(
+      { backend: 'duckdb', path: dbPath(), readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    await st.upsert('staff', [{
+      id: '1001', username: 'u001', realname: '张三', nickname: '小三', role: '0', roleId: null,
+      status: '1', createtime: null, updateTime: null, email: null, phone: null, workNumber: null,
+      maxServiceCount: null, skillScoreChat: null, skillScoreIpcc: null,
+      groupInfo: JSON.stringify([{ groupId: 4001, groupName: '客服组/售后' }]),
+      synchronized_at: '2026-11-30T00:00:00.000Z',
+    }])
+    await st.close()
+    await ok(() => resolveCommand(['--name', 'u001', '--db', dbPath()]))
+    const t = data() as { target: { groups: unknown[] } }
+    expect(t.target.groups.length, 'fixture 必须产生 groups[] 元素，否则子键不被检查').toBeGreaterThan(0)
+    assertAllCovered('resolve', SELF_EVIDENT['resolve'] ?? [], [])
   })
 })
 

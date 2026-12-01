@@ -636,7 +636,14 @@ export function renderWriteScript(_plan: WritePlan): string {
     '',
     '  # replace',
     '  $result.stage = "replace"',
-    '  if (-not [QiyuWrite]::MoveFileExW($tmp, $file, [uint32]1)) { $result.ok = $false; $result.problem = "replace-failed"; throw "stop" }',
+    '  $repOk = [QiyuWrite]::MoveFileExW($tmp, $file, [uint32]1)',
+    '  if (-not $repOk) {',
+    '    $result.ok = $false',
+    '    # 5 = ERROR_ACCESS_DENIED: the target DACL lacks DELETE (and the directory lacks',
+    '    # FILE_DELETE_CHILD) - a permission cause, not a busy/non-regular-file one.',
+    '    $result.problem = if ([System.Runtime.InteropServices.Marshal]::GetLastWin32Error() -eq 5) { "replace-denied" } else { "replace-failed" }',
+    '    throw "stop"',
+    '  }',
     '  $createdTmp = $false',
     '',
     '  # verify-target',
@@ -932,6 +939,10 @@ const WRITE_REJECTION: Readonly<Record<string, { what: string; fix: string }>> =
     what: '无法用临时文件替换目标配置文件（目标被占用或不是普通文件）',
     fix: '确认 config.json 是普通文件、未被其他程序打开；换名失败时不会留下半个配置',
   },
+  'replace-denied': {
+    what: '无法替换目标配置文件：当前用户对目标缺少删除权限（需要目标文件的 DELETE，或父目录的「删除子项」）',
+    fix: '目标文件需要当前用户的删除（D）权限：属主可在 PowerShell 里用 icacls 对该文件追加授予 (D)，或让 qiyu 目录授予当前用户「删除子项」；换名失败时不会留下半个配置',
+  },
   'target-open-failed': {
     what: '换名后无法打开目标配置文件复核权限',
     fix: '确认当前用户对 config.json 有读取权限后重试',
@@ -1013,7 +1024,7 @@ export const WRITE_PROBLEMS: ReadonlySet<string> = new Set([
   'dir-unparsable', 'already-exists', 'create-failed', 'sddl-mismatch', 'no-decision', 'unexpected-reply',
   // 脚本直接产出、必须放行的两码（此前漏在集合外，被 coerceResult 收敛成 script-failed）。
   'restricted-unparsable',
-  'missing-payload', 'write-failed', 'readback-mismatch', 'close-failed', 'target-is-reparse', 'replace-failed',
+  'missing-payload', 'write-failed', 'readback-mismatch', 'close-failed', 'target-is-reparse', 'replace-failed', 'replace-denied',
   'target-open-failed', 'target-identity-mismatch', 'target-sddl-mismatch', 'target-owner-mismatch',
   'parent-acl-changed', 'qiyu-acl-changed', 'ancestor-acl-changed', 'script-error', 'script-failed', 'interrupted',
   // tmp 绑定：创建后与换名前各按 qiyu 句柄相对打开比对身份（祖先被换时绝对路径会改道）。

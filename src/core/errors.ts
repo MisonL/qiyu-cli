@@ -58,6 +58,11 @@ export const ERROR_KINDS = [
   // 把读失败报成 `kind: usage`（退出码 2），而退出码 2 的语义是「改参数重来」：换环境变量
   // 不会修好损坏的 JSON（`auth whoami` 对同一状态是降级为 warning、退出 0）。
   'config_invalid',
+  // 名称解析（设计稿 §9.4 的读侧化，2026-11-30 交付）：一个显示名/组名对应**多个**候选。
+  // 退出码 1（业务错误）。**绝不静默取第一个** —— 猜错会把人派错、把工单改错；
+  // 错误信封必须带 `candidates`（候选清单），由 Agent 原样交给人类选定。
+  // 由 `commands/resolve.ts` 产出；此前它是「未来规格」、被反向钉在本清单之外。
+  'ambiguous',
 ] as const
 
 // ⚠️ `sandbox_blocked` / `query_error` 是 **code** 不是 kind：查询层的这两类失败

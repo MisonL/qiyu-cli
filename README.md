@@ -207,6 +207,12 @@ shell 历史与 `ps` 输出里）。它把配置写到 `~/.config/qiyu/config.js
 （OWNER RIGHTS 按属主映射）」，判不了同样拒绝。此时写序报 `temp-insecure` 且不落盘，读面归
 「无法判定」；修法是把 `TEMP`/`TMP` 指到一个仅这些主体可写的目录。
 
+**读面的边界（Windows）**：三态判据证明的是**读取那一刻**安全描述符的当前状态，不证明历史——
+若另一个本地主体在你收紧 ACL **之前**已持有该文件的写句柄或改 ACL 句柄，它可以在判定之后继续改写；
+读取本身也不与本地其他写者互斥（Node 的读打开在 Windows 上默认带读写删共享）。所以
+`ok:true` 不等于「内容一定没被他人改过」。威胁模型是本机单用户 / Agent 专用账户；
+**多用户共享主机不在保证范围内**（需要更强的读面形态，见设计稿 §2.4c 与 §6.128）。
+
 两个例外与边界：
 
 - 不含凭证的文件**不阻断**，只在 stderr 警告。
@@ -279,6 +285,13 @@ qiyu query --sql <SQL>               任意只读 SQL（三层沙箱 + 默认脱
 qiyu query --table <表> [--since T] [--until T] [--group-by <列>]
                                      受约束查询通道（列白名单、时间列语义化、精确脱敏）
 qiyu stats fields <报表>              指标自描述（声明 + 本地观测分布 + -1 哨兵）
+qiyu kb search --robot-id <id> [--keyword <词>] [--category-id <id>] [--page-size <n>] [--page <n>]
+                                     知识库检索（实时通道；只返回标准问，响应无 total/isEnd）
+qiyu kb detail --robot-id <id> --knowledge-id <id>
+                                     知识库条目详情（knowledgeId 只接受标准问 id）
+qiyu kb categories --robot-id <id>   知识库分类树（按 robotId 隔离）
+qiyu resolve --name <名字> [--by auto|username|realname|nickname]
+                                     名字 → id（客服/客服组；本地库零外呼，重名返回候选不替你选）
 qiyu skill install [--dir <path>] [--link <agent>]... [--no-link] [--force] [--dry-run]
                                      安装 skill 正文并链接进各 Agent 的 skills 目录
 qiyu skill check [--installed [--dir <path>] | --compare [--dir <path>]]
@@ -773,6 +786,10 @@ body 分级校验：`api call` 的 `--body` 与注册表参数表比对——缺
 或 `last_synced_at` 非空的行——全败的 run 只留 pending，不算跑通）。
 查询与只读沙箱——`db tables` / `db describe` / `query --sql` / `query --table` / `stats fields`
 （三层只读沙箱、默认脱敏、时间列三形态语义化、`-1` 哨兵呈现、声明与观测分离）。
+只读语义层——`kb search` / `kb detail` / `kb categories`（知识库实时通道，带上 §10.5 的护栏：
+翻页无 `total`/`isEnd`、pageSize 实测上限 200、相似问 id 静默空返回转显式 `not_found`、
+`robotId` 在 getDetail 不校验的图例说明）与 `resolve`（名字 → id：username 优先、
+展示名/组名歧义时返回 `kind: ambiguous` + `candidates`，**绝不静默取第一个**；本地库零外呼）。
 Skill 化——`skill install`（复制正文 + 建 Agent 链接，幂等，`--dry-run` 只算计划）/
 `skill check`（校验正文引用的命令、flag、错误 `kind` 与位置参数取值是否与 CLI 契约一致，
 并拒绝正文里硬编码表名或完整 SQL 关键字序列；`--installed`/`--compare` 改基准；

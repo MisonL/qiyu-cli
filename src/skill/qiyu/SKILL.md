@@ -84,6 +84,8 @@ qiyu sync status
 | 历史趋势、聚合、跨天/跨窗口统计 | 本地同步库（受约束查询） | `qiyu query --table <表>` |
 | 需要 JOIN、跨表聚合，受约束查询表达不了 | 本地同步库（只读 SQL） | `qiyu query --sql <SQL>` |
 | 刚刚发生的事、单条记录明细 | 实时 API | `qiyu api list` 找接口 → `qiyu api call <接口id>` |
+| 知识库检索/看一条知识/看分类树（实时） | 实时 API（知识库语义命令） | `qiyu kb search`（三条子命令，见 `qiyu kb detail --help`） |
+| 只有人名/组名，要拿 id 去查或指派 | 本地同步库（名称解析，零外呼） | `qiyu resolve --name <名字>` |
 | 写操作（创建、修改、派发、回复等） | 实时 API（有确认闸门） | `qiyu api call <接口id> --body <JSON>` |
 | 本地库里没有要的表 | 先补同步，或走实时 API | `qiyu db tables` 确认 → `qiyu sync run` 或 `qiyu api call <接口id>` |
 
@@ -95,6 +97,13 @@ qiyu sync status
   是绕过列白名单与精确脱敏（见 forbidden.md）。
 - 写操作命中确认闸门时返回退出码 4 与 `kind: needs_confirmation`——停下来向人类复述操作与
   目标，**绝不自动追加 `--yes`**（见 errors.md）。
+- **名字 → id 一律走 `qiyu resolve`**，不要自己拼 SQL 从本地表里取第一个同名行：它按
+  「username 优先、展示名歧义即返回候选」的口径解析，重名时返回 `kind: ambiguous` +
+  `candidates`——把候选原样交给人类选定，**不要自行选择**（见 errors.md）。
+- 知识库结论要分清口径：`qiyu kb search` 等三条命令是**实时**通道（只查标准问题、不按启用状态过滤、
+  响应没有 `total`/`isEnd`）；本地的知识库表是**企业级全量并集**，且「行数 ≠ 知识条数」
+  （相似问占多数，见 metrics.md）。两者不要互相推断。
+- `qiyu kb search` / `qiyu kb detail` / `qiyu kb categories` 都要求 `--robot-id`，该编号必须由人类提供（见 setup.md）。
 
 ## 输出与退出码
 
