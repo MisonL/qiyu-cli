@@ -333,12 +333,26 @@ describe.each([
   // 这里覆盖三种 resolved 形态：①最小 body（apply，staff）；②目标二选一（transfer，
   // assignee+group）；③数组（followers，多员工解析）。其余七条形状同源不逐条列。
   ['ticket apply', async (): Promise<void> => {
+    // staff 用**名字**解析（数字 id 不解析、不开库，resolved.staff 就不会出现，
+    // 该子树的图例也就永远不被检查）。
+    await fresh()
+    const st = await createDuckDbStore(
+      { backend: 'duckdb', path: dbPath(), readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    await st.upsert('staff', [{
+      id: '1001', username: 'u001', realname: null, nickname: null, role: '0', roleId: null,
+      status: '1', createtime: null, updateTime: null, email: null, phone: null, workNumber: null,
+      maxServiceCount: null, skillScoreChat: null, skillScoreIpcc: null, groupInfo: null,
+      synchronized_at: '2026-12-01T00:00:00.000Z',
+    }])
+    await st.close()
     const realFetch = globalThis.fetch
     vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
       JSON.stringify({ code: 200, data: { id: 9 } }),
       { status: 200, headers: { 'content-type': 'application/json' } }))))
     try {
-      await ok(() => ticketCommand(['apply', '--ticket-id', '5', '--staff', '1', '--yes']))
+      await ok(() => ticketCommand(['apply', '--ticket-id', '5', '--staff', 'u001', '--db', dbPath(), '--yes']))
+      expect((meta().resolved as Record<string, unknown>).staff, 'fixture 必须真的产生 staff 解析')
+        .toBeTruthy()
     } finally { vi.stubGlobal('fetch', realFetch) }
   }],
   ['ticket transfer', async (): Promise<void> => {
