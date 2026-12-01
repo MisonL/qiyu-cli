@@ -113,7 +113,8 @@ qiyu sync status
   （`qiyu ticket create` 后查 `api call ticket.search` 或本地表）复核结果；
   ③ `--staff`/`--assignee`/`--group`/`--follower` 的名字解析走**本地同步快照**，id 可能已失效
   （离职/调组）——需要最新时先 `qiyu sync run`；重名返回 `kind: ambiguous` + 候选、**拒绝发送**，
-  把候选交给人类选定后改用数字 id。
+  把候选交给人类选定后改用数字 id。确认后重跑会**重新解析**名字（快照可能已变）——
+  最稳的做法是确认后把名字换成 `preview` 里的数字 id 再重跑。
 
 ## 输出与退出码
 

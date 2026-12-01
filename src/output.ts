@@ -392,7 +392,10 @@ function sanitizeDeep(value: unknown): unknown {
   if (typeof value === 'string') return sanitizeMessage(value)
   if (Array.isArray(value)) return value.map((v) => sanitizeDeep(v))
   if (isPlainObject(value)) {
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, sanitizeDeep(v)]))
+    // 键也要净化（CodeRabbit 2026-12-01）：`--custom-fields '{"a\u0007b":1}'` 这类
+    // 用户给的 JSON 里，对象键同样可以携带控制字符（JSON.parse 不拒绝）。
+    // 只净化值等于把注入面留在键这一层。
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [sanitizeMessage(k), sanitizeDeep(v)]))
   }
   return value
 }

@@ -1376,9 +1376,13 @@ Version 1 的致命缺口：Agent 写 `SELECT ... FROM staff_satisfaction`，但
 - → **必须以 `username` 作为解析键。** `realname` 和 `nickname` 是展示名，重名是合理现象；用它们解析会频繁命中 `ambiguous`，CLI 必须列出候选而不是随便挑一个。
 - **组名同样有歧义**：33 个组名中有 21 个包含 `/`，所以裸的叶子名可能在多个父节点下撞名 → **组查询必须使用完整的 `/` 分隔路径**，并采用同样的 `ambiguous` 处理。
 
-> **交付状态（2026-10-24 调查结论）**：本节描述的 `--assignee "张三"` 名称解析**尚未实现，且当前无落点**。历史溯源（`git log a800b65` + 2026-09-30 会话记录）：它出自原始设计稿的「阶段 2 语义层」——`qiyu ticket create --assignee "张三"` 这类**工单写命令**。评审裁决「语义层只保留写操作与名称解析」，但工单写命令族**从未进入路线图任何子项目**（A/B/C1/D/E/F 都不含），于是本节成了一个没有宿主的孤立契约。
-> → 处置：设计稿保留本节作为**未来规格**，路线图 G2 标注「依赖 ticket 写命令族，随其交付落地」。skill 正文（`ambiguous` 预告）维持现状不删 —— 它描述的是服务端可能返回的 `kind`，与本地语义层是否实现无关。
-> → 若要做：必须同时交付 `ticket.create` / `ticket.modify` / `ticket.transfer` 这一族写命令（含 `--yes` 门禁）与本节的解析器，并复用 `staff` 表（`username` 为解析键、`realname`/`nickname` 走候选列表）；单独实现解析器没有任何命令会调用它。
+> **交付状态（2026-12-01 回写；首版注 2026-10-24）**：本节描述的 `--assignee "张三"` 名称解析**已交付**，分两步落地：
+> ① **读侧**（2026-11-30）：`qiyu resolve --name`（独立只读命令，零外呼；`kind: ambiguous` + `candidates`）；
+> ② **写侧宿主**（2026-12-01，G2b）：`qiyu ticket` 的 10 条写子命令的 `--staff` / `--assignee` /
+> `--group` / `--follower` 参数——解析判据与 ① 共用**唯一实现点** `commands/name-resolve.ts`
+> （username 为解析键、realname/nickname 歧义走候选、组名完整路径精确 + 裸叶子名全库唯一才接受）。
+> 写族的确认门禁与诚实边界见 `docs/superpowers/specs/2026-12-01-工单写命令族-design.md`；
+> 写端点响应信封从未实测（`envelope:null`），输出以 `unverified_endpoint:true` 标注。
 
 ### 9.5 状态码
 

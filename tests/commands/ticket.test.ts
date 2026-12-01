@@ -104,6 +104,37 @@ describe('ticket —— 门禁与 preview', () => {
 })
 
 describe('ticket —— 本地校验（触网前）', () => {
+  it('控制字符（除换行/制表符）→ 退出码 2：保证 preview 与真实发送体逐字节一致', async () => {
+    const spy = stubFetch()
+    expect(await ticketCommand(['reply', '--ticket-id', '1', '--staff', '1',
+      '--comment', '坏\u0007字节'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    expect(err).toContain('控制字符')
+    // 换行是合法的（多行回复很常见）。
+    expect(await ticketCommand(['reply', '--ticket-id', '1', '--staff', '1',
+      '--comment', '第一行\n第二行', '--yes'])).toBe(0)
+    expect(bodyOf(spy)).toMatchObject({ comment: '第一行\n第二行' })
+  })
+
+  it('properties 按字符串发送（文档 ≤1024 字符）；非法 JSON / 超长 → 退出码 2', async () => {
+    const spy = stubFetch()
+    await ticketCommand(['create', '--title', 't', '--content', 'c', '--unique-id', 'u', '--staff', '1',
+      '--uid', 'x', '--properties', '[{"k":"v"}]', '--yes'])
+    // 原样字符串（不是解析后的数组）：服务端按「json格式字符串」接收。
+    expect(bodyOf(spy)).toMatchObject({ properties: '[{"k":"v"}]' })
+    expect(await ticketCommand(['create', '--title', 't', '--content', 'c', '--unique-id', 'u',
+      '--staff', '1', '--uid', 'x', '--properties', '{坏'])).toBe(2)
+    expect(await ticketCommand(['create', '--title', 't', '--content', 'c', '--unique-id', 'u',
+      '--staff', '1', '--uid', 'x', '--properties', JSON.stringify({ k: 'v'.repeat(1024) })])).toBe(2)
+  })
+
+  it('create 的 typeId=0 合法（文档：0 表示未分类）', async () => {
+    const spy = stubFetch()
+    await ticketCommand(['create', '--title', 't', '--content', 'c', '--unique-id', 'u', '--staff', '1',
+      '--uid', 'x', '--type-id', '0', '--yes'])
+    expect(bodyOf(spy)).toMatchObject({ typeId: 0 })
+  })
+
   it('create 缺 title → 退出码 2 且 fetch 零调用', async () => {
     const spy = stubFetch()
     expect(await ticketCommand(['create', '--content', 'c', '--unique-id', 'u', '--staff', '1', '--uid', 'x'])).toBe(2)
@@ -240,6 +271,14 @@ describe('ticket —— 名称解析（本地库）', () => {
 })
 
 describe('ticket —— 通用行为', () => {
+  it('凭证缺失 → 错误信封与 api call 同口径带 unverified_endpoint', async () => {
+    vi.stubEnv('QIYU_APP_KEY', '')
+    vi.stubEnv('QIYU_APP_SECRET', '')
+    expect(await ticketCommand(['apply', '--ticket-id', '1', '--staff', '1', '--yes'])).toBe(1)
+    expect(errorOf().kind).toBe('auth_missing')
+    expect(errorOf().unverified_endpoint).toBe(true)
+  })
+
   it('未知子命令 → 退出码 2 并列出可用子命令', async () => {
     expect(await ticketCommand(['serch'])).toBe(2)
     expect(err).toContain('serch')

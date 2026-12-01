@@ -149,6 +149,16 @@ describe('失败输出', () => {
     expect(code).toBe(4)
     expect(parsed.error.preview).toEqual(
       { ticketId: 42, staffId: 7, comment: '催！·[2J单', attachments: [{ name: 'a·.txt' }] })
+    // 键也净化：--custom-fields 这类用户 JSON 的对象键可以带控制字符（JSON.parse 不拒绝）。
+    out = ''
+    fail({
+      code: 'confirm_required', kind: 'needs_confirmation', retryable: false,
+      message: 'x', confirmRequired: true, target: 't',
+      preview: { customFields: [{ '坏\u0007键': 1 }] },
+    })
+    const kf = (JSON.parse(out).error.preview as { customFields: Array<Record<string, unknown>> })
+      .customFields[0]!
+    expect(Object.keys(kf)).toEqual(['坏·键'])
     // preview 不能被误发到成功信封：成功路径没有它。
     out = ''
     fail({ code: 'param', kind: 'usage', retryable: false, message: 'x' })

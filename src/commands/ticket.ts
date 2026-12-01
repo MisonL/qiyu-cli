@@ -183,6 +183,42 @@ function parseJsonArray(raw: string | undefined, flag: string, maxItems?: number
   return parsed
 }
 
+/** 非负整数（typeId 的 0 合法；其余 id 用 parsePositiveInt）。 */
+function parseNonNegativeInt(raw: string, flag: string): number {
+  if (!/^\d+$/.test(raw)) throw new ValueFlagError(`${flag} 必须是非负整数 id（收到 ${describeArgs([raw])}）`)
+  const n = Number(raw)
+  if (!Number.isSafeInteger(n)) throw new ValueFlagError(`${flag} 超出安全整数范围（收到 ${describeArgs([raw])}）`)
+  return n
+}
+
+/**
+ * 发送前拒绝**控制字符**（除了换行与制表符）。
+ *
+ * 为什么写族要额外严格：`fail()` 会把 preview 里的字符串净化成 `·`，而真正发送的是
+ * **原文**（未净化）—— 若放行控制字符，人类在 preview 里看到的与实际发出的字节不同，
+ * 「确认的内容就是发送的内容」就不成立。写进工单的文本也不该携带 C0/C1 控制字节。
+ * 拒绝之后 preview 与发送体逐字节一致（对比测试见 tests/commands/ticket.test.ts）。
+ */
+function assertNoControlChars(body: Record<string, unknown>): void {
+  const scan = (v: unknown, path: string): void => {
+    if (typeof v === 'string') {
+      // eslint-disable-next-line no-control-regex
+      if (/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(v)) {
+        throw new ValueFlagError(
+          `${path} 含控制字符（U+0000-U+001F / U+007F-U+009F 中除换行与制表符外的字符）—— `
+          + '写族拒绝发送：这类字节在确认预览里会被显示为 ·，与实际发送内容不一致，且不应写进工单',
+        )
+      }
+      return
+    }
+    if (Array.isArray(v)) { v.forEach((x, i) => scan(x, `${path}[${i}]`)); return }
+    if (v !== null && typeof v === 'object') {
+      for (const [k, x] of Object.entries(v as Record<string, unknown>)) scan(x, `${path}.${k}`)
+    }
+  }
+  scan(body, 'body')
+}
+
 function requiredValue(values: Map<string, string>, flag: string): string {
   const v = values.get(flag)
   if (v === undefined || v === '') throw new ValueFlagError(`${flag} 必填（这条子命令需要它）`)
@@ -190,29 +226,19 @@ function requiredValue(values: Map<string, string>, flag: string): string {
 }
 
 /**
- * 只有出现「非数字」的名字参数时才需要本地库；纯 id 调用不打开库（`--db` 也不需要）。
- * `multi` 是 repeatable flag 的取值（`--follower`）—— 漏了它会让 `--follower 名字`
- * 在没打开库的情况下走到 resolveRef 的内部错误分支。
+ * 名字解析上下文：本地库会话**惰性打开**（第一次名字解析时才开）。
+ * 纯 id 调用全程零 DuckDB；更重要的是**校验顺序**：builder 里的纯参数校验
+ * （必填/长度/闭集/二选一）都发生在任何名字解析之前 —— 参数错误必然先于
+ * 「库打不开/缺表」这类环境错误（仓库既有裁决：参数错误排在环境错误之前）。
  */
-function needsLocalDb(p: ParsedValueFlags, extra: readonly string[] = []): boolean {
-  for (const flag of ['--staff', '--assignee', '--group', ...extra]) {
-    const v = p.values.get(flag)
-    if (v !== undefined && !/^\d+$/.test(v)) return true
-  }
-  for (const [flag, list] of p.multi) {
-    if (flag !== '--follower') continue
-    if (list.some((v) => !/^\d+$/.test(v))) return true
-  }
-  return false
-}
-
-/** 名字解析上下文：本地库会话（可能未打开）+ 它的位置。 */
 interface Ctx {
   session: SandboxSession | undefined
   dbPath?: string
   profileFlag?: string
   /** 本地库水位（staff.synchronized_at，取一条）；解析结果里回显，点破快照可能过期。 */
   stamp?: string
+  /** 惰性打开本地库；返回 undefined = 已就绪，否则是已渲染的退出码。 */
+  ensureOpened: () => Promise<number | undefined>
 }
 
 /**
@@ -231,20 +257,20 @@ async function resolveRef(
       throw e
     }
   }
-  if (ctx.session === undefined || ctx.dbPath === undefined) {
-    // needsLocalDb 已判过；走到这里说明调用点漏了。明确报内部错误而不是静默。
-    return { exit: usageFail(`${flag} 需要用本地库解析名字，但未打开库（内部错误）`) }
-  }
-  const opened = { dbPath: ctx.dbPath, profileFlag: ctx.profileFlag }
-  const loc = storeLocationOf(ctx.dbPath, ctx.profileFlag)
-  const missing = await requireBaseTables(ctx.session, kind === 'group' ? ['staff_groups'] : ['staff'], opened)
+  const openErr = await ctx.ensureOpened()
+  if (openErr !== undefined) return { exit: openErr }
+  const session = ctx.session!
+  const dbPath = ctx.dbPath!
+  const opened = { dbPath, profileFlag: ctx.profileFlag }
+  const loc = storeLocationOf(dbPath, ctx.profileFlag)
+  const missing = await requireBaseTables(session, kind === 'group' ? ['staff_groups'] : ['staff'], opened)
   if (missing !== undefined) return { exit: missing }
 
   if (kind === 'staff') {
-    const hits = await resolveStaff(ctx.session, input)
+    const hits = await resolveStaff(session, input)
     if (hits.length === 0) {
       return { exit: usageFail(`${flag}：${describeArgs([input])} 在本地库里找不到对应客服`,
-        '先 `' + syncRunCommand(ctx.dbPath, ctx.profileFlag) + '` 同步，或用 `qiyu resolve --name` 查 id；也可直接传数字 id。'
+        '先 `' + syncRunCommand(dbPath, ctx.profileFlag) + '` 同步，或用 `qiyu resolve --name` 查 id；也可直接传数字 id。'
         + '用 `' + syncStatusCommand(loc) + '` 看水位') }
     }
     if (hits.length > 1) {
@@ -261,10 +287,10 @@ async function resolveRef(
       matched_by: h.fields, ...(ctx.stamp !== undefined ? { synchronized_at: ctx.stamp } : {}) } }
   }
 
-  const groups = await resolveGroups(ctx.session, input)
+  const groups = await resolveGroups(session, input)
   if (groups.length === 0) {
     return { exit: usageFail(`${flag}：${describeArgs([input])} 在本地库里找不到对应组`,
-      '组名用完整 `/` 路径（如 上级/下级）；先 `' + syncRunCommand(ctx.dbPath, ctx.profileFlag) + '` 同步。'
+      '组名用完整 `/` 路径（如 上级/下级）；先 `' + syncRunCommand(dbPath, ctx.profileFlag) + '` 同步。'
       + '用 `' + syncStatusCommand(loc) + '` 看水位') }
   }
   if (groups.length > 1) {
@@ -353,15 +379,26 @@ const BUILDERS: Record<string, Builder> = {
     if (mobile !== undefined && mobile !== '') body.userMobile = mobile
     if (p.values.get('--user-name') !== undefined) body.userName = p.values.get('--user-name')
     if (p.values.get('--user-email') !== undefined) body.userEmail = p.values.get('--user-email')
-    if (p.values.get('--type-id') !== undefined) body.typeId = parsePositiveInt(p.values.get('--type-id')!, '--type-id')
+    if (p.values.get('--type-id') !== undefined) {
+      // 文档：「分类ID，0表示未分类」—— 0 合法，不能按正整数拒绝。
+      body.typeId = parseNonNegativeInt(p.values.get('--type-id')!, '--type-id')
+    }
     if (priority !== undefined) body.priority = priority
     if (p.values.get('--template-id') !== undefined) body.templateId = parsePositiveInt(p.values.get('--template-id')!, '--template-id')
     const followerIds = parseJsonArray(p.values.get('--follower-ids'), '--follower-ids')
     if (followerIds !== undefined) body.followerIds = followerIds
     const customFields = parseJsonArray(p.values.get('--custom-fields'), '--custom-fields')
     if (customFields !== undefined) body.customFields = customFields
-    const properties = parseJsonArray(p.values.get('--properties'), '--properties')
-    if (properties !== undefined) body.properties = properties
+    // 文档：「附加属性对，json格式，不超过1024个字符」——按**字符串**发送（上限以字符计，
+    // 说明服务端收的是原文），本地校验 JSON 合法性与长度。
+    const propertiesRaw = p.values.get('--properties')
+    if (propertiesRaw !== undefined) {
+      try { JSON.parse(propertiesRaw) } catch {
+        throw new ValueFlagError(`--properties 必须是合法 JSON（收到 ${describeArgs([propertiesRaw])}）`)
+      }
+      checkMaxLen(propertiesRaw, '--properties', 1024)
+      body.properties = propertiesRaw
+    }
     const attachments = parseJsonArray(p.values.get('--attachments'), '--attachments')
     if (attachments !== undefined) body.attachments = attachments
 
@@ -518,6 +555,7 @@ function ticketFieldNotes(): Record<string, string> {
 }
 
 async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
+  let ctxOpenError: unknown = undefined
   const flags = [...GLOBAL_FLAGS, ...s.flags, YES, ...STORE_FLAGS]
   if (argv.includes('--help') || argv.includes('-h')) {
     const problem = helpArgsError(argv, flags, '。--help 不接受额外参数')
@@ -538,29 +576,33 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
   }
   if (parsed.bools.has('--pretty')) setPretty(true)
 
-  // 只有名字参数（非数字）才打开本地库；纯 id 调用零 DuckDB。
-  const ctx: Ctx = { session: undefined }
-  const needDb = needsLocalDb(parsed)
-  if (needDb) {
-    let opened: Awaited<ReturnType<typeof openGuardedSession>>
-    try {
-      opened = await openGuardedSession({
-        db: parsed.values.get('--db'), profile: parsed.values.get('--profile'), backend: parsed.values.get('--backend'),
-      }, metadataTimeoutHint)
-    } catch (e) {
-      return mapThrownToExit(e)
-    }
-    if ('exit' in opened) return opened.exit
-    ctx.session = opened.session
-    ctx.dbPath = opened.dbPath
-    ctx.profileFlag = opened.profileFlag
-    // 水位是**声明**而不是保证：拿不到就缺席，不伪造时间（与 hint 里的「快照可能过期」一致）。
-    try {
-      const r = await opened.session.run(
-        'SELECT "synchronized_at" FROM "staff" LIMIT 1', {})
-      const v = (r.rows[0] as Record<string, unknown> | undefined)?.synchronized_at
-      if (typeof v === 'string' && v !== '') ctx.stamp = v
-    } catch { /* 缺表/异常：水位缺席，解析仍可用 */ }
+  // 本地库**惰性打开**：builder 先做完纯参数校验，第一次名字解析才真正开库
+  // （纯 id 调用零 DuckDB；参数错误必然先于「库打不开」的环境错误）。
+  const ctx: Ctx = {
+    session: undefined,
+    ensureOpened: async (): Promise<number | undefined> => {
+      if (ctx.session !== undefined) return undefined
+      let opened: Awaited<ReturnType<typeof openGuardedSession>>
+      try {
+        opened = await openGuardedSession({
+          db: parsed.values.get('--db'), profile: parsed.values.get('--profile'), backend: parsed.values.get('--backend'),
+        }, metadataTimeoutHint)
+      } catch (e) {
+        ctxOpenError = e
+        return mapThrownToExit(e)
+      }
+      if ('exit' in opened) return opened.exit
+      ctx.session = opened.session
+      ctx.dbPath = opened.dbPath
+      ctx.profileFlag = opened.profileFlag
+      // 水位是**声明**而不是保证：拿不到就缺席，不伪造时间（与 hint 里的「快照可能过期」一致）。
+      try {
+        const r = await opened.session.run('SELECT "synchronized_at" FROM "staff" LIMIT 1', {})
+        const v = (r.rows[0] as Record<string, unknown> | undefined)?.synchronized_at
+        if (typeof v === 'string' && v !== '') ctx.stamp = v
+      } catch { /* 缺表/异常：水位缺席，解析仍可用 */ }
+      return undefined
+    },
   }
 
   try {
@@ -573,6 +615,14 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
     }
     if ('exit' in built) return built.exit
 
+    // 控制字符检查必须在门禁与发送之前：它保证 preview（净化前原文）与真实发送体一致。
+    try {
+      assertNoControlChars(built.body)
+    } catch (e) {
+      if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+      throw e
+    }
+
     const spec = byId(s.endpoint)
     // 门禁的唯一实现点：未给 --yes 时这里抛 needsConfirmation —— body 已构造，但不发请求。
     try {
@@ -584,7 +634,10 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
           code: 'confirm_required', kind: 'needs_confirmation', retryable: false,
           message: e instanceof Error ? e.message : String(e),
           hint: '这是不可逆的写操作。**必须由人类确认**后再执行 —— 不要自动追加 --yes。'
-            + '请把 error.preview 里的操作内容与目标复述给人类，得到许可后才可重试。',
+            + '请把 error.preview 里的操作内容与目标复述给人类，得到许可后才可重试。'
+            + '⚠️ 确认后重跑同一命令时，名字参数会**重新解析**（本地库可能已同步变化，'
+            + '解析出的 id 未必与 preview 相同）—— 最稳的做法是确认后把名字换成 '
+            + 'preview 里的数字 id 再重跑。',
           confirmRequired: true, target: err.target ?? s.endpoint,
           preview: built.body,
         })
@@ -593,7 +646,10 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
     }
 
     const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv())
-    if (!credOutcome.ok) return fail(credOutcome.error)
+    if (!credOutcome.ok) {
+      // 与 api call 同口径：错误出口也要带未实测标记（写端点信封从未实测）。
+      return fail({ ...credOutcome.error, unverifiedEndpoint: { id: spec.id, verified: spec.verified === true } })
+    }
     const r = await call(spec, built.body, { credentials: credOutcome.creds })
     // 厂商载荷包在 `data` 键下（与 `kb detail` / `api call` 的透传惯例一致）：图例以
     // `data` 为锚解释整块未实测载荷，shape 随接口变化、不逐字段承诺。
