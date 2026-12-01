@@ -7,6 +7,11 @@
 
 ## [0.2.5] - 2026-12-01
 
+> 2026-12-01 发布：tag `v0.2.5`（指向 main `b31d550`，签名验证通过）+
+> npm publish（shasum `5f2979c8ec4676b725bed85817348999b1b048e2`，latest=0.2.5）+
+> GitHub Release；沙箱从 registry 安装实测：`--version` = 0.2.5、`skill check` 退出 0。
+> 本地全量 4/4 分片绿（3170 passed / 5 skipped / 1 todo），CI 四节点（20.12/22/24/windows）全绿。
+
 ### 功能
 
 - **工单写命令族 `qiyu ticket`（G2b，10 条子命令）**：create / reply / finish / reopen / transfer /
