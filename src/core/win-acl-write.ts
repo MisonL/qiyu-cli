@@ -639,8 +639,10 @@ export function renderWriteScript(_plan: WritePlan): string {
     '  $repOk = [QiyuWrite]::MoveFileExW($tmp, $file, [uint32]1)',
     '  if (-not $repOk) {',
     '    $result.ok = $false',
-    '    # 5 = ERROR_ACCESS_DENIED: the target DACL lacks DELETE (and the directory lacks',
-    '    # FILE_DELETE_CHILD) - a permission cause, not a busy/non-regular-file one.',
+    '    # 5 = ERROR_ACCESS_DENIED. Two common causes: the target DACL lacks DELETE (and the',
+    '    # directory lacks FILE_DELETE_CHILD), or the target carries the read-only attribute',
+    '    # (a read-only file cannot be a replacement target). Both are causes the user must',
+    '    # inspect on the target itself - not a busy/non-regular-file one.',
     '    $result.problem = if ([System.Runtime.InteropServices.Marshal]::GetLastWin32Error() -eq 5) { "replace-denied" } else { "replace-failed" }',
     '    throw "stop"',
     '  }',
@@ -940,8 +942,11 @@ const WRITE_REJECTION: Readonly<Record<string, { what: string; fix: string }>> =
     fix: '确认 config.json 是普通文件、未被其他程序打开；换名失败时不会留下半个配置',
   },
   'replace-denied': {
-    what: '无法替换目标配置文件：当前用户对目标缺少删除权限（需要目标文件的 DELETE，或父目录的「删除子项」）',
-    fix: '目标文件需要当前用户的删除（D）权限：属主可在 PowerShell 里用 icacls 对该文件追加授予 (D)，或让 qiyu 目录授予当前用户「删除子项」；换名失败时不会留下半个配置',
+    what: '无法替换目标配置文件：Win32 拒绝访问（错误 5）。两种常见成因：①当前用户对目标缺少删除权限'
+      + '（需要目标文件的 DELETE，或父目录的「删除子项」）；②目标带只读属性（只读文件不能被换名覆盖）',
+    fix: '按实际成因修：只读属性 → 清除目标文件的只读标记（资源管理器「属性」面板即可）；'
+      + '权限不足 → 属主可用 icacls 对目标文件追加授予 (D)，或让 qiyu 目录授予当前用户「删除子项」。'
+      + '换名失败时不会留下半个配置',
   },
   'target-open-failed': {
     what: '换名后无法打开目标配置文件复核权限',

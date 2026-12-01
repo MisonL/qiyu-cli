@@ -190,6 +190,19 @@ describe('resolve —— 客服组', () => {
     expect(data().matched_by).toEqual(['name'])
   })
 
+  it('一个组名恰为裸名、另一个以 /裸名 结尾 → 两个候选都在（精确命中不提前返回）', async () => {
+    // CodeRabbit 2026-12-01 的 major 提问：精确匹配若提前返回，会漏掉同名的嵌套组。
+    await seed()
+    const s = await createDuckDbStore(
+      { backend: 'duckdb', path: dbPath(), readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    await s.upsert('staff_groups', [{ id: '4004', name: '售后', synchronized_at: '2026-11-30T00:00:00.000Z' }])
+    await s.close()
+    expect(await resolveCommand(['--name', '售后', ...DB()])).toBe(1)
+    const cands = errorOf().candidates as Array<Record<string, unknown>>
+    expect(cands.map((c) => c.name).sort())
+      .toEqual(['区域/华东/售后', '客服中心/售后', '售后'].sort())
+  })
+
   it('裸叶子名跨父节点撞名 → ambiguous，候选是**完整路径**', async () => {
     await seed()
     expect(await resolveCommand(['--name', '售后', ...DB()])).toBe(1)

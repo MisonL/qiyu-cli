@@ -147,7 +147,10 @@ describe('renderWriteScript：纯 ASCII 骨架', () => {
     expect(script).toContain('"replace-denied"')
     expect(WRITE_PROBLEMS.has('replace-denied')).toBe(true)
     const d = describeWriteRejection('replace-denied')
+    // 错误 5 不止 ACL 一种成因：只读属性同样让换名被拒。文案必须两种成因都点名，
+    // 不能把「拒绝访问」直接说成「缺 DELETE」（CodeRabbit 2026-12-01）。
     expect(d?.what).toContain('删除权限')
+    expect(d?.what).toContain('只读')
     expect(d?.fix).toContain('icacls')
   })
 

@@ -57,7 +57,14 @@ export function parseValueFlags(
     if (spec.kind === 'bool') { bools.add(a); continue }
     if (values.has(a)) throw new ValueFlagError(`${a} 只能出现一次（重复出现会静默丢掉其中一个取值）`)
     const next = argv[i + 1]
-    if (next === undefined || next.startsWith('-')) throw new ValueFlagError(`${a} 缺少取值`)
+    if (next === undefined) throw new ValueFlagError(`${a} 缺少取值`)
+    // 取值以 `-` 开头时按缺值处理（否则 `--name --pretty` 会把 flag 静默吞成取值）。
+    // 代价是「以 - 开头的名字」无法表达 —— 本 CLI 没有 `--flag=value` 写法，如实点名成因
+    // 而不是只说「缺少取值」（用户明明给了取值，CodeRabbit 2026-12-01）。
+    if (next.startsWith('-')) {
+      throw new ValueFlagError(`${a} 缺少取值：下一个参数 ${describeArgs([next])} 以 - 开头，`
+        + '会被当作参数名（本 CLI 没有 --flag=value 写法，取值不能以 - 开头）')
+    }
     values.set(a, next)
     i++   // 取值已消费：它不是位置参数
   }
