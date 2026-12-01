@@ -219,6 +219,11 @@ async function kbSearch(argv: string[]): Promise<number> {
   return runKb('ai.knowledge.search', body, (r, spec) => ok(r.payload, {
     endpoint: spec.id,
     field_notes: kbSearchFieldNotes(),
+    // 图例键 note 解释的正是这个键 —— 必须真的发出（Codex 2026-12-01：此前只写进
+    // field_notes、输出里没有 meta.note，「声明了但没人读」）。
+    note: '翻页语义：响应没有 total/isEnd（设计稿 §10.5.1 实测），按「返回条数 < page_size」'
+      + '判断是否还有下一页；page_size 文档写 50、实测服务端接受至 200；'
+      + '只返回标准问题（type=1），不按启用状态过滤',
     applied: {
       robot_id: robotId,
       keyword: keyword !== undefined && keyword !== '' ? keyword : null,

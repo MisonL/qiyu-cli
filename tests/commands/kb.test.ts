@@ -107,6 +107,8 @@ describe('kb search', () => {
     for (const k of ['id', 'name', 'answer', 'categoryId', 'questionStatus', 'updateTime', 'applied', 'note']) {
       expect(notes[k], `图例缺 ${k}`).toBeTruthy()
     }
+    // 图例键必须对应真实输出：note 曾被写进图例而 meta 里从不发出（Codex 2026-12-01）。
+    expect(meta().note, '图例声明了 note 就必须真的发出 meta.note').toBeTruthy()
   })
 })
 

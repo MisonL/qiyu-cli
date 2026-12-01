@@ -120,7 +120,7 @@ const USAGE = `用法：qiyu <子命令> [参数]
   query --table <表> [--since <时间>] [--until <时间>] [--group-by <列>]
                            受约束查询通道（列白名单、时间列语义化、精确脱敏）
   stats fields <报表表>     指标声明（带出处）+ 本地观测分布 + -1 哨兵
-  kb search --robot-id <id> [--keyword <词>] [--page-size <n>] [--page <n>]
+  kb search --robot-id <id> [--keyword <词>] [--category-id <id>] [--page-size <n>] [--page <n>]
                            知识库检索（实时通道；只返回标准问题，响应没有 total/isEnd）
   kb detail --robot-id <id> --knowledge-id <id>
                            知识库条目详情（knowledgeId 只接受标准问 id）
