@@ -105,6 +105,12 @@ describe('skill 文档', () => {
         file: 'SKILL.md',
         pattern: /`qiyu resolve --name <名字>`/,
       },
+      {
+        since: 4,
+        name: '工单写族：路由表指向 ticket，含 preview 与只读复核纪律',
+        file: 'SKILL.md',
+        pattern: /`qiyu ticket create --help`/,
+      },
     ]
 
     it('标记条数 == 契约号 - 1（版本 1 为初版，无标记）', () => {

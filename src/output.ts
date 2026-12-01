@@ -48,6 +48,12 @@ export interface ErrorInput {
    * ⚠️ 候选里的字符串是**库内数据**（人名/组名可由外部同步写入），出口统一净化。
    */
   candidates?: readonly unknown[]
+  /**
+   * 写族（`ticket`）确认门禁专用：未给 `--yes` 时**将要发送**的请求体（鉴权参数除外）。
+   * 配套 `confirmRequired`：先看到完整请求体、再由人类决定是否确认 —— 构造了 body 却
+   * 不发请求。与 `candidates` 同样含外部字节（comment 原文/附件 JSON），出口统一净化。
+   */
+  preview?: unknown
 }
 
 /** 真正写进 stdout 的形态：下划线命名。这是 Agent 契约的一部分，不可随意改名。 */
@@ -69,6 +75,8 @@ export interface ErrorPayload {
   endpoint?: string
   /** 歧义候选（见 `ErrorInput.candidates`）。只在 `kind: 'ambiguous'` 的错误里出现。 */
   candidates?: unknown[]
+  /** 将要发送的请求体（见 `ErrorInput.preview`）。只在写族 `needs_confirmation` 里出现。 */
+  preview?: unknown
 }
 
 /**
@@ -433,6 +441,7 @@ export function fail(error: ErrorInput): number {
   }
   if (error.hint) e.hint = sanitizeMessage(error.hint)
   if (error.candidates) e.candidates = sanitizeDeep(error.candidates) as unknown[]
+  if (error.preview) e.preview = sanitizeDeep(error.preview)
   if (error.retryAfter) e.retry_after = error.retryAfter
   if (error.retryStrategy) e.retry_strategy = error.retryStrategy
   if (error.fallback) e.fallback = error.fallback

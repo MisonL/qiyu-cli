@@ -12,6 +12,7 @@ import { statsCommand } from '../../src/commands/stats.js'
 import { skillCommand } from '../../src/commands/skill.js'
 import { kbCommand } from '../../src/commands/kb.js'
 import { resolveCommand } from '../../src/commands/resolve.js'
+import { ticketCommand } from '../../src/commands/ticket.js'
 import { SKILL_SPECS } from '../../src/commands/skill-specs.js'
 import { DB_PATH_HELP } from '../../src/commands/store-flags.js'
 import { run } from '../../src/cli.js'
@@ -59,18 +60,21 @@ describe('--db 的相对路径语义必须在各命令 --help 里写明（2026-1
 })
 
 describe('COMMAND_TREE', () => {
-  it('覆盖全部 24 条叶命令（含 skill 三条、auth 两条、kb 三条、resolve 一条）', () => {
+  it('覆盖全部 34 条叶命令（含 skill 三条、auth 两条、kb 三条、resolve 一条、ticket 十条）', () => {
     // 16 → 19：`skill install/check/where` 是 cli.ts 正式注册的真实命令，此前不在树里，
     // 正文写 `` `qiyu skill install` `` 会被 check 判 unknown_command、退 1（假阳性）。
     // 19 → 20：G1 交付 `auth login`（此前只有 `auth whoami`）。
     // 20 → 24：2026-11-30 只读语义层 —— `kb search/detail/categories`（实时通道）
     // 与 `resolve`（本地库名称解析，§9.4 读侧化）。
+    // 24 → 34：2026-12-01 工单写族（G2b）—— 10 条 ticket 写端点。
     expect(paths).toEqual([
       'api call', 'api list', 'api schema', 'auth login', 'auth whoami', 'db describe', 'db tables',
       'kb categories', 'kb detail', 'kb search',
       'query', 'resolve', 'skill check', 'skill install', 'skill where', 'stats fields',
       'store init', 'store status',
       'sync install', 'sync run', 'sync status', 'sync tasks', 'sync uninstall', 'sync verify',
+      'ticket apply', 'ticket batch-modify', 'ticket create', 'ticket finish', 'ticket followers',
+      'ticket modify', 'ticket reminder', 'ticket reopen', 'ticket reply', 'ticket transfer',
     ])
   })
   it('每条 spec 都带 --help/-h，且 rejected 为空（G1 起 --pretty 已实现、机制保留）', () => {
@@ -109,7 +113,7 @@ describe('COMMAND_TREE', () => {
   it('每个 flag 都在对应命令模块源码里以字面量出现', () => {
     const fileOf: Record<string, string> = {
       auth: 'auth.ts', api: 'api.ts', store: 'store.ts', sync: 'sync.ts', db: 'db.ts', query: 'query.ts', stats: 'stats.ts',
-      kb: 'kb.ts', resolve: 'resolve.ts',
+      kb: 'kb.ts', resolve: 'resolve.ts', ticket: 'ticket.ts',
       // skill 三条的 flag 声明在 `skill-specs.ts`（叶子模块，避开 skill.ts ↔ tree.ts 循环 import）。
       skill: 'skill-specs.ts',
     }
@@ -192,7 +196,7 @@ describe('COMMAND_TREE', () => {
     const HANDLERS: Record<string, (argv: string[]) => Promise<number>> = {
       auth: authCommand, api: apiCommand, store: storeCommand, sync: syncCommand,
       db: dbCommand, query: queryCommand, stats: statsCommand, skill: skillCommand,
-      kb: kbCommand, resolve: resolveCommand,
+      kb: kbCommand, resolve: resolveCommand, ticket: ticketCommand,
     }
     const POSITIONAL: Record<string, string[]> = {
       'api call': ['ticket.search'],

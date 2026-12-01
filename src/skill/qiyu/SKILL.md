@@ -86,7 +86,8 @@ qiyu sync status
 | 刚刚发生的事、单条记录明细 | 实时 API | `qiyu api list` 找接口 → `qiyu api call <接口id>` |
 | 知识库检索/看一条知识/看分类树（实时） | 实时 API（知识库语义命令） | `qiyu kb search`（三条子命令，见 `qiyu kb detail --help`） |
 | 只有人名/组名，要拿 id 去查或指派 | 本地同步库（名称解析，零外呼） | `qiyu resolve --name <名字>` |
-| 写操作（创建、修改、派发、回复等） | 实时 API（有确认闸门） | `qiyu api call <接口id> --body <JSON>` |
+| 工单的建/回/关/重开/转交/认领/改字段/催单/关注（10 条语义命令） | 实时 API（ticket 写命令，--yes 门禁 + preview） | `qiyu ticket create`（另有 reply/finish/reopen/transfer/apply/modify/reminder/followers/batch-modify，见 `qiyu ticket create --help`） |
+| 其他写操作（未包成语义命令的接口） | 实时 API（有确认闸门） | `qiyu api call <接口id> --body <JSON>` |
 | 本地库里没有要的表 | 先补同步，或走实时 API | `qiyu db tables` 确认 → `qiyu sync run` 或 `qiyu api call <接口id>` |
 
 三条判据：
@@ -104,6 +105,15 @@ qiyu sync status
   响应没有 `total`/`isEnd`）；本地的知识库表是**企业级全量并集**，且「行数 ≠ 知识条数」
   （相似问占多数，见 metrics.md）。两者不要互相推断。
 - `qiyu kb search` / `qiyu kb detail` / `qiyu kb categories` 都要求 `--robot-id`，该编号必须由人类提供（见 setup.md）。
+- **工单写操作优先用 `qiyu ticket create` 等 10 条语义子命令，不要用 `api call` 手拼 ticket 写接口**。三条纪律：
+  ① 未给 `--yes` 时命令**不发请求**，返回退出码 4 + `error.preview`（将要发送的完整请求体）——
+  把 preview 与目标复述给人类，得到许可后才加 `--yes`，**绝不自动追加**；
+  ② 写端点的响应信封从未实测：`ok:true` 只代表 HTTP 200 且按宽松规则解包成功，**不代表工单状态
+  符合预期**（服务端把限流/错误塞进纯文本 message 时可能显示成功）——写完务必用只读接口
+  （`qiyu ticket create` 后查 `api call ticket.search` 或本地表）复核结果；
+  ③ `--staff`/`--assignee`/`--group`/`--follower` 的名字解析走**本地同步快照**，id 可能已失效
+  （离职/调组）——需要最新时先 `qiyu sync run`；重名返回 `kind: ambiguous` + 候选、**拒绝发送**，
+  把候选交给人类选定后改用数字 id。
 
 ## 输出与退出码
 

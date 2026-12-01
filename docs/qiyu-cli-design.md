@@ -58,27 +58,29 @@
 - 定时任务生成（crontab / launchd / systemd / Task Scheduler）
 - 配套 skill（Agent 手册）
 
-> **⚠️ 交付状态（2026-11-30 回写；首版注 2026-10-30）**：本节是**范围声明**，不是交付清单 —— 两者曾被混读。
-> 本阶段实际交付了前六个子项目（见 README「当前状态」）：鉴权与签名层、通用 API 逃生通道、
+> **⚠️ 交付状态（2026-12-01 回写；首版注 2026-10-30、2026-11-30 更新）**：本节是**范围声明**，不是交付清单 —— 两者曾被混读。
+> 本阶段交付了前六个子项目（见 README「当前状态」）：鉴权与签名层、通用 API 逃生通道、
 > 本地数据仓库、同步引擎、Agent 查询接口与只读沙箱、配套 skill，外加本地数据库自描述
 > （`db tables` / `db describe`）与定时任务生成（`sync install` / `sync uninstall`）。
-> **上面两条**语义化命令**当前状态不同，不要合并读**：
-> · **工单领域的语义化命令** —— **未交付**。从未进入路线图任何子项目（A/B/C1/D/E/F 都不含）；
->   2026-11-22 裁决记录 R2 指出其写族不可逆、需用户单独拍板，重开需独立 spec→plan。
+> **两条**语义化命令**均已交付**，但**形态与原清单不同，不要合并读**：
+> · **工单领域的语义化命令** —— **已交付**（2026-12-01，G2b）：`qiyu ticket` 的 10 条写子命令
+>   （create/reply/finish/reopen/transfer/apply/modify/reminder/followers/batch-modify，逐一对应
+>   registry 的 10 条 ticket 写端点），带 `--yes` 门禁 + `preview` 预发送体、名称解析（复用
+>   `resolve` 判据）与 `unverified_endpoint` 诚实标注。⚠️ 写端点的响应信封**从未实测**
+>   （envelope:null）；真实建单 E2E 与 GET 路由探针按 spec（2026-12-01 工单写命令族设计 §9）
+>   仍待用户单独授权。设计详见 `docs/superpowers/specs/2026-12-01-工单写命令族-design.md`。
+> **数据两条通道仍然成立**（语义命令只是包装）：工单的**数据**都能拿到 —— 远程走
+> `api call <接口 id>`（如 `v2/ticket/search`），落库后走 `query --table` / `query --sql`
+> （`tickets` / `ticket_logs` 等都在 `TABLES` 里、都有对应同步任务）。
 > · **知识库领域的语义化命令（只读）** —— **已交付只读实时部分**：`kb search` / `kb detail` /
 >   `kb categories`（2026-11-30）把三个实时接口包成语义命令，并带上 §10.5 的强制护栏
 >   （翻页没有 total/isEnd、pageSize 实测上限 200、相似问 id 静默空返回、robotId 在
 >   getDetail 不校验）。其中「按 `group_id` 聚合」「标准问/相似问切换」**没有**做成独立命令：
 >   它们的数据已在本地表里，由 `query --table` / `query --sql` 覆盖（对原清单的收窄裁定，
 >   见 2026-11-22 裁决记录 §2）。
-> **工单领域缺的是"语义层"，不是"数据"**（这两件事别混）：工单的**数据**都能拿到 ——
-> 远程走 `api call <接口 id>`（如 `v2/ticket/search`），落库后走 `query --table` /
-> `query --sql`（`tickets` / `ticket_logs` / `knowledge_items` / `knowledge_categories`
-> 都在 `TABLES` 里、都有对应同步任务）。**没有的是**把这些包成人类语义的
-> 那层命令（§9.4 设想的 `qiyu ticket … --assignee "张三"` 这类**写侧**用法）。
-> `src/cli.ts` 的命令树里**没有 `ticket` 命令**；`kb` 与 `resolve` 已于 2026-11-30 交付，
-> 但 `resolve` 只做**只读**的名称解析（§9.4 的读侧化），不是那张写命令族的宿主。
-> **读本节时不要把它当作"已经有了"** —— 未交付的只剩工单族。
+> §9.4 的名称解析已于 2026-11-30 以**只读命令** `qiyu resolve --name` 交付（读侧化），
+> 2026-12-01 起写族的 `--staff` / `--assignee` / `--group` 复用同一判据实现
+> （`commands/name-resolve.ts`，唯一实现点）。
 
 ### 本阶段范围外
 
