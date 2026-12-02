@@ -4723,9 +4723,14 @@ describe('duckdb —— 事务', () => {
     // 形态；把「必须被中断」写死会让这条用例随机器快慢红一种。要钉的是**没有一直挂着**。
     expect(countOut, '事务内的 count 必须交回（不得一直 pending）').toBeDefined()
     const cOut = countOut as { n?: number; err?: unknown }
-    // 被拒的两种确定形态：随重查询一起被中断（INTERRUPT），或结果在事务结束后才交回
-    // （本地拒收「事务已经结束」）。二者都不可能让调用方把结果当成事务内的值继续用。
-    if ('err' in cOut) expect(String(cOut.err), '若被拒，必须是中断或事务已结束这类确定性原因').toMatch(/INTERRUPT|事务已经结束/i)
+    // 被拒的三种确定形态：随重查询一起被中断（INTERRUPT）、结果在事务结束后才交回
+    // （本地拒收「事务已经结束」）、或事务已被中断作废后才执行（DuckDB 的
+    // `Current transaction is aborted`，2026-12-02 分片跑实测到这一形态）。
+    // 三者都不可能让调用方把结果当成事务内的值继续用 —— 只接受这三种。
+    if ('err' in cOut) {
+      expect(String(cOut.err), '若被拒，必须是中断或事务已结束这类确定性原因')
+        .toMatch(/INTERRUPT|事务已经结束|Current transaction is aborted/i)
+    }
     else expect(cOut.n, '若先跑完，结果必须正确').toBe(1)
     expect(await s.count('tags'), '中断属于回滚路径，库内容不变、连接仍可用').toBe(1)
     await s.close()

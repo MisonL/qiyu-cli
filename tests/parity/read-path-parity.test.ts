@@ -49,6 +49,12 @@ const DAILY: Array<{ d: string | null; payload: string | null }> = [
   { d: '2026-10-15T16:00:00.000Z', payload: 'not-json' },
   { d: '2026-10-16T16:00:00.000Z', payload: JSON.stringify({ '': 1 }) },
 ]
+// staff_attendance：`staff_id` 是文字型分组列（db tables 也靠它算 PII 列之外的列集）。
+const ATTENDANCE: Array<{ staff: string; hour: string }> = [
+  { staff: '1001', hour: '2026-10-13T08:00:00.000Z' },
+  { staff: '1002', hour: '2026-10-13T09:00:00.000Z' },
+  { staff: '1001', hour: '2026-10-14T08:00:00.000Z' },
+]
 const SESSIONS: Array<{ id: string; phone: string; name: string; start: string | null; type: string | null; payload: string | null }> = [
   { id: 's1', phone: '13800138000', name: '张三', start: '1760352000000', type: 'human', payload: JSON.stringify({ userPhone: '13800138000' }) },
   { id: 's2', phone: '13900139000', name: '李四', start: '1760438400000', type: 'robot', payload: JSON.stringify({ userPhone: '13900139000' }) },
@@ -65,6 +71,7 @@ async function buildDb(backend: BackendName): Promise<string> {
     try {
       for (const r of DAILY) db.prepare('INSERT INTO "daily_overview" ("stat_date","payload") VALUES (?,?)').run(r.d, r.payload)
       for (const r of SESSIONS) db.prepare('INSERT INTO "sessions" ("session_id","userPhone","userName","startTime","session_type","payload") VALUES (?,?,?,?,?,?)').run(r.id, r.phone, r.name, r.start, r.type, r.payload)
+      for (const r of ATTENDANCE) db.prepare('INSERT INTO "staff_attendance" ("staff_id","hour_ts","stat_date") VALUES (?,?,?)').run(r.staff, r.hour, r.hour.slice(0, 10))
       db.prepare('INSERT INTO "staff" ("id","realname","status") VALUES (?,?,?)').run('1001', '张三', '1')
       db.prepare('INSERT INTO "tags" ("id","name","color") VALUES (?,?,?)').run('t1', '标签', '#fff')
     } finally { db.close() }
@@ -76,6 +83,7 @@ async function buildDb(backend: BackendName): Promise<string> {
       try {
         for (const r of DAILY) await conn.run('INSERT INTO "daily_overview" ("stat_date","payload") VALUES (?,?)', [r.d, r.payload])
         for (const r of SESSIONS) await conn.run('INSERT INTO "sessions" ("session_id","userPhone","userName","startTime","session_type","payload") VALUES (?,?,?,?,?,?)', [r.id, r.phone, r.name, r.start, r.type, r.payload])
+        for (const r of ATTENDANCE) await conn.run('INSERT INTO "staff_attendance" ("staff_id","hour_ts","stat_date") VALUES (?,?,?)', [r.staff, r.hour, r.hour.slice(0, 10)])
         await conn.run('INSERT INTO "staff" ("id","realname","status") VALUES (?,?,?)', ['1001', '张三', '1'])
         await conn.run('INSERT INTO "tags" ("id","name","color") VALUES (?,?,?)', ['t1', '标签', '#fff'])
       } finally { conn.closeSync() }
@@ -147,6 +155,15 @@ describe.skipIf(!NODE_OK)('读路径跨后端 parity（duckdb vs sqlite）', () 
     }
     expect(grouped.sqlite.code).toBe(0)
     expect(norm(grouped.sqlite.json, 'sqlite', sqlite)).toEqual(norm(grouped.duck.json, 'duckdb', duck))
+
+    // 文字型分组列（不再是 1000 量级的数值/double 隐式转换）：SQLite 的 json_each 数字变
+    // 整数时，DuckDB 仍是文本；parity 必须证明两边的 `"1001"` 一模一样。
+    const groupedText = {
+      duck: await run(queryCommand, ['--table', 'staff_attendance', '--group-by', 'staff_id', ...loc('duckdb', duck)]),
+      sqlite: await run(queryCommand, ['--table', 'staff_attendance', '--group-by', 'staff_id', ...loc('sqlite', sqlite)]),
+    }
+    expect(groupedText.sqlite.code).toBe(0)
+    expect(norm(groupedText.sqlite.json, 'sqlite', sqlite)).toEqual(norm(groupedText.duck.json, 'duckdb', duck))
 
     const stats = {
       duck: await run(statsCommand, ['fields', 'daily_overview', ...loc('duckdb', duck)]),

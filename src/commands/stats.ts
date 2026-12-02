@@ -139,7 +139,13 @@ function observeSqlSqlite(table: string): string {
   SELECT e.key AS k, e.type AS jt,
          CASE WHEN e.type IN ('integer', 'real') THEN e.value
               WHEN e.type = 'text' THEN qiyu_try_double(e.value)
-         END AS num
+         END AS num,
+         -- ⚠️ 文本原值单独带出：MIN/MAX 的返回值口径要与 DuckDB 一致（DuckDB 返回 e.value
+         -- 原值，text 时是文本）。SQLite 按存储类型排序（任何数 < 任何文本），而
+         -- qiyu_try_double 对 'NaN' 返回文本 —— 数字与文本混在一列时 MAX 会返回 'NaN'
+         -- （实测）。所以按字段类型分两支：文字型字段在**原值**上取极值（文本列内部比较
+         -- 仍是数字，MIN('1.5','9') 给 '1.5' —— 已知边界），其余字段在数值上取极值。
+         CASE WHEN e.type = 'text' THEN e.value END AS raw
   FROM (SELECT payload FROM "${table}"
         WHERE CASE WHEN json_valid(payload) THEN json_type(payload) END = 'object') t,
        json_each(t.payload) AS e
@@ -148,8 +154,10 @@ function observeSqlSqlite(table: string): string {
 SELECT k AS field, COUNT(*) AS rows_present,
        SUM(CASE WHEN num = -1 THEN 1 ELSE 0 END) AS minus_one,
        SUM(CASE WHEN jt = 'null' THEN 1 ELSE 0 END) AS nulls,
-       MIN(CASE WHEN num <> -1 THEN num END) AS min,
-       MAX(CASE WHEN num <> -1 THEN num END) AS max
+       CASE WHEN MIN(jt) = 'text' THEN MIN(CASE WHEN raw <> '-1' THEN raw END)
+            ELSE MIN(CASE WHEN num <> -1 THEN num END) END AS min,
+       CASE WHEN MIN(jt) = 'text' THEN MAX(CASE WHEN raw <> '-1' THEN raw END)
+            ELSE MAX(CASE WHEN num <> -1 THEN num END) END AS max
 FROM kv GROUP BY k ORDER BY k`
 }
 
