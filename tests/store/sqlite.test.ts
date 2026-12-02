@@ -318,7 +318,11 @@ describe.skipIf(!SQLITE_OK)('锁与打开失败', () => {
     raw.exec("CREATE TABLE schema_version (version INTEGER); "
       + "INSERT INTO schema_version VALUES (11); INSERT INTO schema_version VALUES ('oops')")
     raw.close()
-    await expect(open(p).then((x) => x.init())).rejects.toMatchObject({ kind: 'store_not_initialized' })
+    // ⚠️ 打开成功、init 被拒：Store 必须显式 close（Windows 上打开中的库文件删不掉，
+    // 泄漏会让 afterEach 的 rmSync 报 EPERM 并把后续用例一起拖红）。
+    const s = await open(p)
+    await expect(s.init()).rejects.toMatchObject({ kind: 'store_not_initialized' })
+    await s.close()
   })
 
   it('非 SQLite 文件 → store_not_initialized，文案点名「不是 SQLite 数据库文件」', async () => {
