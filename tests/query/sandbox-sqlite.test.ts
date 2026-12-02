@@ -253,6 +253,36 @@ describe('SQLite 只读沙箱：结果形态', () => {
   })
 })
 
+describe('SQLite 只读沙箱：解析 UDF 与 DuckDB TRY_CAST 同语义', () => {
+  it('qiyu_try_int 接受与拒绝的形态（2026-12-02 对 DuckDB 实测）', async () => {
+    const s = await openSqliteSandbox(cfg())
+    try {
+      const cases: Array<[string, unknown]> = [
+        ['0x10', 16], ['0b10', 2], ['012', 12], ['1.0', 1], ['1e3', 1000],
+        [' 1 ', 1], ['+1', 1], ['-0.5', -1], ['Infinity', null], ['NaN', null], ['abc', null],
+      ]
+      for (const [input, want] of cases) {
+        const r = await s.run('SELECT qiyu_try_int(?) AS v', { params: [input] })
+        expect(r.rows[0]?.v, input).toBe(want)
+      }
+    } finally { await s.close() }
+  })
+
+  it('qiyu_try_double 只认十进制/科学计数法；非有限值按 DuckDB 的 JSON 形态输出字符串', async () => {
+    const s = await openSqliteSandbox(cfg())
+    try {
+      const cases: Array<[string, unknown]> = [
+        ['0x10', null], ['0b10', null], ['012', 12], ['1e3', 1000], [' 1.5 ', 1.5],
+        ['1.2.3', null], ['Infinity', 'Infinity'], ['-inf', '-Infinity'], ['NaN', 'NaN'],
+      ]
+      for (const [input, want] of cases) {
+        const r = await s.run('SELECT qiyu_try_double(?) AS v', { params: [input] })
+        expect(r.rows[0]?.v, input).toBe(want)
+      }
+    } finally { await s.close() }
+  })
+})
+
 describe('SQLite 只读沙箱：错误与资源', () => {
   it('未知表 → usage/query_error 且 cause 保留原生原文（供候选补算）', async () => {
     const s = await openSqliteSandbox(cfg())

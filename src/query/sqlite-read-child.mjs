@@ -63,31 +63,51 @@ function inInt64(b) {
 function registerFunctions(database) {
   database.function('regexp_matches', { deterministic: true }, (s, p) =>
     (s === null || p === null ? null : new RegExp(String(p)).test(String(s)) ? 1 : 0))
+  // 语义对齐 DuckDB 的 TRY_CAST(text AS BIGINT)（2026-12-02 实测：'0x10'→16、'0b10'→2、
+  // '1.0'→1、'1e3'→1000、' 1 '→1、'+1'→1、'-0.5'→-1（远离零取整）、'Infinity'/'NaN'→NULL）。
+  // 这些形态若与 DuckDB 分叉，同一列值会在一个后端算「合格时间」、在另一个后端算脏值。
+  const roundHalfAway = (n) => (n < 0 ? -Math.round(-n) : Math.round(n))
+  const toBigIntFromDouble = (n) => {
+    if (!Number.isFinite(n)) return null
+    const b = BigInt(roundHalfAway(n))
+    return inInt64(b) ? b : null
+  }
   database.function('qiyu_try_int', { deterministic: true }, (x) => {
     if (x === null) return null
     if (typeof x === 'bigint') return inInt64(x) ? x : null
-    if (typeof x === 'number') {
-      if (!Number.isInteger(x)) return null
-      const b = BigInt(x)
-      return inInt64(b) ? b : null
-    }
-    const t = String(x).trim()
-    if (!/^[+-]?\d+$/.test(t)) return null
-    let b
-    try { b = BigInt(t) } catch { return null }
-    return inInt64(b) ? b : null
-  })
-  database.function('qiyu_try_double', { deterministic: true }, (x) => {
-    if (x === null) return null
-    if (typeof x === 'number') return Number.isFinite(x) ? x : null
-    if (typeof x === 'bigint') {
-      const n = Number(x)
-      return Number.isFinite(n) ? n : null
-    }
+    if (typeof x === 'number') return toBigIntFromDouble(x)
     const t = String(x).trim()
     if (t === '') return null
-    const n = Number(t)
-    return Number.isFinite(n) ? n : null
+    const sign = t.startsWith('-') ? -1n : 1n
+    const body = t.replace(/^[+-]/, '')
+    let b
+    try {
+      if (/^0[xX][0-9a-fA-F]+$/.test(body)) b = BigInt(body)
+      else if (/^0[bB][01]+$/.test(body)) b = BigInt(body)
+      else if (/^\d+$/.test(body)) b = BigInt(body)
+      else if (/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(body)) {
+        return toBigIntFromDouble(Number(t))
+      } else return null
+      b *= sign
+    } catch { return null }
+    return inInt64(b) ? b : null
+  })
+  // 语义对齐 DuckDB 的 TRY_CAST(text AS DOUBLE)：只认十进制/科学计数法（'0x10'/'0b10' 是
+  // **NULL**，而 JS 的 Number() 会把它们解析成 16/2 —— 不收紧就会把非数值字段统计成数字），
+  // 'Infinity'/'NaN' 按 DuckDB 接受（输出经 normalizeValue 变成字符串，与 DuckDB 的 JSON 形态一致）。
+  database.function('qiyu_try_double', { deterministic: true }, (x) => {
+    if (x === null) return null
+    if (typeof x === 'number') return x
+    if (typeof x === 'bigint') return Number(x)
+    const t = String(x).trim()
+    if (t === '') return null
+    if (/^[+-]?(?:inf|infinity)$/i.test(t)) return t.startsWith('-') ? -Infinity : Infinity
+    // ⚠️ 不能返回 JS 的 NaN：SQLite 把 NaN 存成 NULL（与 DuckDB 的 DOUBLE NaN 语义不同）。
+    // 返回字符串 'NaN' 让它在 MIN/MAX 里按「文本排序高于一切数字」参与 —— 恰好与 DuckDB
+    // 的 NaN 全序（NaN > 所有数字）和 JSON 形态（'NaN'）一致。
+    if (/^[+-]?nan$/i.test(t)) return 'NaN'
+    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(t)) return null
+    return Number(t)
   })
 }
 
@@ -137,7 +157,9 @@ function normalizeValue(v) {
     return v <= BigInt(Number.MAX_SAFE_INTEGER) && v >= BigInt(Number.MIN_SAFE_INTEGER)
       ? Number(v) : v.toString()
   }
-  if (typeof v === 'number') return Number.isFinite(v) ? v : null
+  // DuckDB 的 JSON 形态把非有限 DOUBLE 表示成字符串（实测 'Infinity' / '-Infinity' / 'NaN'）；
+  // 这里与它对齐（JSON 本身无法表示这些值）。
+  if (typeof v === 'number') return Number.isFinite(v) ? v : String(v)
   if (typeof v === 'boolean') return v ? 1 : 0
   if (Buffer.isBuffer(v)) return '0x' + v.toString('hex')
   if (typeof v === 'string') return v
