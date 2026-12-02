@@ -7,7 +7,10 @@
 
 ## [0.3.0] - 2026-12-02
 
-> 2026-12-02 发布：SQLite 写后端（C2-core）。读路径仍仅 DuckDB（C2-read 未交付）。
+> 2026-12-02 发布：tag `v0.3.0`（指向 main `b12df6a`，签名验证通过）+
+> npm publish（shasum `5c22d36d14c29583e5ccaf1e668eba8c5eb3e728`，latest=0.3.0）+
+> GitHub Release；沙箱从 registry 安装实测：`--version` = 0.3.0（契约 6）、`skill check`
+> 退出 0，`store init --backend sqlite` 建出 25 张表。读路径仍仅 DuckDB（C2-read 未交付）。
 
 ### 功能
 
