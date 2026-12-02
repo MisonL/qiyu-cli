@@ -500,7 +500,12 @@ describe.skipIf(!NODE_OK)('SQLite 只读沙箱：错误与资源', () => {
     const { spawn } = await import('node:child_process')
     const { writeFileSync, existsSync } = await import('node:fs')
     const distSandbox = new URL('../../dist/query/sandbox-sqlite.js', import.meta.url).pathname
-    if (!existsSync(distSandbox)) return
+    // 只跑**当前构建**：没有 dist，或 dist 比源码旧（改了源码没 build），说明断言的不是
+    // 这份代码 —— 跳过并把判据交给本地/CI 的「先 build 再测」流程，免得拿旧产物算绿/算红。
+    const { statSync } = await import('node:fs')
+    const srcNewest = Math.max(...['sandbox-sqlite.ts', 'sqlite-read-child.mjs', 'session.ts']
+      .map((f) => statSync(new URL(`../../src/query/${f}`, import.meta.url).pathname).mtimeMs))
+    if (!existsSync(distSandbox) || statSync(distSandbox).mtimeMs < srcNewest) return
     for (const [sig, want] of [['SIGINT', 130], ['SIGTERM', 143]] as const) {
       const srcPath = join(dir, `parent-${sig}.mjs`)
       // 同进程内多处 `process.on` 会累积 MaxListeners 警告，这里允许出现。
