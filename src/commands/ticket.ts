@@ -586,7 +586,7 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
       try {
         opened = await openGuardedSession({
           db: parsed.values.get('--db'), profile: parsed.values.get('--profile'), backend: parsed.values.get('--backend'),
-        }, metadataTimeoutHint)
+        }, 'ticket-name-resolution', metadataTimeoutHint)
       } catch (e) {
         ctxOpenError = e
         return mapThrownToExit(e)

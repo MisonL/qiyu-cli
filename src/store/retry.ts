@@ -96,8 +96,12 @@ export type OpenFailure =
   | { cause: 'permission' }
   | { cause: 'corrupt' }
 
-/** 「不是 DuckDB 数据库文件」的 hint（单一文案，store/query 共用）。 */
-export const NOT_DUCKDB_HINT = '该路径已存在且不是 DuckDB 数据库，请换 --db 路径'
+/**
+ * 「不是 DuckDB 数据库文件」的 hint（单一文案，store/query 共用）。
+ * ⚠️ C2-core：文件可能是 SQLite 库（`--backend sqlite` 建的）—— 只说「换 --db」会让
+ * 后端选错的用户丢掉本来可用的库。把正确出路点名（Codex 2026-12-01 评审 minor）。
+ */
+export const NOT_DUCKDB_HINT = '该路径已存在且不是 DuckDB 数据库，请换 --db 路径（若该文件是 SQLite 库，请加 --backend sqlite）'
 
 /**
  * 「权限不足」的 hint（单一文案，store/query 共用）。

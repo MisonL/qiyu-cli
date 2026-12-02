@@ -85,7 +85,7 @@ export async function requireBaseTables(
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
         message: `数据库中同名对象不是基表：${table}（view 等，本命令未执行它）`,
         hint: '本地同名对象不是基表（view 等），本命令未执行它。若本 CLI 的表已被同名 view 取代：'
-          + '先备份旧库文件，再用 --db 指向新的 .duckdb 路径重建并重新同步（见 qiyu store init / sync run 帮助）',
+          + '先备份旧库文件，再用 --db 指向新的数据库文件路径重建并重新同步（见 qiyu store init / sync run 帮助）',
       })
     }
     if (!kinds.some((r) => sameObjectName(String(r.table_name), table))) {

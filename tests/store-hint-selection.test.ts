@@ -390,6 +390,14 @@ describe('恢复命令指向本次的库（真 DuckDB）', () => {
     }
     // shellArg 是可注入平台的纯函数，与命令渲染器共用同一实现
     expect(storeInitCommand('/tmp/q.db')).toBe('qiyu store init --db /tmp/q.db')
+    // 显式来源的后端随恢复命令回显（Codex 2026-12-01 major）：`--backend sqlite` 建的库，
+    // 恢复命令省略后端会按配置默认（duckdb）建出**错误格式**的新库。
+    expect(storeInitCommand('/tmp/q.db', undefined, 'sqlite'))
+      .toBe('qiyu store init --db /tmp/q.db --backend sqlite')
+    expect(storeInitCommand('/tmp/q.db', 'alpha', 'sqlite'))
+      .toBe('qiyu store init --db /tmp/q.db --profile alpha --backend sqlite')
+    expect(syncRunCommand('/tmp/q.db', undefined, 'sqlite'))
+      .toBe('qiyu sync run --db /tmp/q.db --backend sqlite')
   })
 
   it('--profile 选中的档名随恢复命令回显（sync run 的 robotId 注入面按档读）', async () => {
@@ -536,13 +544,13 @@ describe('恢复命令的漂移守卫（源码文本）', () => {
       .not.toMatch(/\bsession\.run\(\s*"SELECT table_name FROM information_schema/)
     // 元数据命令必须把渲染器传进去；query 不得传（否则探测给出「改用 qiyu query --sql」）
     expect(dbCode, 'db tables/describe 未把元数据 hint 传给前置探测')
-      .toMatch(/openGuardedSession\(flags, metadataTimeoutHint\)/)
+      .toMatch(/openGuardedSession\(flags, 'db', metadataTimeoutHint\)/)
     const statsCode = stripCommentLines(readFileSync(join(SRC, 'commands', 'stats.ts'), 'utf8'))
     expect(statsCode, 'stats fields 未把元数据 hint 传给前置探测')
-      .toMatch(/openGuardedSession\(\{[\s\S]{0,200}?\}, metadataTimeoutHint\)/)
+      .toMatch(/openGuardedSession\(\{[\s\S]{0,200}?\}, 'stats', metadataTimeoutHint\)/)
     const queryCode = stripCommentLines(readFileSync(join(SRC, 'commands', 'query.ts'), 'utf8'))
     expect(queryCode, 'query 不得给自己套元数据口径的探测 hint')
-      .not.toMatch(/openGuardedSession\(\{[\s\S]{0,200}?\}, metadataTimeoutHint\)/)
+      .not.toMatch(/openGuardedSession\(\{[\s\S]{0,200}?\}, 'stats', metadataTimeoutHint\)/)
     // 文案本身：不得沿用 query 的口径、必须指向本次的库、占位符替换契约必须一并带上
     const hint = metadataTimeoutHint({ db: '/tmp/x/q.duckdb' })
     expect(hint).not.toContain('缩小时间范围')

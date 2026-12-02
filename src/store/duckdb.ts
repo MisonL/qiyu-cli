@@ -13,7 +13,9 @@
 //（knowledge.categories 的驱动序 SELECT DISTINCT robot_id），不在上述 9 处内。
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { MIGRATIONS, TABLES, tableByName, type TableDef } from './schema.js'
-import { objectKinds, isBaseTable, sameObjectName } from './object-kinds.js'
+import { objectKinds, isBaseTable, sameObjectName, type ObjectKind } from './object-kinds.js'
+import { planUpsert, upsertSql, upsertParams } from './upsert.js'
+import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
 import { retryWithBackoff, isLockError, isModuleNotFound } from './retry.js'
 import type { QueryResult, Store, StoreConfig, StoreMode, WriteTx } from './types.js'
 
@@ -1087,63 +1089,20 @@ export async function createDuckDbStore(cfg: StoreConfig, mode: StoreMode, deps:
 
   const doUpsert = async (t: TableDef, rows: Record<string, unknown>[]): Promise<number> => {
     if (rows.length === 0) return 0
-    const cols = t.columns.map((x) => x.name)
-    const quoted = cols.map((x) => `"${x}"`).join(', ')
-    const nonKey = cols.filter((x) => !t.primaryKey.includes(x))
-    // ⚠️ 只有主键列的表要写 `DO NOTHING`（2026-11-14，历史审查 PR#4 复核）：`schema_version`
-    // 的唯一列 `version` 就是主键，`nonKey` 为空时拼出的 `DO UPDATE SET ` 语法错误
-    // （实测 `Parser Error: syntax error at end of input`），而 `assertTable` 放行该表
-    // —— upsert 契约对这张表不成立。语义上「只有主键」的行没有可更新的列，冲突即已存在。
-    const conflictAction = nonKey.length > 0
-      ? `DO UPDATE SET ${nonKey.map((x) => `"${x}" = excluded."${x}"`).join(', ')}`
-      : 'DO NOTHING'
-    const pk = t.primaryKey.map((x) => `"${x}"`).join(', ')
-    // ⚠️ 同批重复主键必须先收敛（2026-11-04 修）：DuckDB 的多行 `INSERT ... ON CONFLICT
-    // DO UPDATE` 在同一语句里遇到重复键时**保留第一条**（实测：两条 id=1 的行写入后是
-    // 第一条的值），而分批写入（batchSize=1）时后一条会覆盖前一条 —— 同一批数据的结果
-    // 取决于 batchSize 配置。这里统一成「后出现的行获胜」（与逐条写入的直觉一致），
-    // 且只发一条 INSERT，结果与 batchSize 无关。
-    // ⚠️ 键必须按**列的存储类型**归一化，不能按 JS 的 typeof（CodeRabbit PR #65）：
-    // VARCHAR 主键列里 number 1 与 string '1' 存进去是同一个值；若按 typeof 区分，
-    // 它们在同一批里不会合并（DuckDB 保留第一条），而 batchSize=1 时后者获胜 ——
-    // 又变回 batchSize 相关。数值列（今天只有 schema_version.version 是 INTEGER）
-    // 用 BigInt 归一化整数串：既不让 '01' 与 1 分成两键，也不因 Number 丢精度把
-    // 两个不同的大整数误合成一个。非整数形态（病态输入）退回 Number。
-    const pkTypes = t.primaryKey.map((c) => t.columns.find((x) => x.name === c)!.type)
-    const isNumeric = (ty: string) => /^(TINYINT|SMALLINT|INTEGER|BIGINT|HUGEINT|UTINYINT|USMALLINT|UINTEGER|UBIGINT|FLOAT|REAL|DOUBLE|DECIMAL)/i.test(ty)
-    const normKey = (v: unknown, ty: string): string => {
-      const raw = typeof v === 'bigint' ? v.toString() : String(v)
-      if (!isNumeric(ty)) return raw
-      const t = raw.trim()
-      if (/^[+-]?\d+$/.test(t)) {
-        try { return BigInt(t).toString() } catch { /* 超出 BigInt 范围，退回 Number */ }
-      }
-      return String(Number(t))
-    }
-    const seen = new Map<string, number>()
-    const uniq: Record<string, unknown>[] = []
-    for (const r of rows) {
-      // ⚠️ 用 JSON.stringify 序列化元组，不用分隔符 join（CodeRabbit PR #65）：
-      // 多列 VARCHAR 主键时 delimiter 区分不了复合列自身的值（如 `as:b,c` 与
-      // `a,bs:c` 撞 key）。`JSON.stringify` 的换码天然无歧义。
-      const k = JSON.stringify(t.primaryKey.map((c, idx) => normKey(r[c], pkTypes[idx]!)))
-      const at = seen.get(k)
-      if (at === undefined) { seen.set(k, uniq.length); uniq.push(r) } else uniq[at] = r
-    }
+    // 行规划（列集校验 / 同批重复主键收敛（后出现获胜）/ 键按存储类型归一化 /
+    // 仅主键列 → DO NOTHING）已抽到 `store/upsert.ts`，与 SQLite 实现共用同一判据。
+    const plan = planUpsert(t, rows)
+    const cols = plan.cols
+    const uniq = plan.uniq
     let written = 0
     // ⚠️ 切批规则（M2 修，与 spec §5.3 对齐）：**batchSize 是首选切批尺寸**，
     // 65000 参数硬顶无条件兜底 —— 实际行数 = min(batchSize, floor(65000/cols))。
-    // （Q 组 Q-高-1 的实测仍成立：1M 参数单语句 43s，硬顶必须恒生效、batchSize
-    // 配大也不能越过；但 batchSize 原义是「多值 INSERT 每批行数」（types.ts/§5.3），
-    // 小于硬顶时必须生效，此前实现把它完全忽略是契约偏离。）
     // 65000 是保守值：实测该版本上限 ≥70000，勿据此放大（Q 组 Q-低-1）。
     const hardCap = Math.max(1, Math.floor(65000 / cols.length))
     const rowsPerStmt = Math.max(1, Math.min(cfg.batchSize, hardCap))
     // `DO NOTHING` 时不能按 `batch.length` 记账（Codex PR#74 第二轮 P2）：冲突行一行都没写，
-    // 契约（types.ts `Store.upsert`「返回实际写入行数」）要求如实计数。这张表所有列都是主键，
-    // 唯一会改变行数的就是「新键插入」—— 用前后计数，与 `del` 的算法同源。
-    // `DO UPDATE` 之路不计数：新键插入、旧键更新，两者都算一次写入。
-    const countDelta = nonKey.length === 0
+    // 契约（types.ts `Store.upsert`「返回实际写入行数」）要求如实计数。
+    const countDelta = plan.nonKey.length === 0
     // ⚠️ 同 `del`：前导 count 与 INSERT 前面各判一次归属。`doUpsert` 只在事务内路径被调用
     // （外部 upsert 已在入口被拒），但事务可能在这条计数期间被别的链抢走 —— 派发点那次
     // 才是真正的闸门；计数前这次防的是「计数语句本身落进别人的事务并把它污掉」。
@@ -1151,15 +1110,12 @@ export async function createDuckDbStore(cfg: StoreConfig, mode: StoreMode, deps:
     const beforeCount = countDelta ? await store.count(t.name) : 0
     for (let i = 0; i < uniq.length; i += rowsPerStmt) {
       const batch = uniq.slice(i, i + rowsPerStmt)
-      const placeholders = batch.map(() => `(${cols.map(() => '?').join(', ')})`).join(', ')
-      const params = batch.flatMap((r) => cols.map((k) => r[k] ?? null))
+      const params = upsertParams(plan, batch)
       // ⚠️ 归属检查必须**贴着语句派发**，不能只在 `upsert` 入口判一次（CodeRabbit PR#81）：
       // 入口到这条 INSERT 之间隔着 `beforeCount` 等 await，别的调用方可能正好在这段窗口里
       // 开事务 —— 那时这次 INSERT 会被并入它、随它回滚，又变回"成功却丢数据"。
       assertTxOwnership()
-      await store.execSql(
-        `INSERT INTO "${t.name}" (${quoted}) VALUES ${placeholders} ON CONFLICT (${pk}) ${conflictAction}`,
-        params)
+      await store.execSql(upsertSql(t, plan, batch.length), params)
       written += batch.length
     }
     if (countDelta) return Math.max(0, (await store.count(t.name)) - beforeCount)
@@ -1418,63 +1374,41 @@ export async function createDuckDbStore(cfg: StoreConfig, mode: StoreMode, deps:
   }
 
   /**
-   * 他人库指纹（`init` 专用）：命中返回成因文案，否则 null。
-   *
-   * ⚠️ **只认「我们绝不可能产出」的形态**（2026-11-14，历史审查 PR#4 复核实测）：
-   * ① `schema_version` 没有 `version` 列 —— 我们的迁移第一版就建了它；
-   * ② 有表但 `schema_version` **一行都没有** —— 我们的每次迁移都插一行，留下的库至少有一条；
-   * ③ 记录的最大版本**超过本 CLI 已知的最新迁移** —— 我们从未写过这个号；
-   * ④ `schema_version` **不是一个基表**（view 等）—— 我们只会建表，且求值外来 view 有副作用。
-   * ⚠️ **不要**改回「声明表出现声明外的列就拒绝」（首版这么写，全量回归当场抓到）：
-   * 多列/少列是**既有契约里的 schema 漂移**（`db tables` 只警告不失败、README 明写），
-   * 一条手工 `ALTER TABLE … ADD COLUMN` 会被误判成他人库，`store init` 直接不可用。
-   * 代价如实记录：一条**版本号恰好落在我们范围内**的外来库仍可能被当成「旧版 CLI 建的库」，
+   * 库身份快照（他人库判据的输入）：目录对象 + schema_version 的列/行数/最高版本。
+   * ⚠️ 判据与文案在 `store/foreign.ts`（**唯一实现点**，与 SQLite 后端共用同一个函数）；
+   * 本文件只负责从 DuckDB 的目录表读出快照。
+   * 历史约束（2026-11-14，历史审查 PR#4 复核；原文要点保留）：只认「我们绝不可能产出」的
+   * 形态 —— schema_version 没有 version 列 / 有表但 schema_version 一行都没有 / 记录的最大
+   * 版本超过本 CLI 已知迁移 / schema_version 不是基表。**不要**改回「声明表出现声明外的列
+   * 就拒绝」：多列/少列是既有契约里的 schema drift（`db tables` 只警告不失败）。
+   * 代价如实记录：版本号恰好落在我们范围内的外来库仍可能被当成旧版 CLI 建的库，
    * 那时 init 不建表、只按 `storeTablesWarnings` 点名缺表 —— 不会往里写业务数据。
    */
-  const detectForeignStore = async (): Promise<string | null> => {
+  const readIdentity = async (kinds: ObjectKind[]): Promise<StoreIdentity> => {
     // ⚠️ 先看**对象类型**再谈内容（CodeRabbit PR#74 第五轮）：`information_schema.tables` 把
-    // view 也算作表，下面那条 `MAX(version)` 会把 view 本体当查询执行 —— 一条
-    // `CREATE VIEW schema_version AS SELECT CAST('x' AS INTEGER)` 就能让 init 报
-    // Conversion Error（internal），既绕开「他人库」归类，也违背「是 view 就不求值」的说法。
-    // 本 CLI 从不把 schema_version 建成 view，所以「不是基表」本身就是他人库指纹。
-    // ⚠️ 同上按大小写不敏感取（`"SCHEMA_VERSION"` view 同样会被下面那条按小写名的查询执行）。
-    const kindRes = await store.execSql(
-      "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'main'")
-    const svKind = objectKinds((kindRes as { getRowObjectsJson: () => Record<string, unknown>[] })
-      .getRowObjectsJson()).find((o) => sameObjectName(o.name, 'schema_version'))
-    if (svKind !== undefined && !isBaseTable(svKind)) {
-      return `目标数据库不是本 CLI 创建的（schema_version 不是基表，实际是 ${svKind.type || '未知对象'}）：${cfg.path}`
-    }
+    // view 也算作表，对 view 执行 MAX(version) 会让 init 报 Conversion Error（internal）——
+    // 本 CLI 从不把 schema_version 建成 view，`store/foreign.ts` 按 kinds 先判类型，
+    // 是 view 就不求值。
+    const svKind = kinds.find((k) => sameObjectName(k.name, 'schema_version'))
+    if (svKind === undefined || !isBaseTable(svKind)) return { kinds }
     const r = await store.execSql(
       "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'main'")
     const cols = new Map<string, string[]>()
     for (const row of (r as { getRowObjectsJson: () => Record<string, unknown>[] }).getRowObjectsJson()) {
       // ⚠️ 表名键按大小写不敏感取的规则（Codex PR#76 第三轮）：库里的 `"SCHEMA_VERSION"`
-      // 表也要取到它自己的列，否则被误判成「缺少 version 列」。列名折叠同一规则。
+      // 表也要取到它自己的列，否则被误判成「缺少 version 列」。
       const t = String(row.table_name).replace(/[A-Z]/g, (c) => c.toLowerCase())
       const list = cols.get(t) ?? []
       list.push(String(row.column_name))
       cols.set(t, list)
     }
-    const svCols = cols.get('schema_version') ?? []
-    if (!svCols.some((c) => sameObjectName(c, 'version'))) {
-      return `目标数据库不是本 CLI 创建的（schema_version 缺少 version 列，`
-        + `实际列：${svCols.join('、') || '无'}）：${cfg.path}`
-    }
+    const svColumns = cols.get('schema_version') ?? []
+    if (!svColumns.some((c) => sameObjectName(c, 'version'))) return { kinds, svColumns }
     const svRes = await store.execSql('SELECT COUNT(*) AS n, COALESCE(MAX(version), 0) AS v FROM schema_version')
     const rows = (svRes as { getRowObjectsJson: () => Record<string, unknown>[] }).getRowObjectsJson()
-    const n = Number(rows[0]?.n ?? 0)
-    const v = Number(rows[0]?.v ?? 0)
-    const latest = MIGRATIONS.reduce((m, x) => Math.max(m, x.version), 0)
-    if (n === 0) {
-      return `目标数据库不是本 CLI 创建的（库中有表，但 schema_version 没有任何记录）：${cfg.path}`
-    }
-    if (v > latest) {
-      return `目标数据库不是本 CLI 创建的（schema_version 记录版本 ${v}，`
-        + `高于本 CLI 已知的最新迁移 ${latest}）：${cfg.path}`
-    }
-    return null
+    return { kinds, svColumns, svRowCount: Number(rows[0]?.n ?? 0), svMaxVersion: Number(rows[0]?.v ?? 0) }
   }
+
 
   // ⚠️ store 自引用：方法体经 store.execSql 调用（见下方契约）。断言目标**必须含
   // execSql**（第四轮 H 组实测：`as unknown as Store` 下方法体内所有 store.execSql
@@ -1483,33 +1417,36 @@ export async function createDuckDbStore(cfg: StoreConfig, mode: StoreMode, deps:
   const store = {
     async init() {
       if (mode === 'ro') throw usage('只读模式下不能初始化（需 rw 模式）')
-      // 他人库防线（spec §6.1）：已有表但无 schema_version → 拒绝。
+      // 他人库防线（spec §6.1）：判据与文案的唯一实现在 `store/foreign.ts`
+      // （① 有表但无 schema_version；②–⑤ 由 readIdentity + foreignStoreMessage 判）。
       const existing = await store.execSql(`SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'main'`)
       const kinds = objectKinds((existing as { getRowObjectsJson: () => Record<string, unknown>[] })
         .getRowObjectsJson())
-      const names = kinds.map((k) => k.name)
+      const latest = MIGRATIONS.reduce((m, x) => Math.max(m, x.version), 0)
       // ⚠️ 存在性与类型都按大小写不敏感判（Codex PR#76）：DuckDB 标识符大小写不敏感，
       // 一条 `"SCHEMA_VERSION"` view 会被下面的 `MAX(version)` 按小写名执行。
       const svKind = kinds.find((k) => sameObjectName(k.name, 'schema_version'))
-      if (names.length > 0 && svKind === undefined) {
+      if (kinds.length > 0 && svKind === undefined) {
         // ⚠️ 他人库 → store_not_initialized、退出码 1（spec §8.2 成因 6）——不是 usage。
-        const err = new Error(`目标数据库不是本 CLI 创建的（含表 ${names.join(', ')}）：${cfg.path}`)
+        const err = new Error(foreignStoreMessage({ kinds }, cfg.path, latest)
+          ?? `目标数据库不是本 CLI 创建的：${cfg.path}`)
         ;(err as { kind?: string }).kind = 'store_not_initialized'
-        ;(err as { hint?: string }).hint = '目标数据库不是本 CLI 创建的，请换 --db 路径'
+        ;(err as { hint?: string }).hint = NOT_CLI_CREATED_HINT
         throw err
       }
       // ⚠️ 「有 schema_version」不是身份证明（2026-11-14，历史审查 PR#4 复核）：实测造一个
       // `{secret 表, schema_version(version INTEGER) 空表}` 的外来库，init 直接报 ok 并往里
-      // 建表。指纹判据见 `detectForeignStore` 的注释（三条「我们不可能产出」的形态）。
+      // 建表。指纹判据见 `store/foreign.ts`。
       if (svKind !== undefined) {
-        const foreign = await detectForeignStore()
+        const foreign = foreignStoreMessage(await readIdentity(kinds), cfg.path, latest)
         if (foreign !== null) {
           const err = new Error(foreign)
           ;(err as { kind?: string }).kind = 'store_not_initialized'
-          ;(err as { hint?: string }).hint = '目标数据库不是本 CLI 创建的，请换 --db 路径'
+          ;(err as { hint?: string }).hint = NOT_CLI_CREATED_HINT
           throw err
         }
       }
+
       const cur = svKind !== undefined
         ? await store.execSql('SELECT COALESCE(MAX(version), 0) AS v FROM schema_version')
         : null
@@ -1521,7 +1458,16 @@ export async function createDuckDbStore(cfg: StoreConfig, mode: StoreMode, deps:
         // 托管事务把准入、归属登记、回滚与退役全部收敛到同一处。
         // 迁移失败 → 事务回滚且**不推进**版本 → 下次 init 重放该迁移（验收 19/20）。
         await store.transaction(async () => {
-          await m.up((sql) => store.execSql(sql).then(() => undefined))
+          // C2-core：迁移执行器 = `sql()` + 方言语义原语（DuckDB 用 ADD COLUMN IF NOT EXISTS）。
+          const exec = Object.assign(
+            (sql: string) => store.execSql(sql).then(() => undefined),
+            {
+              addColumnIfMissing: (table: string, column: string, type: 'VARCHAR' | 'INTEGER') =>
+                store.execSql(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${type}`)
+                  .then(() => undefined),
+            },
+          )
+          await m.up(exec)
           await store.execSql('INSERT INTO schema_version (version) VALUES (?)', [m.version])
         })
       }

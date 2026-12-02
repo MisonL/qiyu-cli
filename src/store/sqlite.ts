@@ -1,0 +1,593 @@
+// src/store/sqlite.ts —— SQLite 写后端（C2-core，2026-12-01）。
+//
+// 契约与 `duckdb.ts` 相同（`types.ts` 的 Store 接口不因后端改变）；差异全部是
+// SQLite 的**真实行为**而不是我们的取舍，逐条记录在案：
+//   ① 锁面更宽：回滚日志模式下读者可读、但**读事务会阻塞写者的 COMMIT**
+//      （写者要 EXCLUSIVE）；所以 `store_locked` 的持有者可能是任一进程，文案不把它
+//      限定成「写者」。`readOnlyRetryMs` 在本后端**没有对应阻塞面**（打开不撞锁），
+//      既不生效也不假装生效；写者等锁由 `busyTimeoutMs` 约束（D4）。
+//   ② 跨进程写者排他：DuckDB 由**库文件锁**天然保证；SQLite 没有等价物，本实现在 rw
+//      打开时持有一把 `<db>.lock` 文件锁（O_EXCL + pid 活体判定 + 24h 陈旧兜底），
+//      关闭时释放。没有它，两个 `sync run` 可以并发全删重插同一张表并都报成功
+//      （Codex 2026-12-01 评审 major）。
+//   ③ 类型宽度：SQLite 只有 64 位整数，超过 `Number.MAX_SAFE_INTEGER` 的值按
+//      **十进制字符串**交回（JSON 安全，不丢精度，见 D5）。
+//   ④ 驱动同步：better-sqlite3 是同步 API，事务回调里的 await 期间**别的调用方**
+//      由本模块的串行队列挡住（`txPending`/`activeTx` + AsyncLocalStorage）。
+//
+// ⚠️ 运行时要求：better-sqlite3 13 的 engines 是 Node **≥22**。CLI 的 engines（≥20.12）
+// 不因此抬升（DuckDB 后端在 20 上照常可用）；在 Node <22 上打开 SQLite 后端会得到
+// `store_not_initialized` + 明确 hint，而不是底层加载报错。
+// ⚠️ 并发契约：同一实例上的操作必须串行 await（与 duckdb.ts 相同）。
+// ⚠️ SQL 红线：本文件 + `store/upsert.ts` 的 SQL 全部来自可信代码常量；
+// 外部派生字符串（用户输入的 where/SQL）仍然禁止进 `query()`。
+// ⚠️ WAL 与伴生文件：本实现**不启用 WAL**（D4 的伴生文件顾虑是 `-wal`/`-shm`；
+// 本实现自己的 `.lock` 是排他锁，不是数据文件，关闭即删、崩溃后由 pid 判定清理）。
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { closeSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs'
+import { MIGRATIONS, tableByName, type MigrationExec, type TableDef } from './schema.js'
+import { objectKinds, isBaseTable, sameObjectName, type ObjectKind } from './object-kinds.js'
+import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
+import { SQLITE_OBJECT_KINDS_SQL, SQLITE_SV_COLUMNS_SQL, mapSqliteKindRows } from './catalog.js'
+import { planUpsert, upsertSql, upsertParams, assertUpsertRows } from './upsert.js'
+import { isModuleNotFound } from './retry.js'
+import { DEFAULTS } from './config.js'
+import { storeInitCommand } from '../output.js'
+import type { QueryResult, Store, StoreConfig, StoreMode, WriteTx } from './types.js'
+
+/** better-sqlite3 的版本（depError 的安装 hint 与 README 同源）。 */
+const DRIVER_SPEC = 'better-sqlite3@13.2.0'
+/** SQLite 后端的最低 Node 版本（驱动 engines）。 */
+const MIN_NODE_MAJOR = 22
+
+// —— better-sqlite3 的最小结构化类型（本文件不静态 import 原生模块，与 duckdb.ts 同模式）——
+interface SqliteStatement {
+  readonly reader: boolean
+  readonly readonly: boolean
+  all(...params: unknown[]): unknown[]
+  get(...params: unknown[]): unknown
+  run(...params: unknown[]): { changes: number }
+  columns(): Array<{ name: string }>
+  raw(on?: boolean): SqliteStatement
+  safeIntegers(on?: boolean): SqliteStatement
+}
+export interface SqliteDatabase {
+  prepare(sql: string): SqliteStatement
+  exec(sql: string): void
+  close(): void
+  readonly inTransaction: boolean
+}
+export type SqliteCtor = new (path: string, options?: Record<string, unknown>) => SqliteDatabase
+
+/** 可注入的导入边界 —— 单测 mock 它模拟依赖缺失（与 duckdb.ts 的 importer 同模式）。 */
+export type SqliteImporter = () => Promise<unknown>
+const defaultImporter: SqliteImporter = () => import('better-sqlite3')
+
+export interface SqliteDeps { importer?: SqliteImporter }
+
+/** 依赖缺失 / 原生绑定不匹配 → store_not_initialized（文案与 DuckDB 的 depError 同结构）。 */
+function depError(e: unknown): Error {
+  const mn = isModuleNotFound(e)
+  const msg = e instanceof Error ? e.message : String(e)
+  const bindingProblem = /bindings|NODE_MODULE_VERSION|Could not locate/i.test(msg)
+  const err = new Error(`无法加载 SQLite 依赖：${msg.slice(0, 400)}`)
+  ;(err as { kind?: string }).kind = 'store_not_initialized'
+  ;(err as { hint?: string }).hint = bindingProblem
+    ? `SQLite 后端需要 Node.js ≥${MIN_NODE_MAJOR}（${DRIVER_SPEC} 的 engines 要求）；`
+      + `当前 Node ${process.version} 上原生绑定不可用 —— 改用 duckdb 后端，或升级 Node 后重装：npm install ${DRIVER_SPEC}`
+    : mn?.missing.startsWith('better-sqlite3')
+      ? `未安装 SQLite 依赖。请在 qiyu-cli 的安装环境中运行：npm install ${DRIVER_SPEC}`
+      : `无法加载 ${DRIVER_SPEC}（原生模块）。请在 qiyu-cli 的安装环境中运行：npm install ${DRIVER_SPEC}`
+  return err
+}
+
+function usage(msg: string): Error {
+  const e = new Error(msg)
+  ;(e as { kind?: string }).kind = 'usage'
+  return e
+}
+
+/** 库文件打不开 / 不是 SQLite 库 → store_not_initialized（探针与打开共用）。 */
+function notInitialized(msg: string, path: string, hint?: string): Error {
+  const err = new Error(`${msg}：${path}`)
+  ;(err as { kind?: string }).kind = 'store_not_initialized'
+  ;(err as { hint?: string }).hint = hint ?? ('确认 --db 指向 SQLite 数据库文件；新库请先运行 '
+    + storeInitCommand(path, undefined, 'sqlite'))
+  return err
+}
+
+const SQLITE_BUSY_CODES = new Set(['SQLITE_BUSY', 'SQLITE_LOCKED'])
+
+/** 驱动错误 → 契约错误：BUSY/LOCKED 是 store_locked，其余原样（由调用方归类）。 */
+function translate(e: unknown, path: string): never {
+  const code = typeof (e as { code?: unknown })?.code === 'string'
+    ? (e as { code: string }).code : undefined
+  if (code !== undefined && SQLITE_BUSY_CODES.has(code)) {
+    const err = new Error(`SQLite 数据库正被其他进程持有锁（${code}）：${path}。`
+      + '可能有另一个 qiyu 进程正在写，或另一个读事务尚未结束（它会挡住写者的提交）—— 稍后重试')
+    ;(err as { kind?: string }).kind = 'store_locked'
+    ;(err as { hint?: string }).hint = '确认没有其他 qiyu 进程在用同一个库；长事务期间可适当增大配置文件的 store.options.busyTimeoutMs（sqlite 后端）'
+    throw err
+  }
+  if (code === 'SQLITE_NOTADB') {
+    throw notInitialized('目标文件不是 SQLite 数据库文件', path,
+      '确认 --db 指向 SQLite 数据库文件；若该文件是 DuckDB 库，请用 --backend duckdb（或去掉 --backend）')
+  }
+  if (code === 'SQLITE_CANTOPEN') {
+    throw notInitialized('无法打开 SQLite 数据库文件', path,
+      '确认路径存在且是普通文件；新库请先运行 ' + storeInitCommand(path, undefined, 'sqlite'))
+  }
+  throw e
+}
+
+/** JS 安全值收敛（D5）：BigInt 在安全范围内转 number，超出转十进制字符串；BLOB 转 hex。 */
+function toJsonSafe(v: unknown): unknown {
+  if (typeof v === 'bigint') {
+    const MAX = BigInt(Number.MAX_SAFE_INTEGER)
+    return v <= MAX && v >= -MAX ? Number(v) : v.toString()
+  }
+  if (v instanceof Uint8Array) return '0x' + Buffer.from(v).toString('hex')
+  return v
+}
+
+/** 列名去重（与 @duckdb/node-api 的 `deduplicatedColumnNames()` 同规则：追加 `_1`、`_2`…）。 */
+function dedupeColumns(names: string[]): string[] {
+  const seen = new Map<string, number>()
+  return names.map((n) => {
+    const k = seen.get(n) ?? 0
+    seen.set(n, k + 1)
+    return k === 0 ? n : `${n}_${k}`
+  })
+}
+
+/**
+ * 按列声明类型归一化绑定值（D5/一致性）：better-sqlite3 把 JS number 绑成 REAL，
+ * TEXT 列会存成 `'1.0'`；DuckDB 的 VARCHAR 列把 `1` 存成 `'1'`。为了两引擎一致，
+ * VARCHAR 列上的 number/bigint 先转字符串。其余值原样交给驱动。
+ */
+function coerceRowValues(t: TableDef, row: Record<string, unknown>): Record<string, unknown> {
+  let out: Record<string, unknown> | undefined
+  for (const cd of t.columns) {
+    const v = row[cd.name]
+    if (cd.type === 'VARCHAR' && (typeof v === 'number' || typeof v === 'bigint')) {
+      out ??= { ...row }
+      out[cd.name] = String(v)
+    }
+  }
+  return out ?? row
+}
+
+/**
+ * SQLite 的版本值读取（init / store status 共用）：`MAX(version)` 的**存储类型**
+ * 也一起取 —— 一个外来库把文本 `'oops'` 混进 version 列时，`MAX` 返回文本，
+ * 直接 `Number()` 会得到 NaN 并让超前版本检查与全部迁移一起被跳过（Codex 评审 major）。
+ */
+export function schemaVersionOf(r: Record<string, unknown> | undefined): {
+  count: number; value: bigint | number | string | null; storageType: string
+} {
+  const count = Number(r?.['n'] ?? 0)
+  const value = (r?.['v'] ?? null) as bigint | number | string | null
+  const storageType = String(r?.['tv'] ?? (value === null ? 'null' : typeof value === 'bigint' ? 'integer' : typeof value === 'number' ? 'integer' : 'text'))
+  return { count, value, storageType }
+}
+
+const SCHEMA_VERSION_STAT_SQL =
+  'SELECT COUNT(*) AS n, MAX(version) AS v, typeof(MAX(version)) AS tv FROM schema_version'
+
+// —— 跨进程写者排他（本文件头 ②）：`<db>.lock` 文件锁 ——
+const LOCK_STALE_MS = 24 * 60 * 60 * 1000
+
+function writerLockedError(path: string, holder: string): Error {
+  const err = new Error(`SQLite 数据库正被另一个进程持有写锁：${path}（持有者：${holder}）`)
+  ;(err as { kind?: string }).kind = 'store_locked'
+  ;(err as { hint?: string }).hint = '另一个 qiyu 进程（同步/写入）正在使用这个库；等它结束后重试。'
+    + '若确认没有其他进程（例如上次崩溃留下的锁文件），删除 ' + `${path}.lock` + ' 后重试'
+  return err
+}
+
+/** 尝试取写者锁；成功返回释放函数。活进程持有 → store_locked；死进程/损坏/陈旧 → 抢占一次。 */
+function acquireWriterLock(path: string): () => void {
+  const lockPath = `${path}.lock`
+  const acquire = (): (() => void) | null => {
+    try {
+      const fd = openSync(lockPath, 'wx')
+      try { writeSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() })) } finally { closeSync(fd) }
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        try { unlinkSync(lockPath) } catch { /* 已被清理/不可写：尽力而为 */ }
+      }
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
+      return null
+    }
+  }
+  const first = acquire()
+  if (first !== null) return first
+  // 已有锁：活进程 → 拒绝；死进程 / 无法解析 / 太旧（pid 复用兜底）→ 清掉重试一次。
+  let holder = '未知进程'
+  let stale = false
+  try {
+    const info = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown; at?: unknown }
+    const pid = typeof info.pid === 'number' ? info.pid : NaN
+    holder = Number.isFinite(pid) ? `pid ${pid}` : '无法识别的锁文件'
+    let alive = false
+    if (Number.isFinite(pid) && pid > 0) {
+      try { process.kill(pid, 0); alive = true } catch (pe) {
+        // EPERM = 进程存在但无权限发信号 → 视为存活；ESRCH = 不存在。
+        alive = (pe as NodeJS.ErrnoException).code === 'EPERM'
+      }
+    }
+    const at = typeof info.at === 'string' ? Date.parse(info.at) : NaN
+    stale = !alive || !Number.isFinite(at) || Date.now() - at > LOCK_STALE_MS
+  } catch { stale = true }
+  if (!stale) throw writerLockedError(path, holder)
+  try { unlinkSync(lockPath) } catch { /* 并发清理：忽略 */ }
+  const second = acquire()
+  if (second !== null) return second
+  throw writerLockedError(path, holder)
+}
+
+export async function createSqliteStore(
+  cfg: StoreConfig, mode: StoreMode, deps: SqliteDeps = {},
+): Promise<Store> {
+  // ⚠️ better-sqlite3 会 trim 文件参数；CLI 的校验/回显用的是原串 —— 首尾空白会让
+  // 「校验的路径」与「打开的路径」分叉（Codex 评审 major），在触库前拒绝。
+  if (cfg.path !== cfg.path.trim()) {
+    throw usage(`SQLite 数据库路径首尾含空白字符：${JSON.stringify(cfg.path)}。`
+      + '请去掉首尾空白后重试（驱动会 trim 路径，与回显不一致）')
+  }
+  let ctor: SqliteCtor
+  try {
+    const mod = await (deps.importer ?? defaultImporter)()
+    const m = mod as { default?: SqliteCtor } & SqliteCtor
+    ctor = (m.default ?? m) as SqliteCtor
+    if (typeof ctor !== 'function') throw new Error('模块没有默认导出导出构造函数')
+  } catch (e) {
+    throw depError(e)
+  }
+  const rawBusy = cfg.options?.['busyTimeoutMs']
+  const busyMs = typeof rawBusy === 'number' && Number.isInteger(rawBusy) && rawBusy >= 1 && rawBusy <= 600_000
+    ? rawBusy
+    : DEFAULTS.busyTimeoutMs
+  // rw 打开先取写者锁（跨进程排他；ro 不需要 —— 读者不写）。
+  const releaseWriterLock = mode === 'rw' ? acquireWriterLock(cfg.path) : () => {}
+  let db: SqliteDatabase
+  let opened: SqliteDatabase | undefined
+  try {
+    opened = mode === 'ro'
+      ? new ctor(cfg.path, { readonly: true, fileMustExist: true, timeout: busyMs })
+      : new ctor(cfg.path, { timeout: busyMs })
+    // ⚠️ 打开时主动探测（2026-12-01，spec §4.2）：better-sqlite3 打开任意文件都不报错，
+    // 首次查询才抛 `file is not a database` —— 不探的话「不是 SQLite 库」会被拖到
+    // 某条命令的中途才暴露，且带原始英文报文。
+    opened.prepare('SELECT COUNT(*) AS n FROM sqlite_master').get()
+    db = opened
+  } catch (e) {
+    try { opened?.close() } catch { /* 清理期错误不掩盖 */ }
+    releaseWriterLock()
+    if (e instanceof Error && (e as { kind?: string }).kind !== undefined) throw e
+    // 构造阶段的原生绑定失败（NODE_MODULE_VERSION / 找不到 binding）走同一安装 hint。
+    if (/bindings|NODE_MODULE_VERSION|Could not locate/i.test(e instanceof Error ? e.message : '')) {
+      throw depError(e)
+    }
+    throw translate(e, cfg.path)
+  }
+
+  let closed = false
+  const als = new AsyncLocalStorage<symbol>()
+  /** 已开始执行的事务（回调进行中）。 */
+  let activeTx: symbol | undefined
+  /** 已进入队列、尚未开始执行的事务 —— 挡住「外部调用排在它后面、回调又在等它」的死锁。 */
+  let txPending: symbol | undefined
+  // 串行队列：事务回调里的 await 期间，别的调用方排在它后面；chain 自身永不 reject。
+  let chain: Promise<unknown> = Promise.resolve()
+  const runExclusive = <T>(fn: () => Promise<T>): Promise<T> => {
+    const p = chain.then(fn, fn)
+    chain = p.then(() => undefined, () => undefined)
+    return p
+  }
+  const assertNotClosed = (): void => {
+    if (closed) throw usage('数据库连接已关闭')
+  }
+  const ownsTx = (token: symbol): boolean => activeTx === token && als.getStore() === token
+  const txEndedError = (): Error => {
+    const err = new Error('该语句所属的事务已经结束（提交 / 回滚 / 拒绝）：它的结果与副作用都不可信，已拒绝。'
+      + '不要在事务回调里下发不 await 的语句，也不要把事务里的 Promise 存到事务外再 await')
+    ;(err as { kind?: string }).kind = 'internal'
+    ;(err as { hint?: string }).hint = 'await 事务回调里的每一次调用，并让同一个 Store 实例上的操作串行执行'
+    return err
+  }
+  const concurrentError = (): Error => {
+    const err = new Error('同一个 Store 实例上有事务未提交时，另一条异步链又发起了操作 —— 已拒绝。'
+      + 'Store 的并发契约是"同一实例上的操作必须串行 await"（见 src/store/sqlite.ts 文件头）')
+    ;(err as { kind?: string }).kind = 'internal'
+    ;(err as { hint?: string }).hint = '让同一个 Store 实例上的操作串行执行：不要用 Promise.all 并行调用 upsert/delete/transaction/query/count'
+    return err
+  }
+  /** 事务存活判据：驱动可能已擅自回滚（如触发器 RAISE(ROLLBACK)），令牌仍在但事务已没了。 */
+  const assertTxAlive = (): void => {
+    if (activeTx !== undefined && !db.inTransaction) throw txEndedError()
+  }
+  /** 所有 DB 操作的入口：关库判据 + 事务归属/在途判据 + 串行队列。 */
+  const withDb = <T>(fn: () => Promise<T> | T): Promise<T> => {
+    assertNotClosed()
+    // 事务已结束、但调用方仍带着旧令牌的异步上下文 → 迟到的续体，绝不能另开事务。
+    if (activeTx === undefined && als.getStore() !== undefined) throw txEndedError()
+    if (activeTx !== undefined) {
+      if (!ownsTx(activeTx)) throw concurrentError()
+      return Promise.resolve(fn())
+    }
+    // 事务已在队列里（尚未开始）：外部调用若排在它后面，而回调又 await 这个外部调用，
+    // 就是死锁 —— 直接拒绝（duckdb 侧同样以 internal 拒绝并发链）。
+    if (txPending !== undefined) throw concurrentError()
+    return runExclusive(async () => fn())
+  }
+
+  const assertTable = (name: string): TableDef => {
+    const t = tableByName(name)
+    if (!t) throw usage(`未知表：${name}`)
+    return t
+  }
+
+  const doExec = (sql: string, txControl = false): void => {
+    if (!txControl) assertTxAlive()
+    try { db.exec(sql) } catch (e) { translate(e, cfg.path) }
+  }
+
+  const doQuery = (sql: string, params: unknown[]): QueryResult => {
+    assertTxAlive()
+    let stmt: SqliteStatement
+    try { stmt = db.prepare(sql) } catch (e) { translate(e, cfg.path) }
+    // query() 只接受**只读语句**（D5）：`reader` 挡不住 `INSERT … RETURNING`（它有结果列，
+    // 但 readonly=false），所以判据是 `readonly`。
+    if (!stmt.readonly) {
+      throw usage('query() 只接受只读查询语句（SELECT / PRAGMA 等）：'
+        + '收到的是会写库或修改会话状态的语句')
+    }
+    const cols = dedupeColumns(stmt.columns().map((c) => c.name))
+    let raw: unknown[][]
+    try {
+      // ⚠️ 按位置取值（raw）而不是对象行：同名列（`SELECT 1 AS x, 2 AS x`）在对象形态
+      // 里会互相覆盖，而列元数据却有两个 —— 行与列对不上（Codex 评审 minor）。
+      raw = stmt.safeIntegers(true).raw(true).all(...params) as unknown[][]
+    } catch (e) { translate(e, cfg.path) }
+    return {
+      columns: cols,
+      rows: raw.map((vals) => Object.fromEntries(cols.map((c, i) => [c, toJsonSafe(vals[i])]))),
+    }
+  }
+
+  const doCount = (table: string): number => {
+    assertTable(table)
+    const r = doQuery(`SELECT COUNT(*) AS n FROM "${table}"`, [])
+    return Number(r.rows[0]?.['n'] ?? 0)
+  }
+
+  const doTables = (): string[] => {
+    const rows = doQuery("SELECT name FROM sqlite_master WHERE type = 'table'", []).rows
+    return rows
+      .map((x) => String(x['name']))
+      // SQLite 内建的 `sqlite_*`（如 ANALYZE 产生的 sqlite_stat1）不是用户表。
+      .filter((n) => !n.startsWith('sqlite_'))
+      .map((n) => tableByName(n)?.name ?? n)
+      .sort()
+  }
+
+  const doUpsert = (t: TableDef, rows: Record<string, unknown>[]): number => {
+    if (rows.length === 0) return 0
+    assertTxAlive()
+    const plan = planUpsert(t, rows)
+    // ⚠️ 绑定参数上限：SQLite ≥3.32 的默认上限是 32766，better-sqlite3 13.x 捆绑的
+    // 是 3.5x。取 30000 保守值（实施时以真驱动探针记录精确值，勿据此放大）。
+    const hardCap = Math.max(1, Math.floor(30_000 / plan.cols.length))
+    const rowsPerStmt = Math.max(1, Math.min(cfg.batchSize, hardCap))
+    const countDelta = plan.nonKey.length === 0
+    const before = countDelta ? doCount(t.name) : 0
+    let written = 0
+    for (let i = 0; i < plan.uniq.length; i += rowsPerStmt) {
+      const batch = plan.uniq.slice(i, i + rowsPerStmt).map((r) => coerceRowValues(t, r))
+      // 参数化语句走 prepare/run（SQL 形状来自 store/upsert.ts 的共享生成器）。
+      let stmt: SqliteStatement
+      try { stmt = db.prepare(upsertSql(t, plan, batch.length)) } catch (e) { translate(e, cfg.path) }
+      assertTxAlive()
+      try { stmt.run(...upsertParams(plan, batch)) } catch (e) { translate(e, cfg.path) }
+      written += batch.length
+    }
+    return countDelta ? Math.max(0, doCount(t.name) - before) : written
+  }
+
+  const doDelete = (table: string, where: string, params: unknown[]): number => {
+    const t = assertTable(table)
+    assertTxAlive()
+    let stmt: SqliteStatement
+    try { stmt = db.prepare(`DELETE FROM "${t.name}" WHERE ${where}`) } catch (e) { translate(e, cfg.path) }
+    try { return stmt.run(...params).changes } catch (e) { translate(e, cfg.path) }
+  }
+
+  /** 事务内写/读的投影（与 duckdb.ts 同形：不含 query/init/close）。 */
+  const makeTx = (token: symbol): WriteTx => {
+    const assertProjection = (): void => {
+      if (closed) throw usage('数据库连接已关闭')
+      if (!ownsTx(token)) throw txEndedError()
+      assertTxAlive()
+    }
+    return {
+      tables: async () => { assertProjection(); return doTables() },
+      count: async (name: string) => { assertProjection(); return doCount(name) },
+      upsert: async (name: string, rows: Record<string, unknown>[]) => {
+        assertProjection(); return doUpsert(assertTable(name), rows)
+      },
+      delete: async (name: string, where: string, params?: unknown[]) => {
+        assertProjection(); return doDelete(name, where, params ?? [])
+      },
+      transaction: async () => { assertProjection(); throw usage('不得嵌套事务') },
+    }
+  }
+
+  const transaction = async <T>(fn: (tx: WriteTx) => Promise<T>): Promise<T> => {
+    assertNotClosed()
+    if (activeTx !== undefined) {
+      if (als.getStore() === activeTx) throw usage('不得嵌套事务')
+      throw concurrentError()
+    }
+    // ⚠️ 在**入队之前**登记 pending（Codex 评审 major）：否则入队与开始执行之间，
+    // 外部调用会排到事务后面，而事务回调里 await 它 → 双向等待、死锁。
+    if (txPending !== undefined) throw concurrentError()
+    const token = Symbol('tx')
+    txPending = token
+    try {
+      return await runExclusive(async () => {
+        activeTx = token
+        try {
+          return await als.run(token, async () => {
+            doExec('BEGIN IMMEDIATE', true)
+            try {
+              const r = await fn(makeTx(token))
+              assertTxAlive()
+              doExec('COMMIT', true)
+              return r
+            } catch (e) {
+              try { if (db.inTransaction) doExec('ROLLBACK', true) } catch { /* 回滚失败不掩盖原错误 */ }
+              throw e
+            }
+          })
+        } finally {
+          activeTx = undefined
+        }
+      })
+    } finally {
+      txPending = undefined
+    }
+  }
+
+  // —— 他人库指纹（D7）：与 duckdb.ts 的 detectForeignStore 五类一一对应 ——
+  const sqliteObjectKinds = (): ObjectKind[] =>
+    objectKinds(mapSqliteKindRows(doQuery(SQLITE_OBJECT_KINDS_SQL, []).rows))
+  const schemaVersionColumns = (): string[] =>
+    doQuery(SQLITE_SV_COLUMNS_SQL, []).rows.map((r) => String(r['column_name']))
+  const readSchemaVersion = () => schemaVersionOf(doQuery(SCHEMA_VERSION_STAT_SQL, []).rows[0])
+
+  // 他人库判据与文案在 `store/foreign.ts`（唯一实现点，与 DuckDB 后端共用）；
+  // 本文件只负责把 SQLite 的目录数据映射成 StoreIdentity。
+  const readIdentity = (kinds: ObjectKind[]): StoreIdentity => {
+    const svKind = kinds.find((k) => sameObjectName(k.name, 'schema_version'))
+    if (svKind === undefined || !isBaseTable(svKind)) return { kinds }
+    const svColumns = schemaVersionColumns()
+    if (!svColumns.some((c) => sameObjectName(c, 'version'))) return { kinds, svColumns }
+    const sv = readSchemaVersion()
+    return { kinds, svColumns, svRowCount: sv.count, svMaxVersion: sv.value ?? undefined, svVersionType: sv.storageType }
+  }
+  const foreignStore = (): string | null => {
+    const kinds = sqliteObjectKinds()
+    const latest = MIGRATIONS.reduce((m, x) => Math.max(m, x.version), 0)
+    return foreignStoreMessage(readIdentity(kinds), cfg.path, latest)
+  }
+
+  const migrationExec = (): MigrationExec => Object.assign(
+    async (sql: string) => { doExec(sql) },
+    {
+      addColumnIfMissing: async (table: string, column: string, type: 'VARCHAR' | 'INTEGER') => {
+        // SQLite 的 `ALTER TABLE … ADD COLUMN` 没有 IF NOT EXISTS —— 先查列再补。
+        // 用 table_xinfo（含生成列/隐藏列）：生成列同名时不能再 ADD（duplicate column）。
+        const cols = doQuery('SELECT name FROM pragma_table_xinfo(?)', [table]).rows.map((r) => String(r['name']))
+        if (!cols.some((c) => sameObjectName(c, column))) {
+          doExec(`ALTER TABLE "${table}" ADD COLUMN "${column}" ${type}`)
+        }
+      },
+    },
+  )
+
+  const store: Store = {
+    async init(): Promise<void> {
+      if (mode === 'ro') throw usage('只读模式下不能初始化（需 rw 模式）')
+      // ⚠️ 身份探测单独取一次队列；迁移各自经 `store.transaction`（事务自己持队列）——
+      // 把整个 init 包进一次 withDb 会在里面再调用 transaction，外层持锁等内层、死锁。
+      const v = await withDb(() => {
+        const foreign = foreignStore()
+        if (foreign !== null) {
+          // 判据与文案来自 store/foreign.ts（已含路径），这里只补 kind/hint。
+          const err = new Error(foreign)
+          ;(err as { kind?: string }).kind = 'store_not_initialized'
+          ;(err as { hint?: string }).hint = NOT_CLI_CREATED_HINT
+          throw err
+        }
+        const hasSv = sqliteObjectKinds().some((k) => sameObjectName(k.name, 'schema_version'))
+        if (!hasSv) return 0
+        const sv = readSchemaVersion()
+        // 版本列不是整数（外来库混入文本）：manifest 指纹已在 foreignStore 判过，这里防御。
+        if (sv.storageType !== 'integer' && sv.storageType !== 'null') {
+          throw Object.assign(new Error(`目标数据库不是本 CLI 创建的（schema_version 的 version 列存储类型是 ${sv.storageType}）：${cfg.path}`),
+            { kind: 'store_not_initialized', hint: NOT_CLI_CREATED_HINT })
+        }
+        return Number(sv.value ?? 0)
+      })
+      for (const m of MIGRATIONS.filter((x) => x.version > v).sort((a, b) => a.version - b.version)) {
+        // 迁移走托管事务：失败 → 回滚且不推进版本 → 下次 init 重放（与 duckdb 同契约）。
+        await store.transaction(async () => {
+          // ⚠️ 持锁后再复核当前版本（Codex 评审 major）：两个进程都先读到 v9 时，
+          // 后拿到写锁的那个不能把已提交的 v10 再跑一遍（重复插版本号会失败）。
+          // 全新库还没有 schema_version（v1 迁移才建它）——先看表在不在再读版本。
+          const hasSv = sqliteObjectKinds().some((k) => sameObjectName(k.name, 'schema_version'))
+          if (hasSv) {
+            const cur = readSchemaVersion()
+            const curV = cur.storageType === 'integer' || cur.storageType === 'null' ? Number(cur.value ?? 0) : Number.NaN
+            if (Number.isFinite(curV) && curV >= m.version) return
+          }
+          await m.up(migrationExec())
+          doExec(`INSERT INTO schema_version (version) VALUES (${m.version})`)
+        })
+      }
+    },
+    async tables(): Promise<string[]> {
+      return withDb(() => doTables())
+    },
+    async count(table: string): Promise<number> {
+      return withDb(() => doCount(table))
+    },
+    async upsert(table: string, rows: Record<string, unknown>[]): Promise<number> {
+      const t = assertTable(table)
+      assertUpsertRows(t, rows)
+      return withDb(async () => {
+        if (activeTx !== undefined) return doUpsert(t, rows)
+        // 自动事务：整批原子（与 duckdb 同契约）。
+        doExec('BEGIN IMMEDIATE', true)
+        try {
+          const n = doUpsert(t, rows)
+          doExec('COMMIT', true)
+          return n
+        } catch (e) {
+          try { if (db.inTransaction) doExec('ROLLBACK', true) } catch { /* 回滚失败不掩盖原错误 */ }
+          throw e
+        }
+      })
+    },
+    async delete(table: string, where: string, params?: unknown[]): Promise<number> {
+      return withDb(async () => {
+        if (activeTx !== undefined) return doDelete(table, where, params ?? [])
+        doExec('BEGIN IMMEDIATE', true)
+        try {
+          const n = doDelete(table, where, params ?? [])
+          doExec('COMMIT', true)
+          return n
+        } catch (e) {
+          try { if (db.inTransaction) doExec('ROLLBACK', true) } catch { /* 回滚失败不掩盖原错误 */ }
+          throw e
+        }
+      })
+    },
+    transaction,
+    async query(sql: string, params?: unknown[]): Promise<QueryResult> {
+      return withDb(() => doQuery(sql, params ?? []))
+    },
+    async close(): Promise<void> {
+      if (closed) return
+      closed = true
+      try { db.close() } catch { /* 清理期错误不掩盖 */ }
+      try { als.disable() } catch { /* 老运行时不支持 disable：忽略 */ }
+      releaseWriterLock()
+    },
+  }
+  return store
+}

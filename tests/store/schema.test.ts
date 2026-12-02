@@ -147,6 +147,14 @@ describe('ddlFor —— 生成建表语句', () => {
   })
 })
 
+const execRec = (sink: string[]) => Object.assign(
+  async (sql: string) => { sink.push(sql) },
+  { addColumnIfMissing: async (table: string, column: string, type: string) => {
+      // DuckDB 方言的等价 SQL —— 本文件只断言迁移正文的语义序列。
+      sink.push(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${type}`)
+  } },
+)
+
 describe('MIGRATIONS —— 迁移', () => {
   it('版本号从 1 起严格递增、LATEST_VERSION 为最大值', () => {
     const vs = MIGRATIONS.map((m) => m.version).sort((a, b) => a - b)
@@ -159,7 +167,7 @@ describe('MIGRATIONS —— 迁移', () => {
   it('v1 迁移只建 v1 四张（v3 批次维度表不进 v1）', async () => {
     const ran: string[] = []
     const m1 = MIGRATIONS.find((m) => m.version === 1)!
-    await m1.up(async (sql) => { ran.push(sql) })
+    await m1.up(execRec(ran))
     expect(ran.length).toBe(4)
     for (const name of ['schema_version', 'sync_state', 'sync_gaps', 'tags']) {
       expect(ran.some((s) => s.includes(`"${name}"`)), `v1 缺 ${name}`).toBe(true)
@@ -170,7 +178,7 @@ describe('MIGRATIONS —— 迁移', () => {
   it('v3 迁移建出六张维度表（tags 已在 v1、不在 v3）', async () => {
     const ran: string[] = []
     const m3 = MIGRATIONS.find((m) => m.version === 3)!
-    await m3.up(async (sql) => { ran.push(sql) })
+    await m3.up(execRec(ran))
     expect(ran.length).toBe(6)
     for (const name of ['staff', 'staff_groups', 'staff_group_members',
       'ticket_categories', 'ticket_templates', 'ticket_template_fields']) {
@@ -181,7 +189,7 @@ describe('MIGRATIONS —— 迁移', () => {
   it('v9 迁移给 sync_state 补 resolved_range 两列（函数式 ALTER、幂等形态）', async () => {
     const ran: string[] = []
     const m9 = MIGRATIONS.find((m) => m.version === 9)!
-    await m9.up(async (sql) => { ran.push(sql) })
+    await m9.up(execRec(ran))
     expect(ran.length).toBe(2)
     expect(ran[0]).toMatch(/ALTER TABLE "sync_state" ADD COLUMN IF NOT EXISTS "resolved_range_start" VARCHAR/)
     expect(ran[1]).toMatch(/ALTER TABLE "sync_state" ADD COLUMN IF NOT EXISTS "resolved_range_end" VARCHAR/)
@@ -190,7 +198,7 @@ describe('MIGRATIONS —— 迁移', () => {
   it('v10 重建 sync_gaps：主键加 reason、历史 NULL reason 补成 unknown、按序 copy→drop→rename', async () => {
     const ran: string[] = []
     const m10 = MIGRATIONS.find((m) => m.version === 10)!
-    await m10.up(async (sql) => { ran.push(sql) })
+    await m10.up(execRec(ran))
     expect(ran[0]).toMatch(/CREATE TABLE "sync_gaps_v10"[\s\S]*"reason" VARCHAR NOT NULL/)
     expect(ran[1]).toMatch(/COALESCE\("reason", 'unknown'\)/)
     expect(ran[2]).toMatch(/DROP TABLE "sync_gaps"/)

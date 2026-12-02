@@ -114,7 +114,7 @@ export async function resolveCommand(argv: string[]): Promise<number> {
     db: parsed.values.get('--db'),
     profile: parsed.values.get('--profile'),
     backend: parsed.values.get('--backend'),
-  }, metadataTimeoutHint)
+  }, 'resolve', metadataTimeoutHint)
   if ('exit' in opened) return opened.exit
   const loc = storeLocationOf(opened.dbPath, opened.profileFlag)
 

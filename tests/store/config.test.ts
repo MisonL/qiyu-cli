@@ -359,3 +359,53 @@ describe('store 配置 —— 权限检查', () => {
     expect(r.configPath).toBe(join(home, '.config', 'qiyu', 'config.json'))
   })
 })
+
+describe('store 配置 —— C2-core：sqlite 后端与逐层覆盖（补 C1 §3.1 的交接）', () => {
+  it('三层逐级覆盖：flag > env > 配置文件（逐层单独断言）', () => {
+    // 配置文件层
+    writeCfg({ profiles: { default: { store: { backend: 'sqlite' } } } })
+    expect(resolveStoreConfig({ home }).config.backend).toBe('sqlite')
+    // env 覆盖文件
+    expect(resolveStoreConfig({ home, env: { QIYU_STORE_BACKEND: 'duckdb' } }).config.backend).toBe('duckdb')
+    // flag 覆盖 env
+    expect(resolveStoreConfig({
+      home, env: { QIYU_STORE_BACKEND: 'duckdb' }, flags: { backend: 'sqlite' },
+    }).config.backend).toBe('sqlite')
+  })
+
+  it('sqlite 后端未给 path → 默认路径 ~/.qiyu/sqlite/qiyu.sqlite', () => {
+    expect(resolveStoreConfig({ home, flags: { backend: 'sqlite' } }).config.path)
+      .toBe(join(home, '.qiyu', 'sqlite', 'qiyu.sqlite'))
+  })
+
+  it('backendFlag：只导出显式来源（--backend / QIYU_STORE_BACKEND），配置/默认派生不导出', () => {
+    // 配置派生的后端：不带 --backend 的恢复命令会重新解析同一份配置得到同一结果，
+    // 钉进 hint 反而会在配置变更后失真（与 storeArgsFor「只固化 env 派生」同口径）。
+    expect(resolveStoreConfig({ home }).backendFlag).toBeUndefined()
+    writeCfg({ profiles: { default: { store: { backend: 'sqlite' } } } })
+    expect(resolveStoreConfig({ home }).backendFlag).toBeUndefined()
+    expect(resolveStoreConfig({ home, flags: { backend: 'sqlite' } }).backendFlag).toBe('sqlite')
+    expect(resolveStoreConfig({ home, env: { QIYU_STORE_BACKEND: 'sqlite' } }).backendFlag).toBe('sqlite')
+  })
+
+  it('未知后端：文案列出全部合法取值并点名来源层', () => {
+    expect(() => resolveStoreConfig({ home, flags: { backend: 'postgres' } }))
+      .toThrow(/未知后端："postgres"（来自 --backend）。合法取值：duckdb、sqlite/)
+    expect(() => resolveStoreConfig({ home, env: { QIYU_STORE_BACKEND: 'mysql' } }))
+      .toThrow(/来自 QIYU_STORE_BACKEND/)
+  })
+
+  it('后端不按文件后缀推断：--db x.sqlite 仍是 duckdb 后端', () => {
+    const r = resolveStoreConfig({ home, flags: { db: join(home, 'x.sqlite') } })
+    expect(r.config.backend).toBe('duckdb')
+    expect(r.config.path).toBe(join(home, 'x.sqlite'))
+  })
+
+  it('options.busyTimeoutMs：sqlite 后端下非法值点名配置键，合法值透传', () => {
+    writeCfg({ profiles: { default: { store: { backend: 'sqlite', options: { busyTimeoutMs: 'fast' } } } } })
+    expect(() => resolveStoreConfig({ home }))
+      .toThrow(/profiles\.default\.store\.options\.busyTimeoutMs 必须是 1–600000 的整数/)
+    writeCfg({ profiles: { default: { store: { backend: 'sqlite', options: { busyTimeoutMs: 1200 } } } } })
+    expect(resolveStoreConfig({ home }).config.options).toMatchObject({ busyTimeoutMs: 1200 })
+  })
+})

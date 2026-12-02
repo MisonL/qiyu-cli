@@ -1984,7 +1984,10 @@ describe('duckdb —— 事务', () => {
     const bad: Array<{ version: number; count: number; sql: string }> = []
     for (const m of MIGRATIONS) {
       const sqls: string[] = []
-      await m.up(async (sql: string) => { sqls.push(sql); return undefined })
+      await m.up(Object.assign(async (sql: string) => { sqls.push(sql); return undefined },
+        { addColumnIfMissing: async (table: string, column: string, type: string) => {
+            sqls.push(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${type}`)
+        } }))
       for (const sql of sqls) {
         const ex = await c.extractStatements(sql)
         if (ex.count !== 1) bad.push({ version: m.version, count: ex.count, sql: sql.slice(0, 80) })

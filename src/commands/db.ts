@@ -19,6 +19,7 @@
 //     到不了该分支），唯一口径见 `missingTableCauses()`。
 import { resolveStoreConfig, currentStoreEnv } from '../store/config.js'
 import { openSandbox, withTimeoutHint } from '../query/sandbox.js'
+import { assertReadPathBackend, type ReadPathPurpose } from '../store/capabilities.js'
 import type { SandboxSession } from '../query/sandbox.js'
 import { timeShapeClauses } from '../query/time-shape.js'
 import {
@@ -206,6 +207,7 @@ function dirtyTimeWarning(
  */
 export async function openGuardedSession(
   flags: StoreFlags,
+  purpose: ReadPathPurpose,
   probeTimeoutHint?: (loc: StoreLocation) => string,
 ): Promise<{ session: SandboxSession; dbPath: string; profileFlag?: string } | { exit: number }> {
   let config: StoreConfig
@@ -221,6 +223,13 @@ export async function openGuardedSession(
     // ⚠️ failFromTagged（不是 usageFail）：配置层会抛带 `kind: config_insecure` 的错误
     // （含凭证且权限过宽 —— 退出码 1、只能由人 chmod）。包成 usageFail 会把它降级成
     // 「改参数重来」退出码 2 并丢掉 hint，与 auth/api 那条路径的说法相反。
+    return { exit: failFromTagged(e) }
+  }
+
+  // C2-core 能力闸门（唯一实现点）：SQLite 后端上读路径在**触库前**拒绝（不 stat、不打开）。
+  try {
+    assertReadPathBackend(config, purpose)
+  } catch (e) {
     return { exit: failFromTagged(e) }
   }
 
@@ -284,7 +293,7 @@ async function dbTables(argv: string[]): Promise<number> {
   try { flags = parseStoreFlags(argv) } catch (e) { return usageFail(sanitizeControlChars((e as Error).message)) }
   if (flags.rest.length > 0) return usageFail(`未知参数：${describeArgs(flags.rest)}`)
 
-  const opened = await openGuardedSession(flags, metadataTimeoutHint)
+  const opened = await openGuardedSession(flags, 'db', metadataTimeoutHint)
   if ('exit' in opened) return opened.exit
   // 超时 hint 换成元数据命令的说法（本命令没有可调过滤参数，query 那句对它是死路）。
   const session = withTimeoutHint(opened.session,
@@ -444,7 +453,7 @@ async function dbDescribe(argv: string[]): Promise<number> {
         : '用 `' + dbTablesCommand(storeLocationFromFlags(flags)) + '` 查看可用表')
   }
 
-  const opened = await openGuardedSession(flags, metadataTimeoutHint)
+  const opened = await openGuardedSession(flags, 'db', metadataTimeoutHint)
   if ('exit' in opened) return opened.exit
   // 超时 hint 换成元数据命令的说法（本命令没有可调过滤参数，query 那句对它是死路）。
   const session = withTimeoutHint(opened.session,

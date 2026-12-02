@@ -106,7 +106,7 @@ const USAGE = `用法：qiyu <子命令> [参数]
                            调用接口；危险接口必须加 --yes
   api schema <id>         查看接口的请求参数表与响应形状
   store init [--db <path>] [--profile <name>] [--backend <name>]
-                           初始化本地数据库（DuckDB）
+                           初始化本地数据库（默认 duckdb，可用 --backend sqlite）
   store status [--db <path>] [--profile <name>] [--backend <name>]
                            查看数据库状态与各表行数
   sync tasks               列出全部同步任务与不支持的实时快照数据集

@@ -900,7 +900,7 @@ export async function queryCommand(argv: string[], deps: QueryDeps = {}): Promis
   //（CodeRabbit 2026-11-05 第六轮 minor）。
   const opened = await openGuardedSession({
     db: flags.db, profile: flags.profile, backend: flags.backend,
-  })
+  }, 'query')
   if ('exit' in opened) return opened.exit
   const session = opened.session
   // 已解析的存储定位：--sql 通道与错误出口的诊断 hint 都指回它（#45 边界 ②）。
@@ -934,7 +934,7 @@ export async function queryCommand(argv: string[], deps: QueryDeps = {}): Promis
             // 同名 view：`store init` 不会重建它（迁移已跳过），但**换新路径重建库 + sync run**
               // 能；这段渲染与 `sync verify` 的 not_base_table detail 同口径（占位符带替换契约）。
             ? '本地同名对象不是基表（view 等），本命令未执行它。若本 CLI 的表已被同名 view 取代：'
-              + '先备份旧库文件，再把 --db 换成新的 .duckdb 路径跑 '
+              + '先备份旧库文件，再把 --db 换成新的数据库文件路径跑 '
               + storeInitCommand('<新路径>', opened.profileFlag) + ' 建库、'
               + syncRunCommand('<新路径>', opened.profileFlag) + ' 重新拉取（把 <新路径> 整段替换成新路径，'
               + '不要指回出问题的文件）；用 `' + dbTablesCommand(openedLoc) + '` 可确认该名字实际是什么对象'

@@ -306,7 +306,7 @@ async function statsFields(argv: string[]): Promise<number> {
 
   const opened = await openGuardedSession({
     db: flags.db, profile: flags.profile, backend: flags.backend,
-  }, metadataTimeoutHint)
+  }, 'stats', metadataTimeoutHint)
   if ('exit' in opened) return opened.exit
   // 超时 hint 换成元数据命令的说法（本命令没有可调过滤参数，query 那句对它是死路）。
   const session = withTimeoutHint(opened.session,
@@ -327,7 +327,7 @@ async function statsFields(argv: string[]): Promise<number> {
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
         message: `数据库中同名对象不是基表：${table}（view 等，本命令未执行它）`,
         hint: '本地同名对象不是基表（view 等），本命令未执行它。若本 CLI 的表已被同名 view 取代：'
-          + '先备份旧库文件，再把 --db 换成新的 .duckdb 路径跑 '
+          + '先备份旧库文件，再把 --db 换成新的数据库文件路径跑 '
           + storeInitCommand('<新路径>', opened.profileFlag) + ' 建库、'
           + syncRunCommand('<新路径>', opened.profileFlag) + ' 重新拉取（把 <新路径> 整段替换成新路径，'
           + '不要指回出问题的文件）',

@@ -161,11 +161,16 @@ export function describeArgs(args: readonly string[]): string {
  * cmd.exe 不识别单引号、`&` 在引号外仍会切命令，**不要把 win32 的 hint 原样粘进
  * cmd.exe**。这两个边界都如实记录，不假装一种引号能通吃所有 shell。
  */
-export function storeInitCommand(path: string, profileFlag?: string): string {
+export function storeInitCommand(path: string, profileFlag?: string, backendFlag?: string): string {
   // 档名随路径一起带出（口径同 syncRunCommand）：store init 也要落
   // profiles.<name>.robots / store.options，重建出的库才是同一组数据。
   return `qiyu store init --db ${shellArg(path)}`
     + (profileFlag === undefined ? '' : ` --profile ${shellArg(profileFlag)}`)
+    // ⚠️ 后端同样必须回显（Codex 2026-12-01 评审 major）：`--backend sqlite` 建的库，
+    // 恢复命令省略后端会在配置默认（duckdb）上建出**错误格式**的新库。只接显式来源
+    // （`resolveStoreConfig().backendFlag`）—— 配置派生的后端由恢复命令重新解析同一份
+    // 配置得到，钉进 hint 反而会在配置变更后失真。
+    + (backendFlag === undefined ? '' : ` --backend ${shellArg(backendFlag)}`)
 }
 
 /**
@@ -175,9 +180,11 @@ export function storeInitCommand(path: string, profileFlag?: string): string {
  * `--profile default` 会触发「点名档必须存在」守卫，在 profiles 非空且无 default 档时
  * 反而让恢复命令失败。
  */
-export function syncRunCommand(path: string, profileFlag?: string): string {
+export function syncRunCommand(path: string, profileFlag?: string, backendFlag?: string): string {
   return `qiyu sync run --db ${shellArg(path)}`
     + (profileFlag === undefined ? '' : ` --profile ${shellArg(profileFlag)}`)
+    // 后端与 storeInitCommand 同一条规则：不回显显式 `--backend` 会落到配置默认后端上。
+    + (backendFlag === undefined ? '' : ` --backend ${shellArg(backendFlag)}`)
 }
 
 /**

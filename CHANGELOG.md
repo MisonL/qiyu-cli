@@ -5,6 +5,35 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 功能
+
+- **SQLite 写后端（C2-core）**：`--backend sqlite` / `QIYU_STORE_BACKEND=sqlite` /
+  配置文件 `store.backend: "sqlite"` 三来源生效；`store init/status` 与 `sync` 全族
+  在该后端上工作，语义与 DuckDB 后端一致（`tests/store/backend-parity.test.ts` 钉住
+  upsert 收敛/事务原子/迁移/身份指纹）。
+  - 实现 `src/store/sqlite.ts`（`better-sqlite3` 13.2.0，optionalDependency 惰性加载，
+    与 DuckDB 同模式）；**不引入 Kysely**（`Store` 契约是原生 SQL，无消费点）。
+  - 身份指纹抽成 `src/store/foreign.ts`（两后端共用同一判据与文案）；
+    upsert 行规划抽成 `src/store/upsert.ts`；命令层目录查询收敛到 `src/store/catalog.ts`；
+    迁移改用语义原语 `MigrationExec.addColumnIfMissing`（SQLite 无 `ADD COLUMN IF NOT EXISTS`）。
+  - 锁语义如实记录：SQLite 读者不阻塞写者（`readOnlyRetryMs` 在该后端不生效）；
+    写者撞锁由 `store.options.busyTimeoutMs`（1–600000，默认 5000）约束，
+    超时 → `store_locked`；不启用 WAL（伴生文件会破坏单文件路径契约）。
+  - 默认路径按后端分叉：`~/.qiyu/sqlite/qiyu.sqlite`；后端不按文件后缀推断。
+- **读路径能力闸门**：`src/store/capabilities.ts`（唯一实现点，挂在 `openGuardedSession`
+  开头）——`query` / `db tables` / `db describe` / `stats fields` / `resolve` 与 ticket 的
+  名字解析在 sqlite 后端上**触库前**拒绝（`kind: usage`，退出码 2，hint 给出
+  `--backend duckdb` 或「改用数字 id」）；ticket 纯数字 id 调用不受影响（不查本地库）。
+- **文案中性化**：写路径 hint 不再写死「.duckdb 路径」；`store` 图例的 `backend`
+  释义改为「duckdb 或 sqlite，读路径仅 duckdb」。
+
+### 文档
+
+- skill 契约版本 4 → 5：`errors.md` 的 `store_locked` 释义补 SQLite 语义
+  （只在写者撞写者时出现）。
+
 ## [0.2.5] - 2026-12-01
 
 > 2026-12-01 发布：tag `v0.2.5`（指向 main `b31d550`，签名验证通过）+

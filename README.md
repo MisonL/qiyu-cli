@@ -160,6 +160,17 @@ shell 历史与 `ps` 输出里）。它把配置写到 `~/.config/qiyu/config.js
 - 顶层只认 `defaultProfile` 与 `profiles`；profile 内只认 `store`/`credentials`/`robots`；
   `store` 内只认上面那五个键。**没有 `store` 这一层之外的简写** —— 例如
   `knowledgeRobotIds` 必须在 `profiles.<name>.store.options` 里，放到 `profiles.<name>` 下会被拒绝。
+- **存储后端**：`profiles.<name>.store.backend`（或 `--backend` / `QIYU_STORE_BACKEND`）取
+  `duckdb`（默认）或 `sqlite`。sqlite 后端把同一个 `Store` 契约落到一个 SQLite 文件上（默认
+  `~/.qiyu/sqlite/qiyu.sqlite`，`--db` / `profiles.<name>.store.path` 照常可覆盖；后端
+  **不按文件后缀推断**，只认这三层配置）。
+  ⚠️ `sqlite` 目前只覆盖**写路径**（`store init` / `store status` / `sync` 全族）；
+  只读查询族（`query` / `db tables` / `db describe` / `stats fields` / `resolve`，以及
+  `qiyu ticket` 的名字参数）在 sqlite 后端上会在触库前以 `kind: usage` 拒绝（退出码 2，
+  hint 给出 `--backend duckdb` 或「改用数字 id」的出路）——读路径沙箱的 SQLite 等效实现
+  是 C2-read，尚未交付。`profiles.<name>.store.options` 里的内层键 `busyTimeoutMs`（1–600000，默认 5000）只约束
+  sqlite 写者等锁上限；SQLite 的读者不阻塞写者，`readOnlyRetryMs` 在该后端不生效。
+
 - ⚠️ `profiles.<name>.store.options` 的内层键**不做未知键校验**（内容由消费方解释）：在它里面把
   `knowledgeRobotIds` 拼成 `knowledgeRobotId` 不会被拒绝，只会静默不生效。改这一块时请对照
   上面的示例逐字核对。
@@ -268,7 +279,7 @@ qiyu api call <id> [--body <JSON>] [--yes] [--no-validate] [--strict]
                                      调用接口
 qiyu api schema <id>                 查看接口参数表与响应形状
 qiyu store init [--db <path>] [--profile <name>] [--backend <name>]
-                                     初始化本地数据库（DuckDB）
+                                     初始化本地数据库（默认 duckdb，可用 --backend sqlite）
 qiyu store status [--db <path>] [--profile <name>] [--backend <name>]
                                      查看数据库状态与各表行数
 qiyu sync tasks                      列出全部同步任务（含敏感列清单）与不支持的数据集

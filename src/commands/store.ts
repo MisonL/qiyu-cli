@@ -3,6 +3,7 @@ import { lstatSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { resolveStoreConfig, currentStoreEnv } from '../store/config.js'
 import { openStore } from '../store/index.js'
+import { queryObjectKinds, querySchemaVersionColumns } from '../store/catalog.js'
 import {
   ok, fail, usageFail, failFromTagged, sanitizeControlChars, setPretty,
   storeInitCommand, syncRunCommand, describeArgs,
@@ -10,8 +11,8 @@ import {
 import { classifyOpenFailure, openFailureHint } from '../store/retry.js'
 import { DB_PATH_HELP, parseStoreFlags } from './store-flags.js'
 import {
-  SCHEMA_VERSION_COLUMNS_SQL, statGuard, schemaVersionMissing, nonRegularFileHint, undeclaredTables,
-  storeTablesWarnings, OBJECT_KINDS_SQL, nonBaseTables, nonBaseTablesWarning, sameObjectName,
+  statGuard, schemaVersionMissing, nonRegularFileHint, undeclaredTables,
+  storeTablesWarnings, nonBaseTables, nonBaseTablesWarning, sameObjectName,
 } from './store-precheck.js'
 import { TABLES, tableByName } from '../store/schema.js'
 import { storeFieldNotes } from './store-notes.js'
@@ -42,7 +43,7 @@ const USAGE = `用法：qiyu store <子命令> [参数]
 
 子命令：
   store init [--db <path>] [--profile <name>] [--backend <name>]
-                           初始化本地数据库（DuckDB）
+                           初始化本地数据库（默认 duckdb，可用 --backend sqlite）
   store status [--db <path>] [--profile <name>] [--backend <name>]
                            查看数据库状态与各表行数
 
@@ -51,7 +52,10 @@ const USAGE = `用法：qiyu store <子命令> [参数]
 ${DB_PATH_HELP}
 `
 
-export function thrownToExit(e: unknown, profileFlag?: string): number {
+// `backendFlag`：本次**显式来源**的后端（`resolveStoreConfig().backendFlag`）—— 透传给
+// 恢复命令 hint，否则 `--backend sqlite` 的会话会收到一条按 duckdb 建库的恢复命令
+// （Codex 2026-12-01 评审 major）。
+export function thrownToExit(e: unknown, profileFlag?: string, backendFlag?: string): number {
   const err = e as { kind?: string; message?: string; hint?: string; retryable?: boolean }
   // usage 类错误（store 层预检抛出，如未知列/缺列/连接已关闭）：归 usageFail 双通道、
   // 退出码 2 —— 这是用法错误不是环境故障（M1 修：此前被下方排除条件挡住后落 internal）。
@@ -90,13 +94,43 @@ export function thrownToExit(e: unknown, profileFlag?: string): number {
   return fail({ code: 'internal', kind: 'internal', retryable: false,
     message: `存储操作失败（底层：${msg}）`, hint: '数据库执行期错误（重跑同一条命令不会改变结果）。'
       + '请先用 --db 指向另一个库验证是否是该库的问题；若只有该库失败，请先备份该文件，再用 '
-      + storeInitCommand('<新路径>', profileFlag) + ' 重建（把 <新路径> 整段替换成新的 .duckdb 文件路径，'
+      + storeInitCommand('<新路径>', profileFlag, backendFlag) + ' 重建（把 <新路径> 整段替换成新的数据库文件路径，'
       + '不要指回出问题的文件 —— 本地库只是缓存），之后带同一个 --db 跑 '
-      + syncRunCommand('<新路径>', profileFlag) + ' 可重新拉取' })
+      + syncRunCommand('<新路径>', profileFlag, backendFlag) + ' 可重新拉取' })
     // ⚠️ `profileFlag` 必须随 hint 带出（CodeRabbit 2026-11-09 minor）：`sync run` 从**解析出的
     // 档**读 `store.options.knowledgeRobotIds` 与 `profiles.<name>.robots`（robotId 注入面），
     // 只给 `--db` 的恢复命令会用错 robot 集合且不报错（真库实测：带 `--profile alpha` 解析出
     // [1000001]、不带则为空）。调用点见本文件 storeCommand 两处与 sync.ts 的 openRo。
+}
+
+/**
+ * `schema_version` 的读数 → 输出用数字（init / status 共用，**唯一实现点**）。
+ *
+ * ⚠️ `MAX(version)` 的返回类型随库的内容而变（Codex 2026-12-01 评审 major）：
+ * DuckDB 正常是 number；SQLite 在安全范围外给十进制字符串、经过层给的可能是 bigint；
+ * 外部或损坏的库里 version 列还可能装着任意文本。直接 `Number()` 对文本得 NaN，
+ * `JSON.stringify(NaN)` 又把 NaN 写成 `null` —— 输出里「版本未知」被伪装成「没有值」，
+ * Agent 无从察觉。非整数一律按 0 输出，并给出 warning 点名**真实读数**（不静默）。
+ * `null`/`undefined`（空表 + COALESCE）按 0 处理，不是异常。
+ */
+function schemaVersionNumber(raw: unknown): { value: number; warning?: string } {
+  if (raw === null || raw === undefined) return { value: 0 }
+  const text = typeof raw === 'bigint' ? raw.toString()
+    : typeof raw === 'number' ? String(raw)
+      : typeof raw === 'string' ? raw.trim() : ''
+  if (/^-?\d+$/.test(text)) {
+    const n = Number(text)
+    // ⚠️ 安全范围外（SQLite 的大整数串、DuckDB 的 HUGEINT）同样不能 Number —— 会丢精度，
+    // 输出了一个与库里不同的版本号，比 null 更糟（看似可信的假值）。
+    if (Number.isSafeInteger(n)) return { value: n }
+  }
+  const shown = typeof raw === 'bigint' ? raw.toString()
+    : typeof raw === 'string' ? JSON.stringify(raw) : String(raw)
+  return {
+    value: 0,
+    warning: `schema_version 的内容不是安全范围内的整数（读到 ${shown}）—— 该库可能不是本 CLI`
+      + '创建的或已损坏；schema_version 字段按 0 输出，请勿据此判断版本',
+  }
 }
 
 export async function storeCommand(argv: string[]): Promise<number> {
@@ -163,7 +197,7 @@ export async function storeCommand(argv: string[]): Promise<number> {
     // 「改参数重来」退出码 2 并丢掉 hint，与 auth/api 那条路径的说法相反。
   } catch (e) { return failFromTagged(e) }
 
-  const { config, configPath, configExists, profileFlag } = resolved
+  const { config, configPath, configExists, profileFlag, backendFlag } = resolved
 
   if (sub === 'init') {
     // 文件前置检查（spec §7.1 步骤 2；验收 41）
@@ -223,7 +257,7 @@ export async function storeCommand(argv: string[]): Promise<number> {
     let store
     try {
       store = await openStore(config, 'rw')
-    } catch (e) { return thrownToExit(e, profileFlag) }
+    } catch (e) { return thrownToExit(e, profileFlag, backendFlag) }
     try {
       await store.init()
       // ⚠️ 与 `store status` 同口径（2026-11-01）：`store.tables()` 给的是**全库**清单
@@ -237,20 +271,22 @@ export async function storeCommand(argv: string[]): Promise<number> {
       // 列进自己的 tables 清单（实测），而 `store status` / `db tables` 已是「只数基表 +
       // 非基表进 warnings」。三处清单同口径，README 的「两边数量应当一致」才成立。
       // 同样按声明名归位（DuckDB 标识符大小写不敏感：`"TAGS"` view 就是 `tags` 这个名字）。
-      const nonBase = nonBaseTables((await store.query(OBJECT_KINDS_SQL)).rows)
+      const nonBase = nonBaseTables(await queryObjectKinds(store, config.backend))
         .map((n) => tableByName(n)?.name ?? n)
+      const svOut = schemaVersionNumber(sv.rows[0]?.v)
       const warnings = [
         ...(storeTablesWarnings(all, config.path, profileFlag) ?? []),
         ...(nonBaseTablesWarning(nonBase) ?? []),
+        ...(svOut.warning !== undefined ? [svOut.warning] : []),
       ]
       return ok({ path: config.path, backend: config.backend, config_path: configPath,
         config_exists: configExists,
-        schema_version: Number(sv.rows[0]?.v ?? 0),
+        schema_version: svOut.value,
         tables: all.filter((n) => declaredNames.some((d) => sameObjectName(d, n)) && !nonBase.includes(n)) },
       warnings.length === 0
         ? { field_notes: storeFieldNotes() }
         : { field_notes: storeFieldNotes(), warnings })
-    } catch (e) { return thrownToExit(e, profileFlag) } finally { await store.close() }
+    } catch (e) { return thrownToExit(e, profileFlag, backendFlag) } finally { await store.close() }
   }
 
   // status
@@ -262,19 +298,19 @@ export async function storeCommand(argv: string[]): Promise<number> {
   // `qiyu sync run`（设计稿 §9.5 的「D 交付后改指 sync run」不再采纳）——「初始化存储」
   // 的最小命令是 store init，且 sync status/verify 是只读命令，指它们跑一次写操作并非必要。
   // 同步侧（sync status/verify/install、sync run 的 storeInitFail）与 C1 同口径。
-  const guarded = statGuard(config.path)
+  const guarded = statGuard(config.path, backendFlag)
   if (guarded !== null) return guarded
   let store
-  try { store = await openStore(config, 'ro') } catch (e) { return thrownToExit(e, profileFlag) }
+  try { store = await openStore(config, 'ro') } catch (e) { return thrownToExit(e, profileFlag, backendFlag) }
   try {
     const names = await store.tables()
     // ⚠️ 成因分形（他人库不引导向 init）在共享实现里，口径与 db/sync 逐字一致。
     // ⚠️ 表名不是身份证明（2026-11-07 审查实测）：他人工具的 schema_version 无 version 列时，
     // 旧判据放行，下面的 MAX(version) 抛 Binder Error 落 internal「备份重建」—— 假归因。
     const versionColumns = names.some((n) => sameObjectName('schema_version', n))
-      ? (await store.query(SCHEMA_VERSION_COLUMNS_SQL)).rows.map((r) => String(r.column_name))
+      ? await querySchemaVersionColumns(store, config.backend)
       : undefined
-    const missing = schemaVersionMissing(config.path, names, versionColumns)
+    const missing = schemaVersionMissing(config.path, names, versionColumns, backendFlag)
     if (missing !== null) return fail(missing)
     const tables: Array<{ name: string; rows: number }> = []
     // ⚠️ 只能对**声明表**（`TABLES`）做 COUNT（2026-11-01 实测修）：`store.count()` 内部
@@ -291,7 +327,7 @@ export async function storeCommand(argv: string[]): Promise<number> {
     // 进 warnings、不进 tables。
     // ⚠️ 比对大小写不敏感（Codex PR#76 实测）：一条 `"TICKETS"` view 会被 `"tickets"` 解析
     // 到并被执行，而元数据里的名字保留原样 —— `Set.has()` 精确比会漏掉它。
-    const nonBase = nonBaseTables((await store.query(OBJECT_KINDS_SQL)).rows)
+    const nonBase = nonBaseTables(await queryObjectKinds(store, config.backend))
     for (const n of names) {
       if (undeclared.has(n) || nonBase.some((x) => sameObjectName(n, x))) continue
       // ⚠️ 基表的 COUNT 失败**不**降级成警告（Codex PR#74 第三轮 P1）：view 已在上面按类型
@@ -310,14 +346,19 @@ export async function storeCommand(argv: string[]): Promise<number> {
     // 此前这里只算「库中有而声明无」，声明表被删时 tables 少了几张却零 warnings ——
     // 同一库上 `db tables` 会警告、`store status` 报 ok 且干净，README 又教 Agent
     // 「数量不等时先读 warnings」，于是 Agent 读到空 warnings 反而确认了「没事」。
+    const svOut = schemaVersionNumber(sv.rows[0]?.v)
     const warnings = storeTablesWarnings(names, config.path, profileFlag)
-    const allWarnings = [...(warnings ?? []), ...(nonBaseTablesWarning(nonBase) ?? [])]
+    const allWarnings = [
+      ...(warnings ?? []),
+      ...(nonBaseTablesWarning(nonBase) ?? []),
+      ...(svOut.warning !== undefined ? [svOut.warning] : []),
+    ]
     return ok({ path: config.path, backend: config.backend, config_path: configPath,
       config_exists: configExists,
-      schema_version: Number(sv.rows[0]?.v ?? 0), tables },
+      schema_version: svOut.value, tables },
     allWarnings.length === 0
       ? { field_notes: storeFieldNotes() }
       : { field_notes: storeFieldNotes(), warnings: allWarnings })
-  } catch (e) { return thrownToExit(e, profileFlag) } finally { await store.close() }
+  } catch (e) { return thrownToExit(e, profileFlag, backendFlag) } finally { await store.close() }
 }
 
