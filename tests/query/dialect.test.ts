@@ -48,19 +48,19 @@ describe('dialectFor · DuckDB 输出与改造前逐字一致', () => {
 describe('dialectFor · SQLite 输出形态', () => {
   it('时间键与形态判据使用子进程注册的函数', () => {
     expect(sqlite.timeKey('"c"', 'epoch-ms')).toBe('qiyu_try_int("c")')
-    expect(sqlite.timeKey('"c"', 'iso-day')).toBe('julianday("c")')
-    expect(sqlite.instantParam('?')).toBe('julianday(?)')
+    expect(sqlite.timeKey('"c"', 'iso-day')).toBe('qiyu_julianday("c")')
+    expect(sqlite.instantParam('?')).toBe('qiyu_julianday(?)')
     expect(sqlite.shapePredicates('epoch-ms', '"c"')).toEqual([
       'qiyu_try_int("c") > 100000000000',
       `qiyu_try_int("c") <= ${MAX_SHANGHAI_SAFE_MS}`,
     ])
-    expect(sqlite.shapePredicates('iso-day', '"c"')[1]).toBe('julianday("c") IS NOT NULL')
+    expect(sqlite.shapePredicates('iso-day', '"c"')[1]).toBe('qiyu_julianday("c") IS NOT NULL')
   })
 
   it('区间极值用一次 CTE + 标量子查询（参数只出现一次）', () => {
     const sql = sqlite.coverageSql('"t"', '"c"', 'iso-day', ' WHERE q')
     expect(sql).toContain('WITH qiyu_rows AS (SELECT "c" AS qiyu_col FROM "t" WHERE q)')
-    expect(sql).toContain("COUNT(DISTINCT date(qiyu_col, '+8 hours')) AS days")
+    expect(sql).toContain('COUNT(DISTINCT qiyu_shanghai_date(qiyu_col)) AS days')
     expect(sql.match(/ WHERE q/g)).toHaveLength(1)
   })
 

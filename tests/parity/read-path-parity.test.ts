@@ -2,7 +2,8 @@
 // 跑同一批读命令，输出必须逐字段相等（后端专属的图例差异除外）。
 //
 // 夹具刻意覆盖：两种 ISO 写法、`+08:00`、脏时间值、`-1` 哨兵、JSON 文本数字、JSON null、
-// 坏 JSON、空键、PII 列（脱敏两通道）。不触网：所有命令只读本地库。
+// 坏 JSON、空键、PII 列（脱敏两通道）、非法日历日 `2026-02-30`（SQLite 原生会滚动成
+// 3 月 2 日，严格比较键必须与 DuckDB 一样判脏）。不触网：所有命令只读本地库。
 import { describe, expect, vi, beforeEach, afterEach } from 'vitest'
 import { it, captureSinks } from '../helpers/capture.js'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -44,6 +45,7 @@ const DAILY: Array<{ d: string | null; payload: string | null }> = [
     payload: JSON.stringify({ msgCount: 20, sentinel: -1, nested: { a: 1 } }),
   },
   { d: 'not-a-date', payload: JSON.stringify({ msgCount: 5 }) },
+  { d: '2026-02-30T16:00:00.000Z', payload: JSON.stringify({ msgCount: 3 }) },
   { d: '2026-10-15T16:00:00.000Z', payload: 'not-json' },
   { d: '2026-10-16T16:00:00.000Z', payload: JSON.stringify({ '': 1 }) },
 ]

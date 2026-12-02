@@ -14,7 +14,7 @@ import { describe, it, expect } from 'vitest'
 import {
   isInterrupt, isLayer2Blocked, isExtensionAutoloadBlocked, withoutSqlEcho,
   duckDbSaysMissingName, isBinderOrCatalogError, isOutOfMemory, isParserError,
-  stripOomSolutions,
+  stripOomSolutions, sqliteSaysMissingName, isSqliteSyntaxError,
 } from '../../src/query/native-error.js'
 
 describe('withoutSqlEcho —— 剥掉 DuckDB 的 SQL 回显', () => {
@@ -264,5 +264,33 @@ describe('duckDbSaysMissingName —— 模式也必须锚在那句话的开头�
   it('包装容忍仍生效（`Failed to extract statements: ` 前缀不破坏锚定）', () => {
     expect(duckDbSaysMissingName('Failed to extract statements: Catalog Error: Table with name x does not exist',
       TABLE)?.[1]).toBe('x')
+  })
+})
+
+describe('sqliteSaysMissingName —— SQLite 的「表/列不存在」判据', () => {
+  it('还原带引号的名字与建议句后缀（2026-12-02 实测报文）', () => {
+    expect(sqliteSaysMissingName('no such table: sessons')).toEqual({ kind: 'table', name: 'sessons' })
+    expect(sqliteSaysMissingName('no such column: paylod')).toEqual({ kind: 'column', name: 'paylod' })
+    expect(sqliteSaysMissingName(
+      'no such column: "paylod" - should this be a string literal in single-quotes?',
+    )).toEqual({ kind: 'column', name: 'paylod' })
+  })
+
+  it('名字本身含 " - " 时不得被截断（CodeRabbit 2026-12-02）', () => {
+    expect(sqliteSaysMissingName('no such table: x - y')).toEqual({ kind: 'table', name: 'x - y' })
+    expect(sqliteSaysMissingName('no such table: report - archive')).toEqual({ kind: 'table', name: 'report - archive' })
+  })
+
+  it('只剥那一句建议，其他文本保留；不锚开头的报文不命中', () => {
+    expect(sqliteSaysMissingName('no such table: a - should this be a string literal in single-quotes?'))
+      .toEqual({ kind: 'table', name: 'a' })
+    expect(sqliteSaysMissingName('x no such table: a')).toBeNull()
+    expect(sqliteSaysMissingName('near "SELEC": syntax error')).toBeNull()
+  })
+
+  it('isSqliteSyntaxError 锚开头', () => {
+    expect(isSqliteSyntaxError('near "SELEC": syntax error')).toBe(true)
+    expect(isSqliteSyntaxError('incomplete input')).toBe(true)
+    expect(isSqliteSyntaxError('Conversion Error: near "SELEC": syntax error')).toBe(false)
   })
 })

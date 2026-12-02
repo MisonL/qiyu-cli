@@ -5,13 +5,20 @@
 // 不能散落到调用点（接第三个后端时必漂移），所以集中在这里：
 //
 //   · 时间形态谓词（原 `query/time-shape.ts` 的**唯一事实源**，整体迁入）：
-//     DuckDB `TRY_CAST`/`regexp_matches`，SQLite `qiyu_try_int`/`julianday`/`regexp_matches`
-//     （后三个是读子进程里注册的函数，语义见 sqlite-read-child.mjs）。
-//   · 时间比较键：DuckDB TIMESTAMPTZ，SQLite `julianday`（对 `…Z`、`…+08:00`、无毫秒
-//     三种写法给出同一时刻；脏值 NULL —— 2026-12-02 实测）。
+//     DuckDB `TRY_CAST`/`regexp_matches`，SQLite `qiyu_try_int`/`qiyu_julianday`/`regexp_matches`
+//     （都是读子进程里注册的函数，语义见 sqlite-read-child.mjs）。
+//   · 时间比较键：DuckDB TIMESTAMPTZ（严格解析，`2026-02-30` 为 NULL），SQLite 用
+//     子进程注册的 `qiyu_julianday`（**严格日历**，与 DuckDB 同口径）—— 原生 `julianday()`
+//     会把 `2026-02-30` 滚成 3 月 2 日（2026-12-02 实测），同一脏值会在两个后端一边算
+//     合法、一边算脏值。
 //   · 区间极值：DuckDB `arg_min/arg_max`（按时刻排序、返回原值）；SQLite 没有该聚合，
 //     用**一次** CTE + 标量子查询（参数占位符只出现一次，参数顺序不受影响）。
-//   · 自然日：DuckDB `timezone('Asia/Shanghai', key)::DATE`；SQLite `date(x,'+8 hours')`。
+//     ⚠️ 标量子查询一律 `ORDER BY 比较键`（纪元则 `WHERE 键 IS NOT NULL`），不对原值
+//     用 MIN/MAX/ORDER BY：SQLite 按**存储类型**排序（任何数 < 任何文本，文本按字典
+//     序），纪元文本与数字混排、ISO 文本按字典序两种形态都会选错（2026-12-02 实测）。
+//   · 自然日：DuckDB `timezone('Asia/Shanghai', key)::DATE`；SQLite 子进程注册的
+//     `qiyu_shanghai_date`（由严格比较键算上海日历日；原生 `date()` 同样会滚动非法日期，
+//     且对 5 位以上小数秒截断）。
 //
 // 三条实测约束（原 time-shape.ts 的注释，逐条保留）：
 //   · epoch-ms 也必须有数值判据（正确性审查 F5）：`TRY_CAST IS NULL` 只挡非数字，
@@ -97,10 +104,11 @@ const DUCKDB: QueryDialect = {
 
 const SQLITE: QueryDialect = {
   backend: 'sqlite',
-  // 实测：julianday 对三种 ISO 写法给出同一时刻，脏值 NULL；`date(x,'+8 hours')`
-  // 给出上海日历日（`…+08:00` 写法也按 UTC 解析后加 8 小时，结果正确）。
-  timeKey: (col, kind) => (kind === 'epoch-ms' ? `qiyu_try_int(${col})` : `julianday(${col})`),
-  instantParam: (p) => `julianday(${p})`,
+  // 时间比较键用子进程注册的 `qiyu_julianday`（严格日历、小数秒按十进制精确叠加），
+  // ≈ DuckDB 的 TIMESTAMPTZ（`2026-02-30` 两边都是 NULL）。原生 julianday 会把非法日期
+  // 滚动到月末之后、小数秒按二进制近似（相对误差 <1e-12 天，约 0.1 µs）。
+  timeKey: (col, kind) => (kind === 'epoch-ms' ? `qiyu_try_int(${col})` : `qiyu_julianday(${col})`),
+  instantParam: (p) => `qiyu_julianday(${p})`,
   shapePredicates(kind, col) {
     if (kind === 'epoch-ms') {
       const n = `qiyu_try_int(${col})`
@@ -108,7 +116,7 @@ const SQLITE: QueryDialect = {
     }
     return [
       `regexp_matches(${col}, '${ISO_SHAPES[kind]}')`,
-      `julianday(${col}) IS NOT NULL`,
+      `qiyu_julianday(${col}) IS NOT NULL`,
     ]
   },
   rangeSql(table, col, kind, where) {
@@ -117,19 +125,20 @@ const SQLITE: QueryDialect = {
     }
     // 标量子查询按时刻排序、返回原值（arg_min 的等价）；CTE 让 where 的 `?` 只出现一次。
     return `WITH qiyu_rows AS (SELECT ${col} AS qiyu_col FROM ${table}${where}) `
-      + 'SELECT (SELECT qiyu_col FROM qiyu_rows ORDER BY julianday(qiyu_col) ASC LIMIT 1) AS mn, '
-      + '(SELECT qiyu_col FROM qiyu_rows ORDER BY julianday(qiyu_col) DESC LIMIT 1) AS mx'
+      + 'SELECT (SELECT qiyu_col FROM qiyu_rows ORDER BY qiyu_julianday(qiyu_col) ASC LIMIT 1) AS mn, '
+      + '(SELECT qiyu_col FROM qiyu_rows ORDER BY qiyu_julianday(qiyu_col) DESC LIMIT 1) AS mx'
   },
   coverageSql(table, col, kind, where) {
     if (kind === 'epoch-ms') {
       return `SELECT MIN(qiyu_try_int(${col})) AS mn, MAX(qiyu_try_int(${col})) AS mx, NULL AS days FROM ${table}${where}`
     }
+    // 自然日由严格比较键算（原生 date() 会把 `2026-02-30` 滚成 `2026-03-02`）。
     const days = kind === 'iso-day'
-      ? `, COUNT(DISTINCT date(qiyu_col, '+8 hours')) AS days`
+      ? `, COUNT(DISTINCT qiyu_shanghai_date(qiyu_col)) AS days`
       : ', NULL AS days'
     return `WITH qiyu_rows AS (SELECT ${col} AS qiyu_col FROM ${table}${where}) `
-      + 'SELECT (SELECT qiyu_col FROM qiyu_rows ORDER BY julianday(qiyu_col) ASC LIMIT 1) AS mn, '
-      + `(SELECT qiyu_col FROM qiyu_rows ORDER BY julianday(qiyu_col) DESC LIMIT 1) AS mx${days} `
+      + 'SELECT (SELECT qiyu_col FROM qiyu_rows ORDER BY qiyu_julianday(qiyu_col) ASC LIMIT 1) AS mn, '
+      + `(SELECT qiyu_col FROM qiyu_rows ORDER BY qiyu_julianday(qiyu_col) DESC LIMIT 1) AS mx${days} `
       + 'FROM qiyu_rows'
   },
   minSql(table, col, kind, where) {
@@ -137,7 +146,7 @@ const SQLITE: QueryDialect = {
       return `SELECT MIN(qiyu_try_int(${col})) AS mn FROM ${table}${where}`
     }
     return `WITH qiyu_rows AS (SELECT ${col} AS qiyu_col FROM ${table}${where}) `
-      + 'SELECT (SELECT qiyu_col FROM qiyu_rows ORDER BY julianday(qiyu_col) ASC LIMIT 1) AS mn'
+      + 'SELECT (SELECT qiyu_col FROM qiyu_rows ORDER BY qiyu_julianday(qiyu_col) ASC LIMIT 1) AS mn'
   },
 }
 

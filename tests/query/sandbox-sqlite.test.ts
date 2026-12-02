@@ -170,6 +170,25 @@ describe('SQLite 只读沙箱：语句闸门', () => {
     }
   })
 
+  it('CR 不是行注释的结束（SQLite：只认 LF），闸门与库执行看到同一条语句头', async () => {
+    // CodeRabbit 2026-12-02 指出：若按 `\r` 结束注释，扫描器会看到 `SELECT` 而库看到 `PRAGMA`
+    // （整段 `--\rSELECT` 是注释）。实测 SQLite 报「`PRAGMA …=OFF` 的 near "=" 语法错」，
+    // 即执行的是 PRAGMA 那行 —— 闸门必须同样剥到 LF。
+    const { firstSqlKeyword } = await import('../../src/query/sandbox-sqlite.js')
+    expect(firstSqlKeyword('--\rSELECT\nPRAGMA query_only=OFF')).toBe('PRAGMA')
+    expect(firstSqlKeyword('--\r\nSELECT\n')).toBe('SELECT')
+    const s = await openSqliteSandbox(cfg())
+    try {
+      const f = await failureOf(s.run('--\rSELECT\nPRAGMA query_only=OFF'))
+      expect(f.code).toBe('sandbox_blocked')
+      // 会话仍可用（query_only 未被关掉、子进程未被重启成半状态）。
+      const r = await s.run('SELECT COUNT(*) AS n FROM "sessions"')
+      expect(r.rows[0]).toEqual({ n: 2 })
+    } finally {
+      await s.close()
+    }
+  })
+
   it('前导注释后的 SELECT 放行', async () => {
     const s = await openSqliteSandbox(cfg())
     try {
@@ -250,6 +269,50 @@ describe('SQLite 只读沙箱：结果形态', () => {
     } finally {
       await s.close()
     }
+  })
+})
+
+describe('SQLite 只读沙箱：严格时间比较键与上海日历日', () => {
+  it('qiyu_julianday 与原生 julianday 数值一致，但拒绝非法日期/时刻', async () => {
+    const s = await openSqliteSandbox(cfg())
+    try {
+      const ok = [
+        '2026-10-13T10:00:00Z', '2026-10-13T16:00:00Z', '2026-10-14T01:00:00+08:00',
+        '2026-10-13T10:00:00.5Z', '2026-10-13T10:00:00.123456Z',
+        '2026-10-13', '2024-02-29T12:00:00Z', '2026-10-13 10:00:00Z',
+      ]
+      for (const v of ok) {
+        const r = await s.run('SELECT qiyu_julianday(?) AS a, julianday(?) AS b', { params: [v, v] })
+        const [a, b] = [Number(r.rows[0]?.a), Number(r.rows[0]?.b)]
+        expect(a, v).toBeCloseTo(b, 6)
+      }
+      // 原生会把它们滚成合法时刻；严格键（与 DuckDB TIMESTAMPTZ 同口径）为 NULL。
+      // 无时区的 `2026-10-13T10:00:00` 形态：DuckDB 把裸时间当本会话时区（非 UTC），
+      // SQLite 按 UTC —— 两边都可能判合法，取决于运行时 TZ，不能作为稳定判据，故不测。
+      for (const v of ['2026-02-30T00:00:00Z', '2026-02-29T00:00:00Z', '2026-10-13T24:00:00Z',
+        '2026-10-13T23:60:00Z', 'abc']) {
+        const r = await s.run('SELECT qiyu_julianday(?) AS a', { params: [v] })
+        expect(r.rows[0]?.a, v).toBeNull()
+      }
+      // 毫秒按十进制精确叠加（原生只到毫秒；6 位小数不能被截断）。
+      const r = await s.run("SELECT qiyu_julianday('2026-10-13T10:00:00.123456Z') - qiyu_julianday('2026-10-13T10:00:00Z') AS d")
+      // 差值再乘 86400 会放大浮点误差（天数 ~2.4e6，双精度分辨率 ~5e-10 天 ≈ 40µs），
+      // 容忍 0.2ms。
+      expect(Math.abs(Number(r.rows[0]?.d) * 86400 - 0.123456)).toBeLessThan(0.0002)
+    } finally { await s.close() }
+  })
+
+  it('qiyu_shanghai_date 按北京时间取自然日（与原生 date(x,\'+8 hours\') 一致）', async () => {
+    const s = await openSqliteSandbox(cfg())
+    try {
+      const cases = ['2026-10-13T15:59:59Z', '2026-10-13T16:00:00Z', '2026-10-14T01:00:00+08:00', '2026-10-13T17:00:00Z']
+      for (const v of cases) {
+        const r = await s.run("SELECT qiyu_shanghai_date(?) AS a, date(?, '+8 hours') AS b", { params: [v, v] })
+        expect(r.rows[0]?.a, v).toBe(r.rows[0]?.b)
+      }
+      const bad = await s.run("SELECT qiyu_shanghai_date('2026-02-30T00:00:00Z') AS d")
+      expect(bad.rows[0]?.d).toBeNull()
+    } finally { await s.close() }
   })
 })
 
@@ -345,6 +408,38 @@ describe('SQLite 只读沙箱：错误与资源', () => {
       if (spawned.every((c) => c.exitCode !== null || c.signalCode !== null)) break
       await new Promise((r) => setTimeout(r, 20))
     }
+    expect(spawned.every((c) => c.exitCode !== null || c.signalCode !== null)).toBe(true)
+  })
+
+  it('close 与惰性重启同时发生：就绪后被关闭的替代子进程被杀、查询被拒', async () => {
+    // 超时 → 子进程死、current 为空；下一条查询启动替代子进程；在它就绪前 close。
+    const spawned: ChildProcess[] = []
+    const s = await openSqliteSandbox(cfg(), {
+      forkChild: (p) => {
+        const c = fork(p, [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'], execArgv: [] })
+        spawned.push(c)
+        return c
+      },
+    })
+    await failureOf(s.run(
+      'WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 40000000) SELECT COUNT(*) FROM c',
+      { timeoutMs: 300 },
+    ))
+    const pending = failureOf(s.run('SELECT 1'))
+    // 让替代子进程先启动一会儿（两条收尾路径：就绪前 close 直接杀、就绪后见 closed 再杀）。
+    await new Promise((r) => setTimeout(r, 20))
+    const closing = s.close()
+    const f = await pending
+    // 时序相关的两种结果都合法：close 先到 → usage「已关闭」；替代子进程先被 close 杀掉、
+    // 查询撞上被杀的子进程 → internal「意外退出」。
+    expect(['usage', 'internal']).toContain(f.kind)
+    if (f.kind === 'usage') expect(f.message).toContain('数据库连接已关闭')
+    await closing
+    for (let i = 0; i < 100; i++) {
+      if (spawned.every((c) => c.exitCode !== null || c.signalCode !== null)) break
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    expect(spawned.length).toBeGreaterThanOrEqual(2)
     expect(spawned.every((c) => c.exitCode !== null || c.signalCode !== null)).toBe(true)
   })
 

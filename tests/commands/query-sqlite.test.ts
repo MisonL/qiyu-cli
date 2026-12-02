@@ -136,6 +136,23 @@ describe.skipIf(!NODE_OK)('SQLite 读路径：脱敏两通道', () => {
   })
 })
 
+describe.skipIf(!NODE_OK)('SQLite 读路径：db tables 对坏对象降级', () => {
+  it('引用已删底表的 view：其余表照常列出，warnings 点名该对象', async () => {
+    const Database = (await import('better-sqlite3')).default
+    const db = new Database(dbPath())
+    db.exec('CREATE VIEW "broken_v" AS SELECT * FROM "gone_table"')
+    db.close()
+    out = ''
+    const code = await dbCommand(['tables', ...DB()])
+    expect(code).toBe(0)
+    const tables = data().tables as Array<{ name: string }>
+    expect(tables.some((t) => t.name === 'sessions')).toBe(true)
+    const warnings = (meta().warnings as string[] | undefined)?.join('\n') ?? ''
+    expect(warnings).toContain('列无法读取')
+    expect(warnings).toContain('broken_v')
+  })
+})
+
 describe.skipIf(!NODE_OK)('SQLite 读路径：db tables 的漂移与脏值警告', () => {
   it('删掉声明表后 db tables 进 warnings（声明有而库中无）', async () => {
     const Database = (await import('better-sqlite3')).default

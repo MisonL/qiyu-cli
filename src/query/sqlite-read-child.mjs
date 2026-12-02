@@ -24,6 +24,7 @@
 //   父→子 { type:'query', id, sql, params, limit }
 //                                         子→父 { type:'result', id, columns, rows, truncated } | { type:'error', id, code, message }
 //   父→子 { type:'close' }                子退出
+//   父进程死亡：IPC 断开 → 退出（同步查询进行中时 disconnect 要等查询返回，见 D15 边界）
 import { createRequire } from 'node:module'
 
 /** 1 GiB，对齐 DuckDB 沙箱的 memory_limit（spec D3）。 */
@@ -35,7 +36,7 @@ let DatabaseCtor = null
 let db = null
 
 function send(msg) {
-  try { process.send?.(msg) } catch { /* 父进程已死：随 disconnect 退出 */ }
+  try { process.send?.(msg) } catch { /* 父进程已死：由 IPC 错误回调退出 */ }
 }
 
 function openFailed(stage, e) {
@@ -63,6 +64,54 @@ function inInt64(b) {
 function registerFunctions(database) {
   database.function('regexp_matches', { deterministic: true }, (s, p) =>
     (s === null || p === null ? null : new RegExp(String(p)).test(String(s)) ? 1 : 0))
+  // 时间比较键：与 DuckDB 的 TIMESTAMPTZ 同口径的**严格**解析。原生 julianday() 会把
+  // 非法日期滚动（`2026-02-30` → 3 月 2 日、`T24:00` → 次日，2026-12-02 实测），同一
+  // 脏值会一边算合法、一边算脏值。小数秒按十进制精确叠加（原生只有毫秒精度、5 位以上
+  // 截断）。纯 JS 计算（UDF 内不能经驱动 prepare/查询：同一连接「busy executing a
+  // query」，实测；也不能借 `db.prepare()` 复用语句）。返回值单位与 julianday 一致
+  // （天，1970-01-01 00:00Z = 2440587.5）；无法严格解析 → null。数值输入 → null
+  // （时间比较键只用于 ISO 文本列；epoch-ms 走 `qiyu_try_int`）。
+  const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  const isLeap = (y) => (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0
+  const parseIsoStrict = (x) => {
+    if (x === null || typeof x !== 'string') return null
+    const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2}))?$/.exec(x.trim())
+    if (m === null) return null
+    const y = Number(m[1]); const mo = Number(m[2]); const d = Number(m[3])
+    if (mo < 1 || mo > 12 || d < 1) return null
+    const dim = mo === 2 && isLeap(y) ? 29 : DAYS_IN_MONTH[mo - 1]
+    if (d > dim) return null
+    let hh = 0; let mi = 0; let ss = 0
+    let zoneMin = 0
+    if (m[4] !== undefined) {
+      hh = Number(m[4]); mi = Number(m[5]); ss = Number(m[6])
+      if (hh > 23 || mi > 59 || ss > 59) return null
+      if (m[8] !== 'Z') {
+        const z = /^([+-])(\d{2}):?(\d{2})$/.exec(m[8])
+        if (z === null) return null
+        zoneMin = (z[1] === '-' ? -1 : 1) * (Number(z[2]) * 60 + Number(z[3]))
+      }
+    }
+    // 儒略日：JDN 是当日正午的整数；午夜 = JDN - 0.5，再做北京时间/时区偏移。
+    const a = Math.floor((14 - mo) / 12)
+    const y2 = y + 4800 - a
+    const m2 = mo + 12 * a - 3
+    const jdn = d + Math.floor((153 * m2 + 2) / 5) + 365 * y2
+      + Math.floor(y2 / 4) - Math.floor(y2 / 100) + Math.floor(y2 / 400) - 32045
+    const seconds = hh * 3600 + mi * 60 + ss
+      + (m[7] === undefined ? 0 : Number('0.' + m[7]))
+    return jdn - 0.5 + (seconds - zoneMin * 60) / 86400
+  }
+  database.function('qiyu_julianday', { deterministic: true }, parseIsoStrict)
+  // 上海日历日（`YYYY-MM-DD`）：北京时间 = UTC + 8 小时；JDN 减 2440588 即
+  // 1970-01-01 起的天数。Asia/Shanghai 自 1991 年起无夏令时，早于该年的历史时间戳
+  // 会与 DuckDB 的 tz 数据库差 1 小时（已知边界，七鱼数据不涉及）。
+  database.function('qiyu_shanghai_date', { deterministic: true }, (x) => {
+    const jd = parseIsoStrict(x)
+    if (jd === null) return null
+    const dayMs = (Math.floor(jd + 8 / 24 + 0.5) - 2440588) * 86400000
+    return new Date(dayMs).toISOString().slice(0, 10)
+  })
   // 语义对齐 DuckDB 的 TRY_CAST(text AS BIGINT)（2026-12-02 实测：'0x10'→16、'0b10'→2、
   // '1.0'→1、'1e3'→1000、' 1 '→1、'+1'→1、'-0.5'→-1（远离零取整）、'Infinity'/'NaN'→NULL）。
   // 这些形态若与 DuckDB 分叉，同一列值会在一个后端算「合格时间」、在另一个后端算脏值。
@@ -209,6 +258,10 @@ function runQuery(m) {
   }
 }
 
+process.on('disconnect', () => {
+  try { db?.close() } catch { /* 关闭期错误不掩盖退出码 */ }
+  process.exit(0)
+})
 process.on('message', (m) => {
   if (m === null || typeof m !== 'object') return
   if (m.type === 'open') openDatabase(m.path)
@@ -218,8 +271,12 @@ process.on('message', (m) => {
     process.exit(0)
   }
 })
-// 父进程死亡（SIGKILL/崩溃）→ IPC 断开 → 自行退出，不留孤儿。
+// 父进程死亡（SIGKILL/崩溃/正常退出）关闭 IPC 通道 → disconnect → 退出。
+// ⚠️ 已知边界（CodeRabbit 2026-12-02 实测，见 spec D15）：子进程**正卡在同步原生调用**
+// （长查询）期间收不到 disconnect，会等查询跑完才退出。修复它需要 C 侧父进程句柄监视
+// （POSIX 无内建，「再起一个独立进程当看门狗」也要保活手段，不可行）；超时本身会把
+// 子进程 SIGKILL，残留窗口只在「父进程被杀且子进程正在长查询」时出现。
 process.on('disconnect', () => {
-  try { db?.close() } catch { /* 同上 */ }
+  try { db?.close() } catch { /* 关闭期错误不掩盖退出码 */ }
   process.exit(0)
 })

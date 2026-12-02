@@ -57,7 +57,7 @@
 | **D12** | **脱敏等价**：`query/mask.ts` 不按后端分支（纯函数 + 列名/值形态判据），补 SQLite 端到端用例：`--table` 通道 PII 列整列脱敏、`--sql` 通道 `SELECT userPhone FROM sessions` 列名级命中、`SELECT userPhone AS p FROM sessions` 值级兜底命中、`--no-mask` 警告。`SUMMARIZE` 判据在 SQLite 上不适用（SQLite 无该语法），不新增分支。 | spec §7.2 的两条通道与后端无关；缺的只是证据。 | — |
 | **D13** | **能力闸门解除**：`READ_SANDBOX_BACKENDS` 加入 `'sqlite'`；`assertReadPathBackend` 保留原样（对 C2-pg/mysql 继续拒绝），错误文案里的「C2-read 未交付」改为「该后端没有只读沙箱实现」，两条出路按后端展示。`--backend` 的恢复命令回显（C2-core 已做）不变。 | 唯一收口点不动；未来后端自动被挡。 | 文案改动涉及测试断言，逐处更新。 |
 | **D14** | **打包与依赖**：子进程入口是**纯 JS 文件** `src/query/sqlite-read-child.mjs`，由 `scripts/copy-assets.mjs` 复制到 `dist/query/`（与 skill 正文同款），`check-pack` 纳入清单；父进程用 `import.meta.url` 相对定位（vitest 与 dist 两态都成立）。Node < 22 与 `better-sqlite3` 缺失的判定**复用写路径的预检**（抽到共享模块，唯一实现），错误 kind/文案与写路径一致。 | 测试直接 fork 源码旁的 `.mjs`，不需要先 build；发布包靠 copy-assets 带上。 | 新增一个构建资源，`check-pack` 与 CI 需覆盖。 |
-| **D15** | **子进程生命周期**：父进程 `close()` → `SIGKILL` + `await exit`；子进程监听 `disconnect`（父进程死亡）自行退出，避免孤儿；父进程 `exit` 时兜底杀子。 | P2 实测 SIGKILL 及时；孤儿进程会继续持有文件句柄与内存。 | — |
+| **D15** | **子进程生命周期**：父进程 `close()` → `SIGKILL` + `await exit`（含「就绪时刻与 close 并发」——就绪后先查 `closed`，已关就杀掉替代子进程并拒查询；启动中的子进程一并记账，`close()` 逐个杀）；子进程以独立进程组启动（POSIX `detached`）——父进程被 Ctrl-C（SIGINT 发往前台进程组）时不被连坐，由父进程 `close()` 统一收尾；父进程 `exit` 钩子兜底杀子（正常/异常/信号退出）；子进程监听 `disconnect`（父进程死亡）自行退出。 | P2 实测 SIGKILL 及时；孤儿进程会继续持有文件句柄与内存。 | ⚠️ **已知边界**（CodeRabbit 2026-12-02 实测）：子进程正卡在同步原生调用（长查询）期间**收不到** `disconnect`，会等查询跑完才退出 —— 父进程被 SIGKILL 时存在残留窗口。彻底修复需要 C 侧父进程句柄监视（POSIX 无内建；起独立看门狗进程又需要保活手段）；超时本身会 SIGKILL 子进程，残留只在「父进程被杀且子进程正在长查询」时出现。`SIGINT` 路径由进程组 + 父进程 `close()` 覆盖。 |
 
 ## 四、SandboxSession 接口变化
 

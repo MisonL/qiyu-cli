@@ -94,9 +94,12 @@ export function sqliteSaysMissingName(msg: string): { kind: 'table' | 'column'; 
   // 双引号标识符缺失时 SQLite 会在名字后追加建议句（实测：
   // `no such column: "paylod" - should this be a string literal in single-quotes?`），
   // 名字本身也带上了引号 —— 两处都要还原成用户写的标识符。
-  const m = /^\s*no such (table|column):\s*(.+?)(?:\s+-\s+.*)?\s*$/.exec(msg)
+  // ⚠️ 后缀只剥**那一句建议**（CodeRabbit 2026-12-02）：名字本身可以含 ` - `（实测
+  // `SELECT "abc" FROM "x - y"` → `no such table: x - y`）。泛化剥 ` - …` 会把
+  // `x - y` 说成 `x`，候选也算错。
+  const m = /^\s*no such (table|column):\s*(.+?)\s*$/.exec(msg)
   if (m === null) return null
-  let name = m[2]
+  let name = m[2].replace(/\s+-\s+should this be a string literal in single-quotes\?\s*$/, '')
   if (name.length >= 2
       && ((name.startsWith('"') && name.endsWith('"')) || (name.startsWith('`') && name.endsWith('`'))
           || (name.startsWith('[') && name.endsWith(']')))) {

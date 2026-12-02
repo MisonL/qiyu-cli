@@ -25,7 +25,7 @@ import { buildDirtyCountQuery, buildRangeQuery } from '../query/table-query.js'
 import {
   statGuard, schemaVersionMissing, storeTablesWarnings,
   nonBaseTables, nonBaseTablesWarning, sameObjectName,
-  catalogObjectKinds, catalogObjectNames, catalogColumns, catalogSchemaVersionColumns,
+  catalogColumnFailures, catalogObjectKinds, catalogObjectNames, catalogColumns, catalogSchemaVersionColumns,
 } from './store-precheck.js'
 import { suggestNames, thrownToQueryExit, missingTableCauses } from '../query/errors.js'
 import { TABLES, tableByName } from '../store/schema.js'
@@ -300,6 +300,13 @@ async function dbTables(argv: string[]): Promise<number> {
     // `MIN("c")` 在 prepare 期抛 Binder Error 把整命令打成退出码 2（Task 7 审查
     // Important #1）——缺列降级为 time_range null + warning。
     const colRows = await catalogColumns(session)
+    // 列查不出来的对象（SQLite：引用已删底表的 view 等）只降级成 warning，不终止目录
+    // 清单 —— 其余表照常给出（`db describe <该对象>` 会单独报它的具体成因）。
+    const colFailures = catalogColumnFailures(colRows)
+    if (colFailures.length > 0) {
+      warnings.push(`库中以下对象的列无法读取（定义引用的对象可能已被删除）：${colFailures.join('、')}。`
+        + '它们不出现在 tables 中，其余表不受影响')
+    }
     const columnsOf = new Map<string, Set<string>>()
     for (const row of colRows) {
       const tableName = String(row.table_name)

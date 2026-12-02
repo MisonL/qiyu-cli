@@ -73,17 +73,25 @@ export function readTableNamesSql(backend: BackendName): string {
  * `table` 为 `undefined` 时返回所有基表/view 的列；SQLite 用 `pragma_table_info` 的
  * 表值函数（参数绑定表名，不拼字符串）。
  */
+export type ColumnsSql =
+  | { sql: string; params: unknown[]; objectsSql?: undefined }
+  | { objectsSql: string; perObjectSql: string; sql?: undefined; params?: undefined }
+
 export function readColumnsSql(
   backend: BackendName, table?: string,
-): { sql: string; params: unknown[] } {
+): ColumnsSql {
   if (backend === 'sqlite') {
     if (table === undefined) {
+      // ⚠️ 返回值形状（CodeRabbit 2026-12-02）：全库列清单在 SQLite 上**不能**用
+      // `FROM pragma_table_info(m.name)` 隐式联表 —— 一条引用已删底表的 view 会让整个
+      // 查询报 `no such table: main.<底表>`（实测），`db tables`/`store status` 整条失败。
+      // 也不能在 UDF 里查 pragma（同一连接「busy executing a query」，实测）。
+      // 所以按对象逐个绑定查询：`objectsSql` 取对象名，`perObjectSql` 查单个对象的列，
+      // 单个对象失败只降级成 `{ table_name, error }` 行（调用方据此警告）。
       return {
-        sql: 'SELECT m.name AS table_name, p.name AS column_name '
-          + 'FROM pragma_table_list m, pragma_table_info(m.name) p '
-          + "WHERE m.schema = 'main' AND m.type IN ('table', 'view') "
-          + "AND m.name NOT LIKE 'sqlite_%'",
-        params: [],
+        objectsSql: 'SELECT name AS table_name FROM pragma_table_list '
+          + "WHERE schema = 'main' AND type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
+        perObjectSql: 'SELECT name AS column_name FROM pragma_table_info(?)',
       }
     }
     return { sql: 'SELECT name AS column_name FROM pragma_table_info(?)', params: [table] }

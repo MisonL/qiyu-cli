@@ -261,12 +261,41 @@ export async function catalogObjectNames(session: CatalogSession): Promise<strin
   return (await catalogRows(session, readTableNamesSql(session.backend))).map((r) => String(r.table_name))
 }
 
-/** 列清单（全库或单表）：`{table_name, column_name}` / 单表时 `{column_name}`。 */
+/**
+ * 列清单（全库或单表）：`{table_name, column_name}` / 单表时 `{column_name}`。
+ * 全库形态里查不出列的对象（SQLite：引用已删底表的 view 等）给 `{ table_name, error }`
+ * 行 —— 单个坏对象只降级，不让整条目录命令失败（见 `readColumnsSql` 的说明）。
+ */
 export async function catalogColumns(
   session: CatalogSession, table?: string,
 ): Promise<Array<Record<string, unknown>>> {
   const q = readColumnsSql(session.backend, table)
+  if (q.objectsSql !== undefined) {
+    const objects = await catalogRows(session, q.objectsSql)
+    const out: Array<Record<string, unknown>> = []
+    // 并发有界（每个查询是一次子进程往返；顺序发在 100+ 对象的库上要等 100+ 次往返）。
+    const PARALLEL = 8
+    for (let i = 0; i < objects.length; i += PARALLEL) {
+      const batch = objects.slice(i, i + PARALLEL)
+      const parts = await Promise.all(batch.map(async (o): Promise<Array<Record<string, unknown>>> => {
+        const name = String(o.table_name)
+        try {
+          return (await catalogRows(session, q.perObjectSql, [name]))
+            .map((r) => ({ table_name: name, column_name: r.column_name }))
+        } catch (e) {
+          return [{ table_name: name, error: e instanceof Error ? e.message : String(e) }]
+        }
+      }))
+      for (const p of parts) out.push(...p)
+    }
+    return out
+  }
   return await catalogRows(session, q.sql, q.params)
+}
+
+/** `catalogColumns` 全库形态里「查不出列」的对象（只应出现在降级行上）。 */
+export function catalogColumnFailures(rows: ReadonlyArray<Record<string, unknown>>): string[] {
+  return rows.filter((r) => typeof r.error === 'string').map((r) => String(r.table_name)).sort()
 }
 
 /** `schema_version` 的列名（两个后端同形）。 */

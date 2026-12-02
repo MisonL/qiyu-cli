@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  catalogObjectKinds, catalogObjectNames, catalogColumns, catalogSchemaVersionColumns,
+  catalogColumnFailures, catalogObjectKinds, catalogObjectNames, catalogColumns, catalogSchemaVersionColumns,
 } from '../../src/commands/store-precheck.js'
 import { openSqliteSandbox } from '../../src/query/sandbox-sqlite.js'
 import { openSandbox } from '../../src/query/sandbox.js'
@@ -64,6 +64,27 @@ async function kindsOf(backend: BackendName, path: string) {
     }
   } finally { await s.close() }
 }
+
+describe('读路径目录查询 · 坏对象只降级不拖垮', () => {
+  it('SQLite：一条引用已删底表的 view 让全库列清单出现 error 行，其余表照常', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qiyu-cat-broken-'))
+    dirs.push(dir)
+    const path = join(dir, 'q.qsqlite')
+    const Database = (await import('better-sqlite3')).default
+    const db = new Database(path)
+    db.exec('CREATE TABLE "good" ("a" TEXT)')
+    db.exec('CREATE VIEW "broken" AS SELECT * FROM "gone"')
+    db.close()
+    const s = await openSqliteSandbox({ backend: 'sqlite', path, readOnlyRetryMs: 5000, batchSize: 1000 })
+    try {
+      const rows = await catalogColumns(s)
+      expect(rows.filter((r) => r.error === undefined).map((r) => `${String(r.table_name)}.${String(r.column_name)}`))
+        .toEqual(['good.a'])
+      expect(catalogColumnFailures(rows)).toEqual(['broken'])
+      expect(String(rows.find((r) => r.table_name === 'broken')?.error)).toContain('no such table')
+    } finally { await s.close() }
+  })
+})
 
 describe('读路径目录查询 · 两后端同形', () => {
   it('SQLite 与 DuckDB 的对象/列/schema_version 结果一致（含 view 的 VIEW 词汇）', async () => {

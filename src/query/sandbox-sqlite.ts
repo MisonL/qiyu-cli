@@ -42,6 +42,7 @@ const ALLOWED_KEYWORDS = new Set(['SELECT', 'WITH', 'VALUES', 'EXPLAIN'])
  * 这条分支不承担安全责任：未知语句到了库层也会被只读 + query_only 挡住。
  */
 const KNOWN_BLOCKED_KEYWORDS = new Set([
+  // 事务控制：只读会话里没有可写事务，BEGIN 只会撞 query_only，直接拒绝并说明。
   'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'CREATE', 'DROP', 'ALTER', 'TRUNCATE',
   'ATTACH', 'DETACH', 'PRAGMA', 'VACUUM', 'ANALYZE', 'REINDEX', 'BEGIN', 'COMMIT',
   'ROLLBACK', 'SAVEPOINT', 'RELEASE', 'LOAD', 'INSTALL', 'COPY', 'EXPORT',
@@ -57,8 +58,10 @@ export function firstSqlKeyword(sql: string): string | null {
   for (;;) {
     while (i < sql.length && /\s/.test(sql[i])) i += 1
     if (sql.startsWith('--', i)) {
-      // SQLite 行注释到 `\n` 或 `\r` 结束（与 DuckDB 一致）。
-      while (i < sql.length && sql[i] !== '\n' && sql[i] !== '\r') i += 1
+      // ⚠️ SQLite 的行注释**只到 LF**（`\r` 不算结束；实测 `--\rSELECT\nPRAGMA …` 的
+      // prepare 报文是「PRAGMA 那行」的语法错，说明整段 `--\rSELECT` 只是注释）。
+      // 把 `\r` 当行尾会让扫描器把注释内容当成语句头，与真正交给库执行的语句不一致。
+      while (i < sql.length && sql[i] !== '\n') i += 1
       continue
     }
     if (sql.startsWith('/*', i)) {
@@ -121,9 +124,10 @@ function mapChildError(cfg: StoreConfig, code: string, msg: string): Error {
     })
   }
   if (/contains no statements/.test(msg)) {
+    // 走到这里语句头已过闸门（合法形态如 `EXPLAIN -- x` 后面没有正文）：prepared 才是权威判据。
     return sandboxError('usage', 'SQL 为空或无有效语句', {
       code: 'query_error',
-      hint: '请提供一条 SELECT / WITH / VALUES / EXPLAIN 查询',
+      hint: '语句头之后没有可执行的正文；请补全查询，例如 SELECT 1',
     })
   }
   if (/parameter values were provided/.test(msg)) {
@@ -192,10 +196,24 @@ export async function openSqliteSandbox(
     stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
     // 不继承 vitest/调试器的 execArgv：`--experimental-vm-modules` 等会改变子进程行为。
     execArgv: [],
+    // 独立进程组：父进程被 SIGINT 打断（Ctrl-C 发往前台进程组）时子进程不跟着死，
+    // 由父进程的 `close()` / 退出钩子统一 SIGKILL —— 否则「事件循环空闲时断开」与
+    // 「子进程组被连坐」两条路径会互相干扰。
+    detached: process.platform !== 'win32',
   }))
+  // 父进程被 SIGKILL 时什么都来不及做；其余退出路径（正常/异常/信号兜底）统一杀掉当前
+  // 子进程，避免残留。同步子进程卡在长查询时，「父进程死亡就退出」由子进程自己的看门狗
+  // 保证（见 `sqlite-read-child.mjs` 的 GUARD_CODE）。
+  const onParentExit = (): void => {
+    if (current !== null) kill(current)
+    for (const c of starting) kill(c)
+  }
+  process.once('exit', onParentExit)
 
   let closed = false
   let current: ChildProcess | null = null
+  /** 已启动、尚未就绪的子进程（超时后惰性重启期间的 `spawnOnce` 在这里可见）。 */
+  const starting = new Set<ChildProcess>()
   let nextId = 0
   const pending = new Map<number, Pending>()
   let chain: Promise<unknown> = Promise.resolve()
@@ -245,6 +263,8 @@ export async function openSqliteSandbox(
     return { columns, rows, truncated: reply.truncated === true }
   }
 
+  const closedError = (): Error => sandboxError('usage', '数据库连接已关闭', { code: 'query_error' })
+
   const route = (msg: ChildReply): void => {
     if (msg.type === 'result' && typeof msg.id === 'number') {
       settle(msg.id, (p) => {
@@ -259,10 +279,12 @@ export async function openSqliteSandbox(
   const spawnOnce = (): Promise<ChildProcess> => new Promise((resolve, reject) => {
     let child: ChildProcess
     try { child = forkChild(SQLITE_READ_CHILD_PATH) } catch (e) { reject(sqliteDepError(e)); return }
+    starting.add(child)
     let settled = false
     const fail = (err: unknown): void => {
       if (settled) return
       settled = true
+      starting.delete(child)
       kill(child)
       reject(err)
     }
@@ -284,7 +306,18 @@ export async function openSqliteSandbox(
     })
     child.on('message', (m: ChildReply) => {
       if (!settled) {
-        if (m?.type === 'ready') { settled = true; resolve(child) }
+        if (m?.type === 'ready') {
+          settled = true
+          starting.delete(child)
+          // 就绪与 close 同时发生（CodeRabbit 2026-12-02）：会话已关就杀掉这个替代子进程，
+          // 不能装进 current 再让它执行查询。
+          if (closed) {
+            kill(child)
+            reject(closedError())
+            return
+          }
+          resolve(child)
+        }
         else if (m?.type === 'open-failed') fail(mapOpenFailed(cfg, m))
         return
       }
@@ -313,9 +346,20 @@ export async function openSqliteSandbox(
   }
 
   /** 一次查询交换（不含重试）。 */
+  /** 惰性重启的并发共享：多条请求同时撞上「子进程已死」时只启动一个替代子进程。 */
+  let spawning: Promise<ChildProcess> | null = null
+  const ensureCurrent = async (): Promise<ChildProcess> => {
+    if (current !== null) return current
+    if (spawning === null) {
+      spawning = spawnOnce().finally(() => { spawning = null })
+    }
+    current = await spawning
+    if (closed) { kill(current); current = null; throw closedError() }
+    return current
+  }
+
   const attempt = async (sql: string, opts: SandboxRunOptions): Promise<SandboxResult> => {
-    if (current === null) current = await spawnOnce()
-    const child = current
+    const child = await ensureCurrent()
     const params = opts.params ?? []
     const limit = opts.limit ?? 1000
     const timeoutMs = opts.timeoutMs ?? 30000
@@ -356,7 +400,8 @@ export async function openSqliteSandbox(
       const keyword = firstSqlKeyword(sql)
       if (keyword === null) {
         throw sandboxError('usage', 'SQL 为空或无有效语句', {
-          code: 'query_error', hint: '请提供一条 SELECT / WITH / VALUES / EXPLAIN 查询',
+          code: 'query_error',
+          hint: '请提供一条查询；--sql 要传给工具的是 SQL 文本本身，注释与空白不算语句',
         })
       }
       if (!ALLOWED_KEYWORDS.has(keyword) && KNOWN_BLOCKED_KEYWORDS.has(keyword)) {
@@ -382,7 +427,10 @@ export async function openSqliteSandbox(
   const close = async (): Promise<void> => {
     if (closed) return
     closed = true
+    process.removeListener('exit', onParentExit)
     failAllPending(sandboxError('usage', '数据库连接已关闭', { code: 'query_error' }))
+    for (const c of starting) kill(c)
+    starting.clear()
     const child = current
     current = null
     if (child !== null) {
