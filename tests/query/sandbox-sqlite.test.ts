@@ -321,7 +321,8 @@ describe.skipIf(!NODE_OK)('SQLite 只读沙箱：严格时间比较键与上海�
       ]
       for (const v of ok) {
         const r = await s.run('SELECT qiyu_julianday(?) AS a, (julianday(?) - 2440587.5) * 86400000 AS b', { params: [v, v] })
-        expect(Number(r.rows[0]?.a), v).toBe(Math.round(Number(r.rows[0]?.b)))
+        // 原生 julianday 只有毫秒精度：比较键 ÷ 1000 后与它对齐到毫秒。
+        expect(Math.round(Number(r.rows[0]?.a) / 1000), v).toBe(Math.round(Number(r.rows[0]?.b)))
       }
       // 原生会把它们滚成合法时刻；严格键（与 DuckDB TIMESTAMPTZ 同口径）为 NULL。
       // 无时区的 `2026-10-13T10:00:00` 形态：DuckDB 把裸时间当本会话时区（非 UTC），
@@ -331,9 +332,9 @@ describe.skipIf(!NODE_OK)('SQLite 只读沙箱：严格时间比较键与上海�
         const r = await s.run('SELECT qiyu_julianday(?) AS a', { params: [v] })
         expect(r.rows[0]?.a, v).toBeNull()
       }
-      // 毫秒精度：亚毫秒部分不参与比较键（同一毫秒内的先后由原值兜底）。
+      // 微秒精度：比较键按微秒计（毫秒级边界精确，毫秒以下也保留先后）。
       const r = await s.run("SELECT qiyu_julianday('2026-10-13T10:00:00.123456Z') - qiyu_julianday('2026-10-13T10:00:00Z') AS d")
-      expect(r.rows[0]?.d).toBe(123)
+      expect(r.rows[0]?.d).toBe(123456)
     } finally { await s.close() }
   })
 

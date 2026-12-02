@@ -113,7 +113,9 @@ export function sqliteSaysMissingName(msg: string): { kind: 'table' | 'column'; 
 export function isSqliteSyntaxError(msg: string): boolean {
   // 同一纪律：锚报文开头，只认 SQLite 自己的形态（`near "…": syntax error` /
   // `incomplete input` / `unrecognized token: "…"` / `syntax error`）。
-  return /^\s*(?:near\s".*?"\s*:\s*syntax error|incomplete input|unrecognized token\b|syntax error)\s*$/.test(msg)
+  // `unrecognized token: "<token>"` 必须带上给引号里的记号（SQLite 的真实报文形态）；只匹配
+  // `unrecognized token` 再要求结尾/空白会把真报文拒掉（CodeRabbit 2026-12-02）。
+  return /^\s*(?:near\s".*?"\s*:\s*syntax error|incomplete input|unrecognized token:\s*"[^"]*"|syntax error)\s*$/.test(msg)
 }
 
 /**

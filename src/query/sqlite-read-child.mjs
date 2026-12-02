@@ -83,9 +83,13 @@ function registerFunctions(database) {
     let mantissa = body; let exp = 0
     const e = /[eE]([+-]?\d+)$/.exec(body)
     if (e !== null) { mantissa = body.slice(0, e.index); exp = Number(e[1]) }
+    // 指数先夹到 ±400：|x| 要么已归零、要么早已越出 int64，下文的补零/判定都在这之上做
+    //（`1e-999` 曾让 repeat(Infinity) 抛 RangeError、大正指数则做无界分配）。
+    exp = Math.max(-400, Math.min(400, exp))
     const [ip, fp = ''] = mantissa.split('.')
     // 去掉两端多余前导零后，第 point 个字符（0 起）就是小数点所在处。
     const raw = (ip ?? '') + fp
+    if (raw === '') return null
     const leadZeros = raw.search(/[^0]/) === -1 ? raw.length : raw.search(/[^0]/)
     const digits = raw.slice(leadZeros) || '0'
     const point = (ip ?? '').length + exp - leadZeros
@@ -132,9 +136,12 @@ function registerFunctions(database) {
     // 能精确表示到 ~0.1ms），小数秒超过毫秒的部分只在同一字段内决定先后时由 `frac` 兜底。
     // 不把 2.4e6 的儒略日乘进秒数里（双精度噪声会在午夜边界算错一天）。
     const epochSec = (jdn - 2440588) * 86400 + hh * 3600 + mi * 60 + ss - zoneMin * 60
+    // 小数秒按**微秒**并入比较键：整秒 × 1e6 + 微秒，双精度可精确表示到 2^53 微秒
+    // （≈ 285 年），毫秒/微秒级边界都能精确比较；第 7 位以后的小数秒不进入比较键
+    // （同微秒内的先后不区分 —— 已知边界）。
     const fraction = m[7] === undefined ? 0 : Number('0.' + m[7])
-    const frac = m[7] === undefined ? '0' : m[7].padEnd(3, '0').slice(0, 3)
-    return { epochSec, frac, fraction, epochMilli: epochSec * 1000 + Number(frac) }
+    const micros = m[7] === undefined ? 0 : Number(m[7].padEnd(6, '0').slice(0, 6))
+    return { epochSec, fraction, epochMilli: epochSec * 1000000 + micros }
   }
   // ⚠️ 比较键是**毫秒**（不是 julianday 的天数）：方言层的列都叫 `qiyu_julianday`，语义是
   // 「按时刻可比较的数」；毫秒是双精度精确量级，`--since/--until` 的毫秒级边界也能精确比较。

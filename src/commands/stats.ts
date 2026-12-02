@@ -141,20 +141,10 @@ function observeSqlSqlite(table: string): string {
               WHEN e.type = 'text' THEN qiyu_try_double(e.value)
          END AS num,
          -- ⚠️ 文本原值单独带出：DuckDB 对文字型字段返回**原值**（'2'/'10' 给 '10'/'2'），
-         -- 输出口径必须与它一致。但 SQLite 的列有三个来源混排（整数、实数、文本），
-         -- 原生比较按存储类型（任何数 < 任何文本），直接用 MIN(num) 会在 'NaN' 等文本
-         -- 参与时给错（Codex 评审 M4 / CodeRabbit 2026-12-02）。所以极值在两个干净列
-         -- 上分别取：numtext 只有数字→文本的映射（原值与它一一对应，数值排序），
-         -- num 只用于数值型字段；最后按字段类型把原值/数值还原成比较键。
-         CASE WHEN e.type = 'text' THEN e.value END AS raw,
-         -- 整数型数字的 %s：再经 qiyu_try_int 还原，避免 2^53 以上整数被文本化后按 double 丢精度。
-         CASE WHEN e.type = 'real' THEN printf('%s', e.value)
-              WHEN e.type = 'integer' THEN printf('%s', qiyu_try_int(e.value))
-              WHEN e.type = 'text' AND typeof(qiyu_try_double(e.value)) = 'real'
-                THEN printf('%s', qiyu_try_double(e.value))
-              WHEN e.type = 'text' AND typeof(qiyu_try_int(e.value)) = 'integer'
-                THEN printf('%s', qiyu_try_int(e.value))
-         END AS numtext
+         -- 输出口径必须与它一致。极值本身按 num（数值）排序取，再回查那一行的原值 ——
+         -- 不按原值排序（SQLite 文本是字典序，且数字、文本、'NaN' 混在一列时按存储类型
+         -- 排，Codex 评审 M4 / CodeRabbit 2026-12-02）。非数值文本（num 为 NULL）不参与。
+         CASE WHEN e.type = 'text' THEN e.value END AS raw
   FROM (SELECT payload FROM "${table}"
         WHERE CASE WHEN json_valid(payload) THEN json_type(payload) END = 'object') t,
        json_each(t.payload) AS e
@@ -162,11 +152,13 @@ function observeSqlSqlite(table: string): string {
 )
 SELECT field, rows_present, minus_one, nulls,
        CASE WHEN kind = 'text' THEN
-         (SELECT raw FROM kv q WHERE q.k = g.field AND q.raw <> '-1' ORDER BY q.numtext ASC LIMIT 1)
+         (SELECT raw FROM kv q WHERE q.k = g.field AND q.num IS NOT NULL AND q.num <> -1
+          ORDER BY q.num ASC LIMIT 1)
        ELSE
          (SELECT num FROM kv q WHERE q.k = g.field AND q.num <> -1 ORDER BY q.num ASC LIMIT 1) END AS min,
        CASE WHEN kind = 'text' THEN
-         (SELECT raw FROM kv q WHERE q.k = g.field AND q.raw <> '-1' ORDER BY q.numtext DESC LIMIT 1)
+         (SELECT raw FROM kv q WHERE q.k = g.field AND q.num IS NOT NULL AND q.num <> -1
+          ORDER BY q.num DESC LIMIT 1)
        ELSE
          (SELECT num FROM kv q WHERE q.k = g.field AND q.num <> -1 ORDER BY q.num DESC LIMIT 1) END AS max
 FROM (
