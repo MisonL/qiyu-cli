@@ -5,7 +5,9 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [0.3.0] - 2026-12-02
+
+> 2026-12-02 发布：SQLite 写后端（C2-core）。读路径仍仅 DuckDB（C2-read 未交付）。
 
 ### 功能
 
