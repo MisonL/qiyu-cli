@@ -7,9 +7,12 @@
 
 ## [0.4.0] - 2026-12-02
 
-> 2026-12-02 发布：C2-read（SQLite 只读沙箱与读路径全链路）。读命令在 sqlite 后端上
-> 不再被能力闸门拒绝：`query` / `db tables` / `db describe` / `stats fields` / `resolve`
-> 与 ticket 名字解析都能读 sqlite 库，输出与 duckdb 后端逐字段一致。
+> 2026-12-02 发布：tag `v0.4.0`（指向 main `dbf2007`，签名验证通过）+ npm publish
+> （shasum `3b31e2eb0ffc423099ffcda2cf01f751b01a612f`，latest=0.4.0）+ GitHub Release；
+> 沙箱从 registry 安装实测：`--version` = 0.4.0（契约 6）、`skill check` 退出 0（0 violations）、
+> `store init --backend sqlite` 建出 25 张表。C2-read（SQLite 只读沙箱与读路径全链路）：
+> 读命令在 sqlite 后端上不再被能力闸门拒绝 —— `query` / `db tables` / `db describe` /
+> `stats fields` / `resolve` 与 ticket 名字解析都能读 sqlite 库，输出与 duckdb 后端逐字段一致。
 
 ### 功能
 
