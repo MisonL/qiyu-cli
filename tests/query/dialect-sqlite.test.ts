@@ -18,6 +18,9 @@ import type { TableDef } from '../../src/store/schema.js'
 
 vi.setConfig({ testTimeout: 60_000 })
 
+// better-sqlite3 在 Node < 22 上不安装（CI 的 Node 20 矩阵会收集本文件）。
+const NODE_OK = Number(process.versions.node.split('.')[0]) >= 22
+
 const dirs: string[] = []
 afterEach(() => {
   while (dirs.length > 0) rmSync(dirs.pop() as string, { recursive: true, force: true })
@@ -123,7 +126,7 @@ function rangeSemantics(row: Record<string, unknown>, kind: string): { mn: numbe
   return { mn: conv(row.mn), mx: conv(row.mx) }
 }
 
-describe('SQLite 方言 · 与 DuckDB 的执行级等价', () => {
+describe.skipIf(!NODE_OK)('SQLite 方言 · 与 DuckDB 的执行级等价', () => {
   it('iso-day：区间极值、自然日数、脏值计数一致（两种写法同一天不重复计）', async () => {
     const [duckPath, sqlitePath] = [await mkDuckDb(), await mkSqlite()]
     const run = async (backend: BackendName, path: string) => withSession(backend, path, async (s) => {

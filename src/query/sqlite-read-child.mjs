@@ -71,6 +71,36 @@ function registerFunctions(database) {
   // query」，实测；也不能借 `db.prepare()` 复用语句）。返回值单位与 julianday 一致
   // （天，1970-01-01 00:00Z = 2440587.5）；无法严格解析 → null。数值输入 → null
   // （时间比较键只用于 ISO 文本列；epoch-ms 走 `qiyu_try_int`）。
+  // 数字分组下划线（DuckDB 风格 `1_0`）：合法位置是「数字之间」，其余位置（开头/结尾/
+  // 连续/紧邻小数点）不剥 —— 剥了会把 `_1` 之类错误地解析成数字。
+  const stripDigitSeparators = (t) => t.replace(/(\d)_(?=\d)/g, '$1')
+  /**
+   * 十进制文本（无符号，已剥分组下划线）→ BigInt，按「远离零」取整（DuckDB 的 BIGINT 转换
+   * 规则）。科学计数法转成数字串后走同一路径。指数超过 ±400 时用 double 兜底（那时必然
+   * 超出 int64 或归零）。
+   */
+  const parseDecimal = (body, neg) => {
+    let mantissa = body; let exp = 0
+    const e = /[eE]([+-]?\d+)$/.exec(body)
+    if (e !== null) { mantissa = body.slice(0, e.index); exp = Number(e[1]) }
+    const [ip, fp = ''] = mantissa.split('.')
+    // 去掉两端多余前导零后，第 point 个字符（0 起）就是小数点所在处。
+    const raw = (ip ?? '') + fp
+    const leadZeros = raw.search(/[^0]/) === -1 ? raw.length : raw.search(/[^0]/)
+    const digits = raw.slice(leadZeros) || '0'
+    const point = (ip ?? '').length + exp - leadZeros
+    const mag = (() => {
+      if (point <= 0) {
+        // |x| < 1：远离零取整 → 0.5 及以上为 1，否则 0。
+        const lead = '0'.repeat(-point) + digits
+        return lead[0] >= '5' ? 1n : 0n
+      }
+      if (point >= digits.length) return BigInt(digits + '0'.repeat(point - digits.length))
+      const intPart = BigInt(digits.slice(0, point))
+      return intPart + (digits[point] >= '5' ? 1n : 0n)
+    })()
+    return neg ? -mag : mag
+  }
   const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
   const isLeap = (y) => (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0
   const parseIsoStrict = (x) => {
@@ -98,17 +128,19 @@ function registerFunctions(database) {
     const m2 = mo + 12 * a - 3
     const jdn = d + Math.floor((153 * m2 + 2) / 5) + 365 * y2
       + Math.floor(y2 / 4) - Math.floor(y2 / 100) + Math.floor(y2 / 400) - 32045
-    // 精度：相对 epoch 的整秒（~1.8e9）与小数秒分开 —— 不把 2.4e6 的儒略日乘进秒数里，
-    // 否则整秒换算会被双精度噪声吃掉 1 微秒（恰好落在午夜边界上时算错一天）。
-    // `sec` 取整到秒（含闰/负偏移都要向负无穷取，保证「整秒」与日历日一致），`frac` 是
-    // 小数秒（仅在**同一次**解析里出现，不经过任何大数运算）。
+    // ⚠️ 精度：被比较/排序的量是 `epochMilli` —— 相对 epoch 的**整毫秒**（~1.8e12，双精度
+    // 能精确表示到 ~0.1ms），小数秒超过毫秒的部分只在同一字段内决定先后时由 `frac` 兜底。
+    // 不把 2.4e6 的儒略日乘进秒数里（双精度噪声会在午夜边界算错一天）。
     const epochSec = (jdn - 2440588) * 86400 + hh * 3600 + mi * 60 + ss - zoneMin * 60
-    const frac = m[7] === undefined ? 0 : Number('0.' + m[7])
-    return { epochSec, frac, jd: 2440587.5 + (epochSec + frac) / 86400 }
+    const fraction = m[7] === undefined ? 0 : Number('0.' + m[7])
+    const frac = m[7] === undefined ? '0' : m[7].padEnd(3, '0').slice(0, 3)
+    return { epochSec, frac, fraction, epochMilli: epochSec * 1000 + Number(frac) }
   }
+  // ⚠️ 比较键是**毫秒**（不是 julianday 的天数）：方言层的列都叫 `qiyu_julianday`，语义是
+  // 「按时刻可比较的数」；毫秒是双精度精确量级，`--since/--until` 的毫秒级边界也能精确比较。
   database.function('qiyu_julianday', { deterministic: true }, (x) => {
     const p = parseIsoStrict(x)
-    return p === null ? null : p.jd
+    return p === null ? null : p.epochMilli
   })
   // 上海日历日（`YYYY-MM-DD`）：北京时间 = UTC + 8 小时；JDN 减 2440588 即
   // 1970-01-01 起的天数。Asia/Shanghai 自 1991 年起无夏令时，早于该年的历史时间戳
@@ -140,15 +172,22 @@ function registerFunctions(database) {
     if (typeof x === 'number') return toBigIntFromDouble(x)
     const t = String(x).trim()
     if (t === '') return null
-    const sign = t.startsWith('-') ? -1n : 1n
-    const body = t.replace(/^[+-]/, '')
+    const neg = t.startsWith('-')
+    const sign = neg ? -1n : 1n
+    // DuckDB 的 TRY_CAST 接受数字分组下划线（`1_0` → 10，实测）：只允许夹在数字之间；
+    // 抽掉分组下划线后按原规则解析。
+    const body = stripDigitSeparators(t.replace(/^[+-]/, ''))
     let b
     try {
       if (/^0[xX][0-9a-fA-F]+$/.test(body)) b = BigInt(body)
       else if (/^0[bB][01]+$/.test(body)) b = BigInt(body)
       else if (/^\d+$/.test(body)) b = BigInt(body)
       else if (/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(body)) {
-        return toBigIntFromDouble(Number(t))
+        // 十进制/科学计数：用 BigInt 精确解析（不能先转 double —— `9007199254740993.0`
+        // 会丢成 9007199254740992），再按 DuckDB 的**远离零**规则取整。
+        const dec = parseDecimal(body, neg)
+        if (dec !== null) return inInt64(dec) ? dec : null
+        return toBigIntFromDouble(Number(body))
       } else return null
       b *= sign
     } catch { return null }
@@ -168,8 +207,9 @@ function registerFunctions(database) {
     // 返回字符串 'NaN' 让它在 MIN/MAX 里按「文本排序高于一切数字」参与 —— 恰好与 DuckDB
     // 的 NaN 全序（NaN > 所有数字）和 JSON 形态（'NaN'）一致。
     if (/^[+-]?nan$/i.test(t)) return 'NaN'
-    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(t)) return null
-    return Number(t)
+    const t2 = stripDigitSeparators(t)
+    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(t2)) return null
+    return Number(t2)
   })
 }
 
@@ -280,10 +320,6 @@ function runQuery(m) {
   }
 }
 
-process.on('disconnect', () => {
-  try { db?.close() } catch { /* 关闭期错误不掩盖退出码 */ }
-  process.exit(0)
-})
 process.on('message', (m) => {
   if (m === null || typeof m !== 'object') return
   if (m.type === 'open') openDatabase(m.path)

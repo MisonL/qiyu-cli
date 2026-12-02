@@ -208,7 +208,10 @@ function mapChildError(cfg: StoreConfig, code: string, msg: string): Error {
       hint: 'load_extension() 与任何扩展安装/加载在只读沙箱里都不可用；请改用库内的表与内置函数',
     })
   }
-  if (/no such table|no such column|syntax error|incomplete input|no such function|no such module/.test(msg)) {
+  // `unrecognized token: "…"` / `malformed JSON` / `no such module` 也是用户 SQL 或数据层面的
+  // 可读错误（Codex spec 评审 M5：此前落到 internal 兜底）。判据锚报文**开头**，只认 SQLite
+  // 自己的类别前缀，避免回显文本伪造（与 `query/native-error.ts` 同一条纪律）。
+  if (/^\s*(?:near\s|no such (?:table|column|function|module)\b|unrecognized token\b|incomplete input\b|malformed\b|syntax error\b)/i.test(msg)) {
     // cause 挂原生原文：`query/errors.ts` 从原文补算表/列候选与中文消息（裁决 R9 同款）。
     return sandboxError('usage', `SQL 无法执行：${msg}`, {
       code: 'query_error',
@@ -307,7 +310,8 @@ export async function openSqliteSandbox(
     for (const c of starting) kill(c)
   }
   const onSignal = (sig: 'SIGINT' | 'SIGTERM'): void => {
-    if (!closed) close()
+    // 启动阶段收到信号时真实 close 还没赋值（默认桩只置关闭标志）：清理交给 onParentExit。
+    if (!closed) void close()
     process.removeListener('exit', onParentExit)
     process.removeListener('SIGINT', onSigint)
     process.removeListener('SIGTERM', onSigterm)
@@ -325,6 +329,7 @@ export async function openSqliteSandbox(
   process.on('SIGTERM', onSigterm)
 
   let closed = false
+  let close: () => Promise<void> = async () => { closed = true }
   let current: ChildProcess | null = null
   /** 已启动、尚未就绪的子进程（超时后惰性重启期间的 `spawnOnce` 在这里可见）。 */
   const starting = new Set<ChildProcess>()
@@ -556,7 +561,7 @@ export async function openSqliteSandbox(
     return task
   }
 
-  const close = async (): Promise<void> => {
+  close = async (): Promise<void> => {
     if (closed) return
     closed = true
     untrack()

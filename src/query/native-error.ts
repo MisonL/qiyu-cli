@@ -111,7 +111,9 @@ export function sqliteSaysMissingName(msg: string): { kind: 'table' | 'column'; 
 
 /** SQLite **自己**说语法错（`near "…": syntax error` / `incomplete input`）。 */
 export function isSqliteSyntaxError(msg: string): boolean {
-  return /^\s*(?:near "[^"]*":\s*)?(?:syntax error|incomplete input)\s*$/.test(msg)
+  // 同一纪律：锚报文开头，只认 SQLite 自己的形态（`near "…": syntax error` /
+  // `incomplete input` / `unrecognized token: "…"` / `syntax error`）。
+  return /^\s*(?:near\s".*?"\s*:\s*syntax error|incomplete input|unrecognized token\b|syntax error)\s*$/.test(msg)
 }
 
 /**

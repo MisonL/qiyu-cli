@@ -28,9 +28,9 @@
 | P3 | `stmt.readonly` 对 `ATTACH` / `DETACH` / `PRAGMA writable_schema=ON` / `SELECT load_extension(...)` 均为 `true` —— **不可作安全判据** | probe1 |
 | P4 | 只读连接（`readonly:true, fileMustExist:true`）上：`ATTACH` 不存在的文件 → `SQLITE_CANTOPEN`；`SELECT load_extension(...)` → `not authorized`；`EXPLAIN` 只返回字节码不执行；`INSERT`/`WITH…INSERT` → `attempt to write a readonly database` | probe2 / probe5 |
 | P5 | 只读连接上 `CREATE TEMP TABLE` **成功**、`VACUUM INTO '<新路径>'` **成功并创建文件** —— 只读打开本身挡不住文件写入 | probe5 A4/A5 |
-| P6 | 加 `PRAGMA query_only=ON` 后：`CREATE TEMP`、`VACUUM INTO`、`INSERT`、`ATTACH ':memory:'` 后的写全部 `SQLITE_READONLY`；但 `VACUUM INTO` 失败前**已创建空文件**（先 open 后检查）——关键字闸门仍必须拦 | probe5 B |
+| P6 | 加 `PRAGMA query_only=ON` 后：`CREATE TEMP`、`VACUUM INTO`、`INSERT` 全部 `SQLITE_READONLY`；`ATTACH ':memory:'` 本身**成功**（2026-12-02 复查，query_only 只拦主库写），挂上的临时库可读；但 `VACUUM INTO` 失败前**已创建空文件**（先 open 后检查）——关键字闸门仍必须拦；`ATTACH` 能读任意 sqlite 文件，同样靠闸门拦 | probe5 B / 2026-12-02 复查 |
 | P7 | 多语句在 `prepare` 期即被拒（`The supplied SQL string contains more than one statement`）；空串/纯注释 → `contains no statements`；`(SELECT 1)` 是语法错 | probe2 / probe7 |
-| P8 | `date(iso, '+8 hours')` 对 `…Z`、`…+08:00`、`…T02:00Z` 三种形态给出正确的上海日期，脏值 → NULL；`julianday(iso)` 对三种形态给出同一时刻的数值、脏值 → NULL；`date(julianday(x),'+8 hours')`、`date(strftime('%s',x),'unixepoch','+8 hours')` 与前者一致 | probe6 / probe7 |
+| P8 | `date(iso, '+8 hours')` 对 `…Z`、`…+08:00`、`…T02:00Z` 三种形态给出正确的上海日期（**但不校验日历**：`2026-02-30` 滚成 3 月 2 日、`T24:00` 当次日，2026-12-02 复查）；`julianday(iso)` 对三种形态给出同一时刻的数值、非法日期/时刻**不**报 NULL（同上滚动）；`date(julianday(x),'+8 hours')`、`date(strftime('%s',x),'unixepoch','+8 hours')` 与前者一致 | probe6 / probe7 |
 | P9 | `CAST('abc' AS REAL)` = 0（不报错）、`CAST('' AS REAL)` = 0 —— 数值解析必须自带判据/UDF | probe6 |
 | P10 | `json_each` 可用：`type ∈ integer/real/text/null/true/false/array/object`，`text` 值原样（`"-1"` 是 text）；`json_type('garbage')` **抛错**（需 `CASE WHEN json_valid(x) THEN …`）；`COUNT(*) FILTER (WHERE …)` 可用；`->>` 可用 | probe6 |
 | P11 | 只读连接上用户函数注册可用（`db.function('regexp_matches', …)`）；`PRAGMA query_only / trusted_schema / hard_heap_limit` 可写可回读（回读值 1 / 0 / 1073741824） | probe6 / probe11 |
@@ -85,7 +85,7 @@ export interface SandboxSession {
 7. **脱敏**：判据 2 的 `--table` / `--sql` 通道 PII 列脱敏、别名值级兜底、`mask_warnings`、`--no-mask` 警告与 DuckDB 行为一致。
 8. **依赖/运行时**：`better-sqlite3` 缺失（注入 importer 或临时重命名 node_modules 场景）→ `store_not_initialized` + 安装 hint；Node < 22 预检与写路径同一句（不实际降级 Node，用判定函数单测）。
 9. **打包**：`npm run build` 后 `dist/query/sqlite-read-child.mjs` 在场；`check-pack` 通过；`npm pack` 安装到临时目录后 `--backend sqlite` 的读命令可跑（沙箱内实测）。
-10. **子进程治理**：命令结束/超时/异常后无残留子进程（测试断言 child 已退出）；父进程被 SIGKILL 后子进程在 1s 内自行退出（`disconnect` 处理）。
+10. **子进程治理**：命令结束/超时/异常/SIGINT/SIGTERM 后无残留子进程（测试断言 child 已退出；信号路径 2026-12-02 实测）；父进程被 **SIGKILL** 时，子进程空闲（事件循环可跑）在 disconnect 后立即退出；子进程**正卡在同步查询**时要等查询跑完（POSIX 无父进程句柄监视，见 D15 已知边界）——不作为硬验收，记为运行边界。
 11. **文档与文案**：README 的「sqlite 只覆盖写路径」段、`docs/qiyu-cli-design.md` §545 附近的说明、`store-notes.ts` 的 backend 释义、`capabilities.ts` 文案全部翻转；全仓 grep 不再出现「读路径仅 DuckDB / C2-read 未交付」；命令输出里的 hint 仍指向真实可执行的命令。
 12. **回归**：全量 `node scripts/test-shards.mjs` 4 片绿；`typecheck` 0；`skill check` 退出 0（契约版本是否 +1 按 D13 的最终文案决定）；`check-pack` 通过；Linux / Windows 真机跑 sqlite 读路径批（含判据 3 的拦截集合与判据 4 的超时）。
 13. **不做网络请求**：全部测试桩/本地库；真实七鱼 API 零请求。
@@ -109,6 +109,6 @@ spec 定稿 → 实施计划 `docs/superpowers/plans/2026-12-02-C2-read.md` → 
 
 ## 八、开放问题（本段内定稿，不留给后段）
 
-1. `qiyu_try_double` 的精确语义（空串、前后空白、科学计数法、`inf`/`nan`）以 DuckDB `TRY_CAST(text AS DOUBLE)` 的实测为准，测试钉住；若发现 DuckDB 接受而 JS `Number()` 不接受（或反之）的形态，按 DuckDB 行为实现并在 spec 回写。
+1. ~~`qiyu_try_double` 的精确语义~~ **已定稿（2026-12-02，与 DuckDB 对拍）**：空串/非数字 → NULL；十进制与科学计数法接受；数字分组下划线（`1_0`→10）接受、位置非法的下划线 NULL；`inf`/`nan`（任意大小写、带符号）接受，输出经值归一变字符串；`0x10`/`0b10` 是 **NULL**（`Number()` 会给 16/2，不收紧就会把非数值字段统计成数字）。`qiyu_try_int` 同样对齐 `TRY_CAST(text AS BIGINT)`：按**远离零**取整、十进制用 BigInt 精确解析（`9007199254740993.0` 不丢精度）。**未覆盖边界**：JSON 文本里的尾逗号等 DuckDB 宽 JSON 写法（`json_valid` 两后端不同）；`T24:00` 与历史 `Asia/Shanghai` 夏令时（DuckDB 接受/偏移不同，SQLite 严格键判 NULL 或固定 +8）。
 2. `db.ts` 的区间/脏值实现与 `table-query.ts` 合并后，`db tables` 的 SQL 形态变化是否影响现有快照测试——以「DuckDB 分支输出逐字不变」为硬约束。
 3. 契约版本：若 skill 正文无变化则保持 6；若 backend 释义/错误示例需要改 skill 文档，则 6→7 并按 `documents.test.ts` 的结构标记规则补一条。

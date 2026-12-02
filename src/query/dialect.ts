@@ -8,9 +8,9 @@
 //     DuckDB `TRY_CAST`/`regexp_matches`，SQLite `qiyu_try_int`/`qiyu_julianday`/`regexp_matches`
 //     （都是读子进程里注册的函数，语义见 sqlite-read-child.mjs）。
 //   · 时间比较键：DuckDB TIMESTAMPTZ（严格解析，`2026-02-30` 为 NULL），SQLite 用
-//     子进程注册的 `qiyu_julianday`（**严格日历**，与 DuckDB 同口径）—— 原生 `julianday()`
-//     会把 `2026-02-30` 滚成 3 月 2 日（2026-12-02 实测），同一脏值会在两个后端一边算
-//     合法、一边算脏值。
+//     子进程注册的 `qiyu_julianday`（**严格日历**、返回 epoch 毫秒，与 DuckDB 同口径）——
+//     原生 `julianday()` 会把 `2026-02-30` 滚成 3 月 2 日（2026-12-02 实测），同一脏值会在
+//     两个后端一边算合法、一边算脏值；毫秒键是双精度精确量级，毫秒级边界可精确比较。
 //   · 区间极值：DuckDB `arg_min/arg_max`（按时刻排序、返回原值）；SQLite 没有该聚合，
 //     用**一次** CTE + 标量子查询（参数占位符只出现一次，参数顺序不受影响）。
 //     ⚠️ 标量子查询一律 `ORDER BY 比较键`（纪元则 `WHERE 键 IS NOT NULL`），不对原值
@@ -104,9 +104,9 @@ const DUCKDB: QueryDialect = {
 
 const SQLITE: QueryDialect = {
   backend: 'sqlite',
-  // 时间比较键用子进程注册的 `qiyu_julianday`（严格日历、小数秒按十进制精确叠加），
-  // ≈ DuckDB 的 TIMESTAMPTZ（`2026-02-30` 两边都是 NULL）。原生 julianday 会把非法日期
-  // 滚动到月末之后、小数秒按二进制近似（相对误差 <1e-12 天，约 0.1 µs）。
+  // 时间比较键用子进程注册的 `qiyu_julianday`（严格日历，返回 epoch 毫秒），≈ DuckDB 的
+  // TIMESTAMPTZ（`2026-02-30` 两边都是 NULL）。原生 julianday 会把非法日期滚动、小数秒
+  // 精度低于毫秒；毫秒键双精度可精确表示。
   timeKey: (col, kind) => (kind === 'epoch-ms' ? `qiyu_try_int(${col})` : `qiyu_julianday(${col})`),
   instantParam: (p) => `qiyu_julianday(${p})`,
   shapePredicates(kind, col) {

@@ -12,6 +12,9 @@ import type { BackendName } from '../../src/store/types.js'
 
 vi.setConfig({ testTimeout: 60_000 })
 
+// better-sqlite3 在 Node < 22 上不安装（CI 的 Node 20 矩阵会收集本文件）。
+const NODE_OK = Number(process.versions.node.split('.')[0]) >= 22
+
 const dirs: string[] = []
 afterEach(() => {
   while (dirs.length > 0) rmSync(dirs.pop() as string, { recursive: true, force: true })
@@ -65,7 +68,7 @@ async function kindsOf(backend: BackendName, path: string) {
   } finally { await s.close() }
 }
 
-describe('读路径目录查询 · 坏对象只降级不拖垮', () => {
+describe.skipIf(!NODE_OK)('读路径目录查询 · 坏对象只降级不拖垮', () => {
   it('SQLite：一条引用已删底表的 view 让全库列清单出现 error 行，其余表照常', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'qiyu-cat-broken-'))
     dirs.push(dir)
@@ -86,7 +89,7 @@ describe('读路径目录查询 · 坏对象只降级不拖垮', () => {
   })
 })
 
-describe('读路径目录查询 · 运行状况失败不降级', () => {
+describe.skipIf(!NODE_OK)('读路径目录查询 · 运行状况失败不降级', () => {
   it('写者在列查询阶段持 EXCLUSIVE 直到重试预算耗尽：catalogColumns 原样抛出 store_locked', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'qiyu-cat-locked-'))
     dirs.push(dir)
@@ -111,7 +114,7 @@ describe('读路径目录查询 · 运行状况失败不降级', () => {
   })
 })
 
-describe('读路径目录查询 · 两后端同形', () => {
+describe.skipIf(!NODE_OK)('读路径目录查询 · 两后端同形', () => {
   it('SQLite 与 DuckDB 的对象/列/schema_version 结果一致（含 view 的 VIEW 词汇）', async () => {
     const sqlite = await kindsOf('sqlite', await mkSqlite())
     const duck = await kindsOf('duckdb', await mkDuckDb())

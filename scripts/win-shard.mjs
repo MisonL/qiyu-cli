@@ -14,6 +14,12 @@ const vitestBin = join(process.cwd(), 'node_modules', 'vitest', 'vitest.mjs')
 const files = [
   'tests/core/win-acl.test.ts', 'tests/core/win-acl-write.test.ts', 'tests/core/win-acl-e2e.test.ts',
   'tests/store/sqlite.test.ts', 'tests/commands/read-path-gate.test.ts',
+  // C2-read（2026-12-02）：SQLite 读路径在 Windows 上要有真实回归 —— 子进程 fork、SIGKILL
+  // 超时、关键字闸门、跨后端 parity（IO 语义、路径转义、进程退出时机都是平台相关的）。
+  // 「父进程被 SIGKILL 后子进程退出」与依赖 POSIX 信号的用例在文件内 skipIf(win32)。
+  'tests/query/sandbox-sqlite.test.ts', 'tests/query/dialect-sqlite.test.ts',
+  'tests/parity/read-path-parity.test.ts', 'tests/commands/query-sqlite.test.ts',
+  'tests/store/catalog-read.test.ts',
 ]
 const r = spawnSync(process.execPath, [vitestBin, 'run', '--maxWorkers=1', '--no-file-parallelism', ...files], {
   stdio: 'inherit',

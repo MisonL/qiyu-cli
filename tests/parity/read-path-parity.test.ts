@@ -46,6 +46,11 @@ const DAILY: Array<{ d: string | null; payload: string | null }> = [
   },
   { d: 'not-a-date', payload: JSON.stringify({ msgCount: 5 }) },
   { d: '2026-02-30T16:00:00.000Z', payload: JSON.stringify({ msgCount: 3 }) },
+  // ⚠️ `T24:00` / JSON5 尾逗号不在夹具里：DuckDB 接受、SQLite 拒绝（2026-12-02 实测），
+  // 属已知边界（spec「开放问题」），放进来就变成两后端合法性的差异断言。
+  // JSON5 里的尾逗号：DuckDB 的 json_valid 接受、SQLite 拒绝（2026-12-02 实测）——
+  // 属已知边界，不放进 parity（否则这一行就变成两后端合法性的差异断言）。
+  { d: '2026-10-17T16:00:00.000Z', payload: '{"v":"10","w":2,"t":3.5,"e":1e3,"i":5}' },
   { d: '2026-10-15T16:00:00.000Z', payload: 'not-json' },
   { d: '2026-10-16T16:00:00.000Z', payload: JSON.stringify({ '': 1 }) },
 ]

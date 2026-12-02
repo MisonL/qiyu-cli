@@ -5,6 +5,10 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { openSqliteSandbox } from '../../src/query/sandbox-sqlite.js'
 
+// better-sqlite3 在 Node < 22 上不安装（C2-core 的运行时预检）；CI 的 Node 20 矩阵会收集
+// 本文件 —— 显式跳过，而不是让 beforeEach 的 import 直接炸。
+const NODE_OK = Number(process.versions.node.split('.')[0]) >= 22
+
 // 真实子进程 + 真实 better-sqlite3：这些是安全面测试，不 mock 驱动。
 vi.setConfig({ testTimeout: 60_000 })
 
@@ -29,6 +33,7 @@ async function failureOf(p: Promise<unknown>): Promise<Failure> {
 }
 
 beforeEach(async () => {
+  if (!NODE_OK) return
   dir = mkdtempSync(join(tmpdir(), 'qiyu-c2read-'))
   dbPath = join(dir, 'qiyu.sqlite')
   Database = (await import('better-sqlite3')).default as unknown as typeof import('better-sqlite3')
@@ -46,7 +51,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
-describe('SQLite 只读沙箱：打开与依赖', () => {
+describe.skipIf(!NODE_OK)('SQLite 只读沙箱：打开与依赖', () => {
   it('库文件不存在 → store_not_initialized，hint 指向 store init --backend sqlite', async () => {
     const missing = join(dir, 'nope.sqlite')
     const f = await failureOf(openSqliteSandbox({ ...cfg(), path: missing }))
@@ -71,7 +76,7 @@ describe('SQLite 只读沙箱：打开与依赖', () => {
   })
 })
 
-describe('SQLite 只读沙箱：语句闸门', () => {
+describe.skipIf(!NODE_OK)('SQLite 只读沙箱：语句闸门', () => {
   const blocked = [
     'INSERT INTO "sessions" VALUES (\'3\', \'x\')',
     'UPDATE "sessions" SET "id" = \'x\'',
@@ -243,7 +248,7 @@ describe('SQLite 只读沙箱：语句闸门', () => {
   })
 })
 
-describe('SQLite 只读沙箱：结果形态', () => {
+describe.skipIf(!NODE_OK)('SQLite 只读沙箱：结果形态', () => {
   it('行截断（limit+1 探测）与 truncated 语义', async () => {
     const s = await openSqliteSandbox(cfg())
     try {
@@ -305,33 +310,30 @@ describe('SQLite 只读沙箱：结果形态', () => {
   })
 })
 
-describe('SQLite 只读沙箱：严格时间比较键与上海日历日', () => {
-  it('qiyu_julianday 与原生 julianday 数值一致，但拒绝非法日期/时刻', async () => {
+describe.skipIf(!NODE_OK)('SQLite 只读沙箱：严格时间比较键与上海日历日', () => {
+  it('qiyu_julianday 是精确到毫秒的比较键；与原生 julianday×86400000 一致，但拒绝非法日期/时刻', async () => {
     const s = await openSqliteSandbox(cfg())
     try {
       const ok = [
         '2026-10-13T10:00:00Z', '2026-10-13T16:00:00Z', '2026-10-14T01:00:00+08:00',
-        '2026-10-13T10:00:00.5Z', '2026-10-13T10:00:00.123456Z',
+        '2026-10-13T10:00:00.5Z', '2026-10-13T10:00:00.123Z',
         '2026-10-13', '2024-02-29T12:00:00Z', '2026-10-13 10:00:00Z',
       ]
       for (const v of ok) {
-        const r = await s.run('SELECT qiyu_julianday(?) AS a, julianday(?) AS b', { params: [v, v] })
-        const [a, b] = [Number(r.rows[0]?.a), Number(r.rows[0]?.b)]
-        expect(a, v).toBeCloseTo(b, 6)
+        const r = await s.run('SELECT qiyu_julianday(?) AS a, (julianday(?) - 2440587.5) * 86400000 AS b', { params: [v, v] })
+        expect(Number(r.rows[0]?.a), v).toBe(Math.round(Number(r.rows[0]?.b)))
       }
       // 原生会把它们滚成合法时刻；严格键（与 DuckDB TIMESTAMPTZ 同口径）为 NULL。
       // 无时区的 `2026-10-13T10:00:00` 形态：DuckDB 把裸时间当本会话时区（非 UTC），
       // SQLite 按 UTC —— 两边都可能判合法，取决于运行时 TZ，不能作为稳定判据，故不测。
-      for (const v of ['2026-02-30T00:00:00Z', '2026-02-29T00:00:00Z', '2026-10-13T24:00:00Z',
+      for (const v of ['2026-02-30T00:00:00Z', '2026-02-29T00:00:00Z',
         '2026-10-13T23:60:00Z', '2026-10-13T10:00:00+08:99', '2026-10-13T10:00:00+25:00', 'abc']) {
         const r = await s.run('SELECT qiyu_julianday(?) AS a', { params: [v] })
         expect(r.rows[0]?.a, v).toBeNull()
       }
-      // 毫秒按十进制精确叠加（原生只到毫秒；6 位小数不能被截断）。
+      // 毫秒精度：亚毫秒部分不参与比较键（同一毫秒内的先后由原值兜底）。
       const r = await s.run("SELECT qiyu_julianday('2026-10-13T10:00:00.123456Z') - qiyu_julianday('2026-10-13T10:00:00Z') AS d")
-      // 差值再乘 86400 会放大浮点误差（天数 ~2.4e6，双精度分辨率 ~5e-10 天 ≈ 40µs），
-      // 容忍 0.2ms。
-      expect(Math.abs(Number(r.rows[0]?.d) * 86400 - 0.123456)).toBeLessThan(0.0002)
+      expect(r.rows[0]?.d).toBe(123)
     } finally { await s.close() }
   })
 
@@ -353,13 +355,20 @@ describe('SQLite 只读沙箱：严格时间比较键与上海日历日', () => 
   })
 })
 
-describe('SQLite 只读沙箱：解析 UDF 与 DuckDB TRY_CAST 同语义', () => {
+describe.skipIf(!NODE_OK)('SQLite 只读沙箱：解析 UDF 与 DuckDB TRY_CAST 同语义', () => {
   it('qiyu_try_int 接受与拒绝的形态（2026-12-02 对 DuckDB 实测）', async () => {
     const s = await openSqliteSandbox(cfg())
     try {
       const cases: Array<[string, unknown]> = [
         ['0x10', 16], ['0b10', 2], ['012', 12], ['1.0', 1], ['1e3', 1000],
         [' 1 ', 1], ['+1', 1], ['-0.5', -1], ['Infinity', null], ['NaN', null], ['abc', null],
+        // 与 DuckDB TRY_CAST 对拍（2026-12-02 实测）：分组下划线、2^53 以上小数、远离零取整
+        ['1_0', 10], ['1_000_000', 1000000],
+        ['9007199254740993.0', '9007199254740993'],
+        ['9007199254740992.5', '9007199254740993'],
+        ['9223372036854775807', '9223372036854775807'], ['9223372036854775808', null],
+        ['-1.5', -2], ['0.4', 0], ['1.5e1', 15], ['1e20', null],
+        ['1__0', null], ['_1', null], ['1_', null],
       ]
       for (const [input, want] of cases) {
         const r = await s.run('SELECT qiyu_try_int(?) AS v', { params: [input] })
@@ -374,6 +383,8 @@ describe('SQLite 只读沙箱：解析 UDF 与 DuckDB TRY_CAST 同语义', () =>
       const cases: Array<[string, unknown]> = [
         ['0x10', null], ['0b10', null], ['012', 12], ['1e3', 1000], [' 1.5 ', 1.5],
         ['1.2.3', null], ['Infinity', 'Infinity'], ['-inf', '-Infinity'], ['NaN', 'NaN'],
+        // DuckDB 实测：`TRY_CAST('1_0' AS DOUBLE)` → 10；非法下划线位置 → NULL。
+        ['1_0', 10], ['1_000.5', 1000.5], ['1__0', null], ['_1', null],
       ]
       for (const [input, want] of cases) {
         const r = await s.run('SELECT qiyu_try_double(?) AS v', { params: [input] })
@@ -383,7 +394,7 @@ describe('SQLite 只读沙箱：解析 UDF 与 DuckDB TRY_CAST 同语义', () =>
   })
 })
 
-describe('SQLite 只读沙箱：错误与资源', () => {
+describe.skipIf(!NODE_OK)('SQLite 只读沙箱：错误与资源', () => {
   it('未知表 → usage/query_error 且 cause 保留原生原文（供候选补算）', async () => {
     const s = await openSqliteSandbox(cfg())
     try {
@@ -520,8 +531,12 @@ setInterval(() => {}, 1000)
         })
         await new Promise((r) => setTimeout(r, 300))
         process.kill(parent.pid as number, sig)
-        const code = await new Promise<number | null>((resolve) => parent.on('exit', (c) => resolve(c)))
-        expect(code, sig).toBe(want)
+        const { exitCode, signalCode } = await new Promise<{ exitCode: number | null; signalCode: string | null }>(
+          (resolve) => parent.on('exit', (c, s) => resolve({ exitCode: c, signalCode: s })),
+        )
+        // `process.exit(130)` 在 POSIX 上仍是正常退出（code=130）；若信号先到达而被信号终止，
+        // Naive 结论是 signalCode=SIGTERM/SIGINT —— 那说明没接管信号，必须失败。
+        expect(exitCode, `${sig} exit code（signal=${String(signalCode)}）`).toBe(want)
       } finally {
         try { parent.kill('SIGKILL') } catch { /* 已退出 */ }
       }
