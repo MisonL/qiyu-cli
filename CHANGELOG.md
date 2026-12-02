@@ -5,6 +5,38 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.4.0] - 2026-12-02
+
+> 2026-12-02 发布：C2-read（SQLite 只读沙箱与读路径全链路）。读命令在 sqlite 后端上
+> 不再被能力闸门拒绝：`query` / `db tables` / `db describe` / `stats fields` / `resolve`
+> 与 ticket 名字解析都能读 sqlite 库，输出与 duckdb 后端逐字段一致。
+
+### 功能
+
+- **SQLite 只读沙箱（C2-read）**：三层与 DuckDB 等效 —— 只读打开（`readonly + fileMustExist`）、
+  `query_only` / `trusted_schema` / `hard_heap_limit` 加固并回读自检、语句头关键字白名单
+  （`SELECT` / `WITH` / `VALUES` / `EXPLAIN`）。查询在**独立子进程**里执行，超时由父进程
+  `SIGKILL`（better-sqlite3 同步调用无法从进程内打断）；`EXPLAIN [QUERY PLAN] PRAGMA/ATTACH/
+  DETACH/VACUUM` 拒绝（实测 `EXPLAIN PRAGMA query_only=OFF` 会真的执行该 PRAGMA）。
+- **读路径方言层**（`src/query/dialect.ts`，唯一方言决策点 + `src/store/catalog.ts` 目录选择器）：
+  时间形态/比较键/区间极值/覆盖统计按后端生成 SQL；sqlite 上的严格时间键（`qiyu_julianday`，
+  与 DuckDB `TIMESTAMPTZ` 同口径拒绝 `2026-02-30` 这类非法日期）与上海日历日、数值解析
+  （`qiyu_try_int` / `qiyu_try_double`）按 DuckDB `TRY_CAST` 的实测语义对齐。
+- **能力闸门放行 sqlite**（`READ_SANDBOX_BACKENDS = {duckdb, sqlite}`）；闭集之外的后端
+  （C2-pg / C2-mysql 未交付）仍 `usage` 拒绝。
+- **错误翻译**：SQLite 的 `no such table/column` → 候选名；`near "…"` → SQL 语法错误；
+  `database is locked` → `store_locked` 按 `readOnlyRetryMs` 重试。
+- **目录查询对坏对象降级**：引用已删底表的 view 等只让该对象的列「未知」并给 warning，
+  其余表照常列出；撞锁/超时/子进程崩溃不降级。
+
+### 已知边界
+
+- `--sql` 执行的是**后端方言**的 SQL（`TRY_CAST`/`SUMMARIZE` vs `pragma_table_info`/`json_each`）；
+  CLI 自己生成的查询（`--table`、`db tables`、`stats fields`）才保证跨后端等价。
+- SQLite 的 BLOB 输出为 `0x<hex>`、安全范围内 INTEGER 为数字（DuckDB 为文本/字符串，见 spec D7）。
+- 父进程被 `SIGKILL` 且子进程正卡在长查询时，子进程要等查询返回才退出（POSIX 无父进程
+  句柄监视；超时本身会 SIGKILL 子进程）。
+
 ## [0.3.0] - 2026-12-02
 
 > 2026-12-02 发布：tag `v0.3.0`（指向 main `b12df6a`，签名验证通过）+
