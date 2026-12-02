@@ -43,14 +43,12 @@ import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from '.
 import { SQLITE_OBJECT_KINDS_SQL, SQLITE_SV_COLUMNS_SQL, mapSqliteKindRows } from './catalog.js'
 import { planUpsert, upsertSql, upsertParams, assertUpsertRows } from './upsert.js'
 import { isModuleNotFound } from './retry.js'
+import { assertSqliteNodeVersion, sqliteDepError, SQLITE_DRIVER_SPEC } from './sqlite-runtime.js'
 import { DEFAULTS } from './config.js'
 import { storeInitCommand } from '../output.js'
 import type { QueryResult, Store, StoreConfig, StoreMode, WriteTx } from './types.js'
 
-/** better-sqlite3 的版本（depError 的安装 hint 与 README 同源）。 */
-const DRIVER_SPEC = 'better-sqlite3@13.2.0'
-/** SQLite 后端的最低 Node 版本（驱动 engines）。 */
-const MIN_NODE_MAJOR = 22
+/** better-sqlite3 的版本由 `sqlite-runtime.ts` 统一持有（读路径共用同一文案）。 */
 
 // —— better-sqlite3 的最小结构化类型（本文件不静态 import 原生模块，与 duckdb.ts 同模式）——
 interface SqliteStatement {
@@ -78,21 +76,6 @@ const defaultImporter: SqliteImporter = () => import('better-sqlite3')
 
 export interface SqliteDeps { importer?: SqliteImporter }
 
-/** 依赖缺失 / 原生绑定不匹配 → store_not_initialized（文案与 DuckDB 的 depError 同结构）。 */
-function depError(e: unknown): Error {
-  const mn = isModuleNotFound(e)
-  const msg = e instanceof Error ? e.message : String(e)
-  const bindingProblem = /bindings|NODE_MODULE_VERSION|Could not locate/i.test(msg)
-  const err = new Error(`无法加载 SQLite 依赖：${msg.slice(0, 400)}`)
-  ;(err as { kind?: string }).kind = 'store_not_initialized'
-  ;(err as { hint?: string }).hint = bindingProblem
-    ? `SQLite 后端需要 Node.js ≥${MIN_NODE_MAJOR}（${DRIVER_SPEC} 的 engines 要求）；`
-      + `当前 Node ${process.version} 上原生绑定不可用 —— 改用 duckdb 后端，或升级 Node 后重装：npm install ${DRIVER_SPEC}`
-    : mn?.missing.startsWith('better-sqlite3')
-      ? `未安装 SQLite 依赖。请在 qiyu-cli 的安装环境中运行：npm install ${DRIVER_SPEC}`
-      : `无法加载 ${DRIVER_SPEC}（原生模块）。请在 qiyu-cli 的安装环境中运行：npm install ${DRIVER_SPEC}`
-  return err
-}
 
 function usage(msg: string): Error {
   const e = new Error(msg)
@@ -320,21 +303,9 @@ export async function createSqliteStore(
     throw usage(`SQLite 数据库路径首尾含空白字符：${JSON.stringify(cfg.path)}。`
       + '请去掉首尾空白后重试（驱动会 trim 路径，与回显不一致）')
   }
-  // ⚠️ 运行时要求先于 import 检查（CodeRabbit 2026-12-02）：better-sqlite3 13.x 的
-  // engines 是 Node >=22，在 Node 20 上 npm 会**跳过**这个 optionalDependency ——
-  // 若只靠 import 失败兜底，用户会收到「请 npm install」而安装本身也必然失败。
-  const nodeMajor = Number(process.versions.node.split('.')[0])
-  if (nodeMajor < MIN_NODE_MAJOR) {
-    throw Object.assign(
-      new Error(`SQLite 后端要求 Node >= ${MIN_NODE_MAJOR}（当前 ${process.version}）：`
-        + `${DRIVER_SPEC} 不提供该版本的运行时支持`),
-      {
-        kind: 'store_not_initialized',
-        hint: `请升级 Node 到 >= ${MIN_NODE_MAJOR} 后重试；升级前请继续使用 duckdb 后端`
-          + '（--backend duckdb，或去掉显式的 sqlite 配置）',
-      },
-    )
-  }
+  // ⚠️ 运行时要求先于 import 检查（CodeRabbit 2026-12-02）：文案与读路径共用一个实现。
+  assertSqliteNodeVersion()
+
   let ctor: SqliteCtor
   try {
     const mod = await (deps.importer ?? defaultImporter)()
@@ -342,7 +313,7 @@ export async function createSqliteStore(
     ctor = (m.default ?? m) as SqliteCtor
     if (typeof ctor !== 'function') throw new Error('模块没有默认导出导出构造函数')
   } catch (e) {
-    throw depError(e)
+    throw sqliteDepError(e)
   }
   const rawBusy = cfg.options?.['busyTimeoutMs']
   const busyMs = typeof rawBusy === 'number' && Number.isInteger(rawBusy) && rawBusy >= 1 && rawBusy <= 600_000
@@ -367,7 +338,7 @@ export async function createSqliteStore(
     if (e instanceof Error && (e as { kind?: string }).kind !== undefined) throw e
     // 构造阶段的原生绑定失败（NODE_MODULE_VERSION / 找不到 binding）走同一安装 hint。
     if (/bindings|NODE_MODULE_VERSION|Could not locate/i.test(e instanceof Error ? e.message : '')) {
-      throw depError(e)
+      throw sqliteDepError(e)
     }
     throw translate(e, cfg.path)
   }

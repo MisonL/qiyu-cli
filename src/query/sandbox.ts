@@ -20,8 +20,9 @@
 // ⚠️ 依赖加载：`@duckdb/node-api` 只经 dynamic import（与 store/duckdb.ts 同款惰性边界）。
 import { isLockError, retryWithBackoff, isModuleNotFound, classifyOpenFailure, openFailureHint } from '../store/retry.js'
 import type { ErrorKind } from '../core/errors.js'
-import type { StoreConfig } from '../store/types.js'
+import type { BackendName, StoreConfig } from '../store/types.js'
 import { storeInitCommand } from '../output.js'
+import { deduplicateNames } from './column-names.js'
 import { isInterrupt, isLayer2Blocked, isExtensionAutoloadBlocked, isOutOfMemory, stripOomSolutions } from './native-error.js'
 
 export interface SandboxResult {
@@ -53,6 +54,7 @@ export const DEFAULT_TIMEOUT_HINT = '请缩小时间范围或加过滤条件，�
  */
 export function withTimeoutHint(session: SandboxSession, hint: string): SandboxSession {
   return {
+    backend: session.backend,
     run: (sql, opts) => session.run(sql, {
       ...opts, ...(opts?.timeoutHint === undefined ? { timeoutHint: hint } : {}),
     }),
@@ -61,6 +63,8 @@ export function withTimeoutHint(session: SandboxSession, hint: string): SandboxS
 }
 
 export interface SandboxSession {
+  /** 会话所连后端 —— 读路径选择目录/生成式 SQL 方言的唯一依据（C2-read D9）。 */
+  readonly backend: BackendName
   run(sql: string, opts?: SandboxRunOptions): Promise<SandboxResult>
   close(): Promise<void>
 }
@@ -236,14 +240,6 @@ function typeName(t: number): string {
  * 不加后缀 —— 实测 `SELECT a AS "__proto__", a AS "__proto__"` 返回两个 `"__proto__"`，
  * 而行对象只有 `{}`（键互相覆盖）。Map 没有这个洞。
  */
-function deduplicateNames(names: string[]): string[] {
-  const seen = new Map<string, number>()
-  return names.map((name) => {
-    const count = (seen.get(name) ?? 0) + 1
-    seen.set(name, count)
-    return count > 1 ? `${name}:${count - 1}` : name
-  })
-}
 
 
 /**
@@ -746,5 +742,5 @@ export async function openSandbox(cfg: StoreConfig, deps: SandboxDeps = {}): Pro
     closeRaw()
   }
 
-  return { run, close }
+  return { backend: 'duckdb', run, close }
 }
