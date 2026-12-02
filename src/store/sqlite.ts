@@ -24,7 +24,9 @@
 // ⚠️ WAL 与伴生文件：本实现**不启用 WAL**（D4 的伴生文件顾虑是 `-wal`/`-shm`；
 // 本实现自己的 `.lock` 是排他锁，不是数据文件，关闭即删、崩溃后由 pid 判定清理）。
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { closeSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs'
+import { closeSync, linkSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+import { randomBytes } from 'node:crypto'
 import { MIGRATIONS, tableByName, type MigrationExec, type TableDef } from './schema.js'
 import { objectKinds, isBaseTable, sameObjectName, type ObjectKind } from './object-kinds.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
@@ -130,13 +132,25 @@ function toJsonSafe(v: unknown): unknown {
   return v
 }
 
-/** 列名去重（与 @duckdb/node-api 的 `deduplicatedColumnNames()` 同规则：追加 `_1`、`_2`…）。 */
+/**
+ * 列名去重（与 @duckdb/node-api 的 `deduplicatedColumnNames()` 同规则：追加 `_1`、`_2`…）。
+ * ⚠️ 候选名必须同时避开**全部原名**与已分配的生成名（CodeRabbit 2026-12-02）：
+ * `SELECT 1 AS x, 2 AS x, 3 AS x_1` 若只按「出现次数」生成，会得到 `x, x_1, x_1`
+ * —— 第三个列覆盖了第二个的值。原名先整体保留，生成名逐个绕开。
+ */
 function dedupeColumns(names: string[]): string[] {
+  const reserved = new Set(names)
   const seen = new Map<string, number>()
+  const used: string[] = []
   return names.map((n) => {
     const k = seen.get(n) ?? 0
     seen.set(n, k + 1)
-    return k === 0 ? n : `${n}_${k}`
+    if (k === 0) { used.push(n); return n }
+    let i = k
+    let cand = `${n}_${i}`
+    while (reserved.has(cand) || used.includes(cand)) { i++; cand = `${n}_${i}` }
+    used.push(cand)
+    return cand
   })
 }
 
@@ -174,59 +188,137 @@ export function schemaVersionOf(r: Record<string, unknown> | undefined): {
 const SCHEMA_VERSION_STAT_SQL =
   'SELECT COUNT(*) AS n, MAX(version) AS v, typeof(MAX(version)) AS tv FROM schema_version'
 
-// —— 跨进程写者排他（本文件头 ②）：`<db>.lock` 文件锁 ——
-const LOCK_STALE_MS = 24 * 60 * 60 * 1000
+// —— 跨进程写者排他（本文件头 ②）：`<db>.lock` 协作标记 ——
+//
+// ⚠️ 语义边界（CodeRabbit 2026-12-02 评审后如实收敛）：**真正的写互斥由 SQLite 自身的
+// 文件锁保证**（`BEGIN IMMEDIATE` 取 RESERVED 锁，等锁受 `busy_timeout` 约束）。
+// 这个 `.lock` 文件是**协作标记**：让第二个 rw 进程尽早收到清晰的 `store_locked`，
+// 而不是等到写语句超时；它不单独承担数据一致性（一个可手改的普通文件也承担不了）。
+// 协议三条：
+//   · 释放前复核 **token**：迟到的 release 不能删掉抢占后新持有者的锁；
+//   · 抢占死进程的锁走「rename 到墓碑 → 复核内容 → 删除」：rename 原子，两个抢占者
+//     最多一个成功；复核失败（读取之后被换成了新锁）就放回并拒绝；
+//   · **无法识别的锁文件不删除**（可能是别的程序的同名文件）：拒绝并给人工出路的 hint。
+// 残余窗口如实记录：rename 复核与再次创建之间第三方仍可插入 —— 最坏是两个进程都拿到
+// `.lock`，写语句仍会被 SQLite 自身串行化，不会双写；本文件不声称文件锁绝对原子。
+const LOCK_RECLAIM_MARK = '.reclaim-'
 
-function writerLockedError(path: string, holder: string): Error {
+interface LockInfo { pid: number; at?: string; token?: string }
+
+function parseLock(raw: string): LockInfo | null {
+  try {
+    const v = JSON.parse(raw) as Record<string, unknown> | null
+    if (v === null || typeof v !== 'object') return null
+    const pid = v['pid']
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return null
+    return {
+      pid,
+      ...(typeof v['at'] === 'string' ? { at: v['at'] } : {}),
+      ...(typeof v['token'] === 'string' ? { token: v['token'] } : {}),
+    }
+  } catch { return null }
+}
+
+function lockOwnerAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true } catch (e) {
+    // EPERM = 进程存在但无权限发信号 → 存活；ESRCH（及其他）= 不存在。
+    return (e as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+/**
+ * 锁身份用**真实路径**（CodeRabbit 2026-12-02）：`/data/alias.sqlite` 是
+ * `/data/q.sqlite` 的符号链接时，两个字符串路径会得到两个 `.lock`，同一个库被两个
+ * rw Store 同时打开。库文件尚不存在（首次 init）时退到「真实父目录 + 文件名」。
+ */
+function lockPathFor(path: string): string {
+  let canonical = path
+  try { canonical = realpathSync(path) } catch {
+    try { canonical = join(realpathSync(dirname(path)), basename(path)) } catch { /* 父目录也不存在：用原串 */ }
+  }
+  return `${canonical}.lock`
+}
+
+function writerLockedError(path: string, holder: string, hintSuffix = ''): Error {
   const err = new Error(`SQLite 数据库正被另一个进程持有写锁：${path}（持有者：${holder}）`)
   ;(err as { kind?: string }).kind = 'store_locked'
   ;(err as { hint?: string }).hint = '另一个 qiyu 进程（同步/写入）正在使用这个库；等它结束后重试。'
-    + '若确认没有其他进程（例如上次崩溃留下的锁文件），删除 ' + `${path}.lock` + ' 后重试'
+    + '只有在确认没有 qiyu 进程、且该锁文件是崩溃残留时，才删除它后重试'
+    + hintSuffix
   return err
 }
 
-/** 尝试取写者锁；成功返回释放函数。活进程持有 → store_locked；死进程/损坏/陈旧 → 抢占一次。 */
+/**
+ * 尝试取写者锁；成功返回释放函数。
+ * 活进程持有 → store_locked；**死进程**遗留（pid 不存在）→ 原子抢占一次；
+ * 活进程的锁不因时间过期（CodeRabbit 2026-12-02：年龄不能推翻「持有者仍活着」）。
+ * pid 复用导致「死进程的号被无关进程占用」时不会自动抢占 —— 拒绝并提示人工确认。
+ */
 function acquireWriterLock(path: string): () => void {
-  const lockPath = `${path}.lock`
-  const acquire = (): (() => void) | null => {
+  const lockPath = lockPathFor(path)
+  const token = randomBytes(8).toString('hex')
+  const content = JSON.stringify({ pid: process.pid, at: new Date().toISOString(), token })
+  const create = (): (() => void) | null => {
     try {
       const fd = openSync(lockPath, 'wx')
-      try { writeSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() })) } finally { closeSync(fd) }
-      let released = false
-      return () => {
-        if (released) return
-        released = true
-        try { unlinkSync(lockPath) } catch { /* 已被清理/不可写：尽力而为 */ }
-      }
+      try { writeSync(fd, content) } finally { closeSync(fd) }
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
-      return null
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') return null
+      throw e
+    }
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      // 只删自己的锁：抢占发生后，旧持有者的 release 不能删掉新持有者的锁。
+      try {
+        if (parseLock(readFileSync(lockPath, 'utf8'))?.token !== token) return
+        unlinkSync(lockPath)
+      } catch { /* 已不存在/不可写：尽力而为 */ }
     }
   }
-  const first = acquire()
+  const first = create()
   if (first !== null) return first
-  // 已有锁：活进程 → 拒绝；死进程 / 无法解析 / 太旧（pid 复用兜底）→ 清掉重试一次。
-  let holder = '未知进程'
-  let stale = false
-  try {
-    const info = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown; at?: unknown }
-    const pid = typeof info.pid === 'number' ? info.pid : NaN
-    holder = Number.isFinite(pid) ? `pid ${pid}` : '无法识别的锁文件'
-    let alive = false
-    if (Number.isFinite(pid) && pid > 0) {
-      try { process.kill(pid, 0); alive = true } catch (pe) {
-        // EPERM = 进程存在但无权限发信号 → 视为存活；ESRCH = 不存在。
-        alive = (pe as NodeJS.ErrnoException).code === 'EPERM'
-      }
+
+  let raw = ''
+  let info: LockInfo | null = null
+  try { raw = readFileSync(lockPath, 'utf8'); info = parseLock(raw) } catch { /* 按无法识别处理 */ }
+  if (info === null) {
+    throw Object.assign(
+      new Error(`写锁文件无法识别：${lockPath}（内容不是本 CLI 的锁格式，未被删除）`),
+      {
+        kind: 'store_locked',
+        hint: '该文件不是本 CLI 写入的锁文件，可能属于其他程序 —— 请勿直接删除未知文件。'
+          + `确认它不是别的工具的锁后，可手工删除 ${lockPath} 再重试；`
+          + `若它是本 CLI 的锁但内容被截断/改写，删除前请先确认没有 qiyu 进程在写这个库`,
+      },
+    )
+  }
+  if (lockOwnerAlive(info.pid)) throw writerLockedError(path, `pid ${info.pid}`)
+
+  // 死进程遗留：rename 是原子的，两名抢占者最多一个成功。
+  const tomb = `${lockPath}${LOCK_RECLAIM_MARK}${process.pid}-${token}`
+  try { renameSync(lockPath, tomb) } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+      // 被别的抢占者先拿走了：再试一次创建。
+      const retry = create()
+      if (retry !== null) return retry
+      throw writerLockedError(path, '另一个进程（抢占竞态）')
     }
-    const at = typeof info.at === 'string' ? Date.parse(info.at) : NaN
-    stale = !alive || !Number.isFinite(at) || Date.now() - at > LOCK_STALE_MS
-  } catch { stale = true }
-  if (!stale) throw writerLockedError(path, holder)
-  try { unlinkSync(lockPath) } catch { /* 并发清理：忽略 */ }
-  const second = acquire()
+    throw e
+  }
+  let moved = ''
+  try { moved = readFileSync(tomb, 'utf8') } catch { /* 读失败按不匹配处理 */ }
+  if (moved !== raw) {
+    // 读取之后锁被换成了新持有者的：把新锁（rename 搬走的正是它）放回原位并拒绝。
+    try { linkSync(tomb, lockPath) } catch { /* 原位已有新锁：保留它 */ }
+    try { unlinkSync(tomb) } catch { /* 尽力而为 */ }
+    throw writerLockedError(path, '另一个进程（锁在读取后被替换）')
+  }
+  try { unlinkSync(tomb) } catch { /* 尽力而为 */ }
+  const second = create()
   if (second !== null) return second
-  throw writerLockedError(path, holder)
+  throw writerLockedError(path, `pid ${info.pid}（锁刚被其他进程抢占）`)
 }
 
 export async function createSqliteStore(
@@ -237,6 +329,21 @@ export async function createSqliteStore(
   if (cfg.path !== cfg.path.trim()) {
     throw usage(`SQLite 数据库路径首尾含空白字符：${JSON.stringify(cfg.path)}。`
       + '请去掉首尾空白后重试（驱动会 trim 路径，与回显不一致）')
+  }
+  // ⚠️ 运行时要求先于 import 检查（CodeRabbit 2026-12-02）：better-sqlite3 13.x 的
+  // engines 是 Node >=22，在 Node 20 上 npm 会**跳过**这个 optionalDependency ——
+  // 若只靠 import 失败兜底，用户会收到「请 npm install」而安装本身也必然失败。
+  const nodeMajor = Number(process.versions.node.split('.')[0])
+  if (nodeMajor < MIN_NODE_MAJOR) {
+    throw Object.assign(
+      new Error(`SQLite 后端要求 Node >= ${MIN_NODE_MAJOR}（当前 ${process.version}）：`
+        + `${DRIVER_SPEC} 不提供该版本的运行时支持`),
+      {
+        kind: 'store_not_initialized',
+        hint: `请升级 Node 到 >= ${MIN_NODE_MAJOR} 后重试；升级前请继续使用 duckdb 后端`
+          + '（--backend duckdb，或去掉显式的 sqlite 配置）',
+      },
+    )
   }
   let ctor: SqliteCtor
   try {
@@ -290,6 +397,26 @@ export async function createSqliteStore(
   }
   const assertNotClosed = (): void => {
     if (closed) throw usage('数据库连接已关闭')
+  }
+  /**
+   * 回滚未能确认 → 关闭连接并锁死本 Store（CodeRabbit 2026-12-02 major）。
+   * ROLLBACK 失败且驱动仍报告 `inTransaction` 时，连接上还留着该事务的未提交写入：
+   * 复用连接的话，后续读者可能看到它们、写者会在 BEGIN 处失败。此时关闭连接
+   * （`closed` 挡住全部门禁）并交回 internal，让下一次运行从干净的连接开始。
+   * 边界如实记录：better-sqlite3 没有 I/O 故障注入入口，本分支未通过实测触发；
+   * 判据是 ROLLBACK 之后对 `db.inTransaction` 的事后复核。
+   */
+  const retireAfterRollbackFailure = (cause: unknown): Error => {
+    try { db.close() } catch { /* 连接已坏：忽略 */ }
+    closed = true
+    try { releaseWriterLock() } catch { /* 尽力而为 */ }
+    const msg = cause instanceof Error ? cause.message : String(cause)
+    const err = new Error(`事务回滚未能确认（底层：${msg}）：为避免读到该事务的未提交数据，`
+      + '连接已关闭，库文件本身未被本次操作修改。请重新运行命令')
+    ;(err as { kind?: string }).kind = 'internal'
+    ;(err as { hint?: string }).hint = '重新运行刚才的命令即可（新进程会重新打开库）；'
+      + '若反复出现，请先备份库文件，再换 --db 新路径重建（不要指回问题文件）'
+    return err
   }
   const ownsTx = (token: symbol): boolean => activeTx === token && als.getStore() === token
   const txEndedError = (): Error => {
@@ -428,6 +555,10 @@ export async function createSqliteStore(
 
   const transaction = async <T>(fn: (tx: WriteTx) => Promise<T>): Promise<T> => {
     assertNotClosed()
+    // 事务已结束、但调用方仍带着旧令牌的异步上下文 → 迟到的续体：绝不能另开事务
+    //（与 withDb 同一条判据；CodeRabbit 2026-12-02 major：此前只有 withDb 挡，transaction
+    // 入口漏了这一档，延迟续体可以在旧事务回滚后开新事务并提交）。
+    if (activeTx === undefined && als.getStore() !== undefined) throw txEndedError()
     if (activeTx !== undefined) {
       if (als.getStore() === activeTx) throw usage('不得嵌套事务')
       throw concurrentError()
@@ -449,7 +580,9 @@ export async function createSqliteStore(
               doExec('COMMIT', true)
               return r
             } catch (e) {
-              try { if (db.inTransaction) doExec('ROLLBACK', true) } catch { /* 回滚失败不掩盖原错误 */ }
+              let unconfirmed = false
+              try { if (db.inTransaction) doExec('ROLLBACK', true) } catch { unconfirmed = db.inTransaction }
+              if (unconfirmed) throw retireAfterRollbackFailure(e)
               throw e
             }
           })
@@ -558,7 +691,9 @@ export async function createSqliteStore(
           doExec('COMMIT', true)
           return n
         } catch (e) {
-          try { if (db.inTransaction) doExec('ROLLBACK', true) } catch { /* 回滚失败不掩盖原错误 */ }
+          let unconfirmed = false
+          try { if (db.inTransaction) doExec('ROLLBACK', true) } catch { unconfirmed = db.inTransaction }
+          if (unconfirmed) throw retireAfterRollbackFailure(e)
           throw e
         }
       })
@@ -572,7 +707,9 @@ export async function createSqliteStore(
           doExec('COMMIT', true)
           return n
         } catch (e) {
-          try { if (db.inTransaction) doExec('ROLLBACK', true) } catch { /* 回滚失败不掩盖原错误 */ }
+          let unconfirmed = false
+          try { if (db.inTransaction) doExec('ROLLBACK', true) } catch { unconfirmed = db.inTransaction }
+          if (unconfirmed) throw retireAfterRollbackFailure(e)
           throw e
         }
       })

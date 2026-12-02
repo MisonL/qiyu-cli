@@ -7,7 +7,7 @@ import { describe, expect, it, afterEach } from 'vitest'
 // better-sqlite3 13 的 engines 是 Node >=22；CI 的 20.12 job 上这些用例跳过（后端本身
 // 在 Node 20 上会以 store_not_initialized + hint 拒绝，不是假能力）。
 const SQLITE_OK = Number(process.versions.node.split('.')[0]) >= 22
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSqliteStore } from '../../src/store/sqlite.js'
@@ -259,6 +259,49 @@ describe.skipIf(!SQLITE_OK)('锁与打开失败', () => {
     await b.close()
   })
 
+  it('无法识别的锁文件 → store_locked，且不删除（可能是别的程序的同名文件）', async () => {
+    const p = join(tmp(), 'q.db')
+    writeFileSync(`${p}.lock`, 'not-json-other-tool')
+    await expect(open(p)).rejects.toMatchObject({ kind: 'store_locked' })
+    expect(readFileSync(`${p}.lock`, 'utf8'), '不可识别的锁文件不得被删除/改写').toBe('not-json-other-tool')
+    rmSync(`${p}.lock`)
+  })
+
+  it('活进程持有的锁不因时间过期（年龄不能推翻持有者仍活着）', async () => {
+    const p = join(tmp(), 'q.db')
+    writeFileSync(`${p}.lock`, JSON.stringify({ pid: process.pid, at: '2000-01-01T00:00:00.000Z', token: 'x' }))
+    await expect(open(p)).rejects.toMatchObject({ kind: 'store_locked' })
+    expect(existsSync(`${p}.lock`)).toBe(true)
+    rmSync(`${p}.lock`)
+  })
+
+  it('释放只删自己的锁：锁被替换成其他持有者后，旧 release 不删它', async () => {
+    const p = join(tmp(), 'q.db')
+    const a = await open(p); await a.init()
+    writeFileSync(`${p}.lock`, JSON.stringify({ pid: 1, token: 'other-holder' }))
+    await a.close()
+    expect(existsSync(`${p}.lock`), '旧持有者的 release 删掉了新持有者的锁').toBe(true)
+    rmSync(`${p}.lock`)
+  })
+
+  it('旧事务结束后，带着旧令牌的延迟续体不得另开事务（ALS 判据）', async () => {
+    const p = join(tmp(), 'q.db')
+    const s = await open(p); await s.init()
+    let later: Promise<unknown> | undefined
+    let fire!: () => void
+    const timerFired = new Promise<void>((res) => { fire = res })
+    await s.transaction(async () => {
+      // 在事务上下文中创建的定时器继承 ALS 令牌 —— 事务回滚后它才触发
+      setTimeout(() => { later = s.transaction(async () => 1); fire() }, 0)
+      throw new Error('boom')
+    }).catch(() => undefined)
+    await timerFired
+    expect(later).toBeDefined()
+    await expect(later).rejects.toMatchObject({ kind: 'internal' })
+    expect(await s.count('staff')).toBe(0)
+    await s.close()
+  })
+
   it('跨进程写者排他：同一库的第二个 rw 打开被挡；关闭后可用；死进程留下的锁可抢占', async () => {
     const p = join(tmp(), 'q.db')
     const a = await open(p); await a.init()
@@ -286,6 +329,15 @@ describe.skipIf(!SQLITE_OK)('锁与打开失败', () => {
     const r = await s.query('SELECT 1 AS x, 2 AS x')
     expect(r.columns).toEqual(['x', 'x_1'])
     expect(r.rows).toEqual([{ x: 1, x_1: 2 }])
+    await s.close()
+  })
+
+  it('生成名要避开全部原名：`x, x, x_1` 不得产生两个 x_1 覆盖值', async () => {
+    const p = join(tmp(), 'q.db')
+    const s = await open(p); await s.init()
+    const r = await s.query('SELECT 1 AS x, 2 AS x, 3 AS x_1')
+    expect(r.columns).toEqual(['x', 'x_2', 'x_1'])
+    expect(r.rows).toEqual([{ x: 1, x_2: 2, x_1: 3 }])
     await s.close()
   })
 

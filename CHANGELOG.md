@@ -18,9 +18,11 @@
   - 身份指纹抽成 `src/store/foreign.ts`（两后端共用同一判据与文案）；
     upsert 行规划抽成 `src/store/upsert.ts`；命令层目录查询收敛到 `src/store/catalog.ts`；
     迁移改用语义原语 `MigrationExec.addColumnIfMissing`（SQLite 无 `ADD COLUMN IF NOT EXISTS`）。
-  - 锁语义如实记录：SQLite 读者不阻塞写者（`readOnlyRetryMs` 在该后端不生效）；
-    写者撞锁由 `store.options.busyTimeoutMs`（1–600000，默认 5000）约束，
-    超时 → `store_locked`；不启用 WAL（伴生文件会破坏单文件路径契约）。
+  - 锁语义如实记录：SQLite 的阻塞方向与 DuckDB 相反 —— **读者会挡住写者的提交**
+    （回滚日志模式），而读者自己不会被写者挡住打开与读取，因此 `readOnlyRetryMs`
+    （读者等写者的重试）在该后端没有对应面、不生效；写者等锁由
+    `store.options.busyTimeoutMs`（1–600000，默认 5000）约束，超时 → `store_locked`；
+    不启用 WAL（伴生文件会破坏单文件路径契约）。
   - 默认路径按后端分叉：`~/.qiyu/sqlite/qiyu.sqlite`；后端不按文件后缀推断。
 - **读路径能力闸门**：`src/store/capabilities.ts`（唯一实现点，挂在 `openGuardedSession`
   开头）——`query` / `db tables` / `db describe` / `stats fields` / `resolve` 与 ticket 的
@@ -32,7 +34,7 @@
 ### 文档
 
 - skill 契约版本 4 → 5：`errors.md` 的 `store_locked` 释义补 SQLite 语义
-  （只在写者撞写者时出现）。
+  （阻塞方向与 DuckDB 相反：SQLite 的读者会挡住写者的提交）。
 
 ## [0.2.5] - 2026-12-01
 

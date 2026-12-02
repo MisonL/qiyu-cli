@@ -37,9 +37,12 @@ export function assertReadPathBackend(cfg: StoreConfig, purpose: ReadPathPurpose
     `${PURPOSE_LABEL[purpose]} 目前只支持 duckdb 后端，不支持 ${cfg.backend}：`
     + '该命令的只读查询沙箱只有 DuckDB 实现（C2-read 未交付）。')
   ;(err as { kind?: string }).kind = 'usage'
+  // ⚠️ 只改 `--backend` 不够（CodeRabbit 2026-12-02）：本次很可能还带着 `--db xxx.sqlite`，
+  // 换后端不换路径会让 DuckDB 去打开那个 SQLite 文件。出路必须同时点名**库路径**。
   const alt = purpose === 'ticket-name-resolution'
     ? '，或把名字参数换成数字 id（数字 id 直接使用、不查本地库）'
     : '，或改用支持该后端的 store / sync 命令'
-  ;(err as { hint?: string }).hint = `改用 --backend duckdb${alt}`
+  ;(err as { hint?: string }).hint = '改用 --backend duckdb 并把 --db 指向 DuckDB 库路径'
+    + `（不能用本次的 ${cfg.backend} 文件）；不给 --db 时按配置解析存储路径${alt}`
   throw err
 }

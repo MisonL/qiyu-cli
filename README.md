@@ -164,12 +164,15 @@ shell 历史与 `ps` 输出里）。它把配置写到 `~/.config/qiyu/config.js
   `duckdb`（默认）或 `sqlite`。sqlite 后端把同一个 `Store` 契约落到一个 SQLite 文件上（默认
   `~/.qiyu/sqlite/qiyu.sqlite`，`--db` / `profiles.<name>.store.path` 照常可覆盖；后端
   **不按文件后缀推断**，只认这三层配置）。
-  ⚠️ `sqlite` 目前只覆盖**写路径**（`store init` / `store status` / `sync` 全族）；
+  ⚠️ `sqlite` 后端要求 **Node ≥ 22**（驱动 `better-sqlite3` 13.x 的 engines 下限；它在
+  Node 20 上不会被 npm 安装，CLI 会在导入前以 `store_not_initialized` 拒绝并提示升级或用
+  duckdb）。`sqlite` 目前只覆盖**写路径**（`store init` / `store status` / `sync` 全族）；
   只读查询族（`query` / `db tables` / `db describe` / `stats fields` / `resolve`，以及
   `qiyu ticket` 的名字参数）在 sqlite 后端上会在触库前以 `kind: usage` 拒绝（退出码 2，
   hint 给出 `--backend duckdb` 或「改用数字 id」的出路）——读路径沙箱的 SQLite 等效实现
   是 C2-read，尚未交付。`profiles.<name>.store.options` 里的内层键 `busyTimeoutMs`（1–600000，默认 5000）只约束
-  sqlite 写者等锁上限；SQLite 的读者不阻塞写者，`readOnlyRetryMs` 在该后端不生效。
+  sqlite 写者等锁上限；SQLite 的阻塞方向与 DuckDB 相反（读者会挡住写者的提交、读者自己
+  不被写者挡住），`readOnlyRetryMs`（读者等写者的重试）在该后端没有对应面、不生效。
 
 - ⚠️ `profiles.<name>.store.options` 的内层键**不做未知键校验**（内容由消费方解释）：在它里面把
   `knowledgeRobotIds` 拼成 `knowledgeRobotId` 不会被拒绝，只会静默不生效。改这一块时请对照

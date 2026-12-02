@@ -549,8 +549,10 @@ describe('恢复命令的漂移守卫（源码文本）', () => {
     expect(statsCode, 'stats fields 未把元数据 hint 传给前置探测')
       .toMatch(/openGuardedSession\(\{[\s\S]{0,200}?\}, 'stats', metadataTimeoutHint\)/)
     const queryCode = stripCommentLines(readFileSync(join(SRC, 'commands', 'query.ts'), 'utf8'))
+    // ⚠️ 判据用 query 自己的 purpose 判别（CodeRabbit 2026-12-02）：此前的 `'stats'`
+    // 在 query 已改传 `'query'` 后恒不命中 —— 断言名不副实。
     expect(queryCode, 'query 不得给自己套元数据口径的探测 hint')
-      .not.toMatch(/openGuardedSession\(\{[\s\S]{0,200}?\}, 'stats', metadataTimeoutHint\)/)
+      .not.toMatch(/openGuardedSession\(\{[\s\S]{0,200}?\}, 'query', metadataTimeoutHint\)/)
     // 文案本身：不得沿用 query 的口径、必须指向本次的库、占位符替换契约必须一并带上
     const hint = metadataTimeoutHint({ db: '/tmp/x/q.duckdb' })
     expect(hint).not.toContain('缩小时间范围')

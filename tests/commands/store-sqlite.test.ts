@@ -111,9 +111,11 @@ describe.skipIf(!SQLITE_OK)('SQLite 后端：sync status / verify 的前置检�
     if (code === 0) {
       expect(meta().field_notes).toBeTruthy()
     } else {
-      // 尚未同步过：允许 sync_not_run/ok:false，但**不得**是 internal/query 类错误
+      // 已成功 init 过的库必须被 sync 认出：只允许「尚未同步过」（sync_not_run）。
+      // 把 store_not_initialized 也算可接受会放过「sync 认不出已初始化的 SQLite 目录」回归
+      //（CodeRabbit 2026-12-02）。
       const e = body.error as Record<string, unknown>
-      expect(['sync_not_run', 'store_not_initialized']).toContain(e.kind)
+      expect(e.kind).toBe('sync_not_run')
       expect(String(e.message)).not.toMatch(/information_schema|Catalog Error|Binder Error/i)
     }
   })
