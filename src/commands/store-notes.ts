@@ -20,7 +20,9 @@ export function storeFieldNotes(): Record<string, string> {
   return {
     path: '实际生效的库文件路径（--db / QIYU_DB_PATH / 配置文件 / 默认值解析之后的结果），'
       + '不是配置文件里的原始写法',
-    backend: '存储后端。当前恒为 duckdb —— 只有这一个取值，不要据此分支',
+    backend: '存储后端：duckdb 或 sqlite（由 --backend / QIYU_STORE_BACKEND / 配置文件决定）。'
+      + '⚠️ 只读查询族（query / db / stats / resolve 与 ticket 的名字解析）目前仅支持 duckdb —— '
+      + '在 sqlite 后端上这些命令会在触库前拒绝（C2-read 未交付）',
     config_path: '配置文件路径。⚠️ 它不是库路径：库在 path，配置在这里',
     config_exists: '命令执行时配置文件是否存在。false 不代表存储不可用 —— '
       + '用 --db、环境变量或默认路径照样能工作，store init 也不写配置文件',

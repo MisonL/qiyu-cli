@@ -161,11 +161,16 @@ export function describeArgs(args: readonly string[]): string {
  * cmd.exe 不识别单引号、`&` 在引号外仍会切命令，**不要把 win32 的 hint 原样粘进
  * cmd.exe**。这两个边界都如实记录，不假装一种引号能通吃所有 shell。
  */
-export function storeInitCommand(path: string, profileFlag?: string): string {
+export function storeInitCommand(path: string, profileFlag?: string, backendFlag?: string): string {
   // 档名随路径一起带出（口径同 syncRunCommand）：store init 也要落
   // profiles.<name>.robots / store.options，重建出的库才是同一组数据。
   return `qiyu store init --db ${shellArg(path)}`
     + (profileFlag === undefined ? '' : ` --profile ${shellArg(profileFlag)}`)
+    // ⚠️ 后端同样必须回显（Codex 2026-12-01 评审 major）：`--backend sqlite` 建的库，
+    // 恢复命令省略后端会在配置默认（duckdb）上建出**错误格式**的新库。只接显式来源
+    // （`resolveStoreConfig().backendFlag`）—— 配置派生的后端由恢复命令重新解析同一份
+    // 配置得到，钉进 hint 反而会在配置变更后失真。
+    + (backendFlag === undefined ? '' : ` --backend ${shellArg(backendFlag)}`)
 }
 
 /**
@@ -175,9 +180,11 @@ export function storeInitCommand(path: string, profileFlag?: string): string {
  * `--profile default` 会触发「点名档必须存在」守卫，在 profiles 非空且无 default 档时
  * 反而让恢复命令失败。
  */
-export function syncRunCommand(path: string, profileFlag?: string): string {
+export function syncRunCommand(path: string, profileFlag?: string, backendFlag?: string): string {
   return `qiyu sync run --db ${shellArg(path)}`
     + (profileFlag === undefined ? '' : ` --profile ${shellArg(profileFlag)}`)
+    // 后端与 storeInitCommand 同一条规则：不回显显式 `--backend` 会落到配置默认后端上。
+    + (backendFlag === undefined ? '' : ` --backend ${shellArg(backendFlag)}`)
 }
 
 /**
@@ -189,25 +196,41 @@ export function syncRunCommand(path: string, profileFlag?: string): string {
  * `db` 常是**已解析出的绝对路径**（命令层 `opened.dbPath`）；前置闭集校验阶段
  * （尚未解析）传用户原始 flag 值，语义仍是「复现本次选择」。
  */
-export interface StoreLocation { db?: string; profile?: string }
+export interface StoreLocation {
+  db?: string
+  profile?: string
+  /**
+   * 本次**有显式来源**的后端（`resolveStoreConfig().backendFlag`，配置派生不传）——
+   * 恢复/诊断命令不带上它，在「配置默认 sqlite、本次显式 --backend duckdb」时会被
+   * 重新解析成 sqlite，得到错误的库格式或能力闸门拒绝（Codex 2026-12-02 复审）。
+   */
+  backend?: string
+}
 
 /**
  * 从**尚未解析**的 `--db`/`--profile` 原始取值构造定位（前置闭集校验阶段的用法）。
  * 两者都没给 → `undefined`（渲染不带任何 flag，等价于默认解析）。
  */
 export function storeLocationFromFlags(
-  flags: { db?: string; profile?: string },
+  flags: { db?: string; profile?: string; backend?: string },
 ): StoreLocation | undefined {
-  if (flags.db === undefined && flags.profile === undefined) return undefined
+  if (flags.db === undefined && flags.profile === undefined && flags.backend === undefined) return undefined
   const loc: StoreLocation = {}
   if (flags.db !== undefined) loc.db = flags.db
   if (flags.profile !== undefined) loc.profile = flags.profile
+  // 显式 --backend 同样回显（Codex 2026-12-02 第二轮）：诊断命令不带它会在「配置默认
+  // sqlite、本次显式 duckdb」时解析到错误后端。此阶段配置已解析成功，取值已校验。
+  if (flags.backend !== undefined) loc.backend = flags.backend
   return loc
 }
 
 /** 已解析出的库路径/档名 → 定位（命令层 `opened` 的用法）。 */
-export function storeLocationOf(db: string, profile?: string): StoreLocation {
-  return profile === undefined ? { db } : { db, profile }
+export function storeLocationOf(db: string, profile?: string, backend?: string): StoreLocation {
+  return {
+    db,
+    ...(profile !== undefined ? { profile } : {}),
+    ...(backend !== undefined ? { backend } : {}),
+  }
 }
 
 /** `--db <p> [--profile <q>]`（带前导空格）；两者都没有时返回空串。 */
@@ -216,6 +239,7 @@ export function storeLocationFlags(loc?: StoreLocation): string {
   let s = ''
   if (loc.db !== undefined) s += ` --db ${shellArg(loc.db)}`
   if (loc.profile !== undefined) s += ` --profile ${shellArg(loc.profile)}`
+  if (loc.backend !== undefined) s += ` --backend ${shellArg(loc.backend)}`
   return s
 }
 

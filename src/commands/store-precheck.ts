@@ -22,6 +22,7 @@ import { lstatSync, statSync } from 'node:fs'
 import { fail, storeInitCommand } from '../output.js'
 import type { ErrorInput } from '../output.js'
 import { TABLES } from '../store/schema.js'
+import { DUCKDB_OBJECT_KINDS_SQL, DUCKDB_SV_COLUMNS_SQL } from '../store/catalog.js'
 import { objectKinds, isBaseTable, sameObjectName } from '../store/object-kinds.js'
 import { missingTableCauses } from '../query/errors.js'
 
@@ -33,13 +34,13 @@ import { missingTableCauses } from '../query/errors.js'
  * （都是「跑一次 store init」），文案因此也必须同源 —— 各写一份就是下一次漂移的种子
  * （本轮 `store-precheck-single-source.test.ts` 的指纹扫描正是从 `sync-run.ts` 抓到它的）。
  */
-export function storeNotInitializedHint(path: string): string {
-  return '数据库尚未初始化。请先运行：' + storeInitCommand(path)
+export function storeNotInitializedHint(path: string, backendFlag?: string): string {
+  return '数据库尚未初始化。请先运行：' + storeInitCommand(path, undefined, backendFlag)
 }
 
 /** `--db` 指向**目录**时的 hint。 */
 export const DIRECTORY_DB_HINT =
-  '--db 指向的是目录而非数据库文件，请给出 .duckdb 数据库文件路径'
+  '--db 指向的是目录而非数据库文件，请给出数据库文件路径'
 
 /**
  * `--db` 指向目录以外的非普通文件（命名管道 / 设备 / 套接字）时的 hint。
@@ -47,7 +48,7 @@ export const DIRECTORY_DB_HINT =
  * Agent 会去查自己是不是传了目录（它没有），而真正要做的只是换个路径。
  */
 export const NON_REGULAR_DB_HINT =
-  '--db 指向的不是普通文件（命名管道 / 设备 / 套接字等特殊文件），请给出 .duckdb 数据库文件路径'
+  '--db 指向的不是普通文件（命名管道 / 设备 / 套接字等特殊文件），请给出数据库文件路径'
 
 /**
  * 非普通文件的 hint —— 按 `stat` 的**实际结果**分形。
@@ -108,8 +109,10 @@ function danglingSymlinkHint(path: string): string | null {
  *
  * hint 一律指向 `qiyu store init` 的**完整命令**（带本次 `--db` 绝对路径）——
  * 裸命令会作用在默认库上，逐字执行即死循环（`tests/store-hint-selection.test.ts`）。
+ * `backendFlag`：本次**显式来源**的后端（`resolveStoreConfig().backendFlag`，配置派生不传），
+ * 见 `storeNotInitializedHint`。
  */
-export function statGuard(path: string): number | null {
+export function statGuard(path: string, backendFlag?: string): number | null {
   let st: ReturnType<typeof statSync>
   try { st = statSync(path) } catch (e) {
     if ((e as { code?: string }).code === 'ENOENT') {
@@ -128,7 +131,7 @@ export function statGuard(path: string): number | null {
       return fail({
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
         message: `数据库文件不存在：${path}`,
-        hint: storeNotInitializedHint(path),
+        hint: storeNotInitializedHint(path, backendFlag),
       })
     }
     return fail({
@@ -202,8 +205,7 @@ export function undeclaredTablesWarning(undeclared: readonly string[]): string[]
  * `SELECT COUNT(*) FROM "tickets"` 执行的是那个 view），而本 CLI 的表名全是小写。
  * 判据见 `nonBaseTables()`：按「声明 vs 实际」比对，声明名一律小写，所以元数据必须保留原样。
  */
-export const OBJECT_KINDS_SQL =
-  "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema='main'"
+export const OBJECT_KINDS_SQL = DUCKDB_OBJECT_KINDS_SQL
 
 /**
  * 目录类 SQL（`OBJECT_KINDS_SQL` / `SCHEMA_VERSION_COLUMNS_SQL`）经查询沙箱执行时的行数上限 ——
@@ -273,13 +275,13 @@ export function nonBaseTablesWarning(nonBase: readonly string[]): string[] | und
  * 两半都为空 → `undefined`（`meta.warnings` 是条件键）。
  */
 export function storeTablesWarnings(
-  names: readonly string[], path: string, profileFlag?: string,
+  names: readonly string[], path: string, profileFlag?: string, backendFlag?: string,
 ): string[] | undefined {
   const warnings: string[] = []
   const missing = declaredMissingTables(names)
   if (missing.length > 0) {
     warnings.push(`声明有而库中无：${missing.join('、')}。这些表不出现在 tables 中。`
-      + missingTableCauses(path, profileFlag))
+      + missingTableCauses(path, profileFlag, backendFlag))
   }
   warnings.push(...(undeclaredTablesWarning(undeclaredTables(names)) ?? []))
   return warnings.length > 0 ? warnings : undefined
@@ -291,9 +293,7 @@ export function storeTablesWarnings(
  * 列名原样返回（调用方按 `versionColumns` 判），表名匹配交给 DuckDB 解析器 —— 它在
  * 目录表上不区分大小写，`"SCHEMA_VERSION"` 表同样会返回它的列。
  */
-export const SCHEMA_VERSION_COLUMNS_SQL =
-  "SELECT column_name FROM information_schema.columns WHERE table_schema='main' "
-  + "AND lower(table_name)='schema_version'"
+export const SCHEMA_VERSION_COLUMNS_SQL = DUCKDB_SV_COLUMNS_SQL
 
 /**
  * 库结构校验：已有 `schema_version` → `null`；否则给出**按成因分形**的失败载荷。
@@ -313,6 +313,7 @@ export const SCHEMA_VERSION_COLUMNS_SQL =
  */
 export function schemaVersionMissing(
   path: string, names: readonly string[], versionColumns?: readonly string[],
+  backendFlag?: string,
 ): ErrorInput | null {
   // ⚠️ 存在性同样大小写不敏感（Codex PR#76，与上面列名那条同一理由）：库里的
   // `"SCHEMA_VERSION"` 表会被后续按小写名的查询解析到，按精确比较会把它当成「缺表」。
@@ -338,6 +339,6 @@ export function schemaVersionMissing(
     message: `数据库结构不完整（缺表）：${path}`,
     hint: names.length > 0
       ? '目标数据库不是本 CLI 创建的，请换 --db 路径'
-      : '空库（无任何表）。请先运行：' + storeInitCommand(path),
+      : '空库（无任何表）。请先运行：' + storeInitCommand(path, undefined, backendFlag),
   }
 }

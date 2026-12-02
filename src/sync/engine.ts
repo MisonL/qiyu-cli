@@ -179,16 +179,18 @@ function isNotAnTableError(raw: string): boolean {
  * `query --table`、`stats fields` 同一套恢复动作 —— 否则 Agent 只会反复重跑 `sync run`。
  * 不回显 DuckDB 原文里被操作的对象名（那是用户自己的表名，不是故障点；原文对 Agent 无益）。
  */
-function writeFailedDetail(e: unknown, ctx: { storeLocation?: { db: string; profileFlag?: string } }): string {
+function writeFailedDetail(e: unknown, ctx: {
+  storeLocation?: { db: string; profileFlag?: string; backendFlag?: string }
+}): string {
   const raw = textOf(e)
   if (!isNotAnTableError(raw)) return failDetail('落库失败', e)
   const loc = ctx.storeLocation
   const rebuild = loc === undefined
-    ? '先备份旧库文件，再把 --db 换成新的 .duckdb 路径跑 qiyu store init 建库、'
+    ? '先备份旧库文件，再把 --db 换成新的数据库文件路径跑 qiyu store init 建库、'
       + 'qiyu sync run 重新拉取（不要指回出问题的文件）'
-    : '先备份旧库文件，再把 --db 换成新的 .duckdb 路径跑 '
-      + storeInitCommand('<新路径>', loc.profileFlag) + ' 建库、'
-      + syncRunCommand('<新路径>', loc.profileFlag) + ' 重新拉取'
+    : '先备份旧库文件，再把 --db 换成新的数据库文件路径跑 '
+      + storeInitCommand('<新路径>', loc.profileFlag, loc.backendFlag) + ' 建库、'
+      + syncRunCommand('<新路径>', loc.profileFlag, loc.backendFlag) + ' 重新拉取'
       + '（把 <新路径> 整段替换成新路径，不要指回出问题的文件）'
   return '落库失败：本 CLI 的一张声明表在库里不是基表（view 等，写入被库拒绝）。'
     + '执行它的主体会读到旧数据或直接失败。' + rebuild

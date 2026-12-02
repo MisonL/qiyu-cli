@@ -538,6 +538,15 @@ Agent 拿到的是 405/404 或 302+HTML，这正是触发"漫长的自我调试"
 | **嵌入式（默认）** | `@duckdb/node-api` 原生绑定 | 列式存储，适合行级会话数据分析 |
 | 外部 | Kysely + driver | Postgres / MySQL / SQLite |
 
+> **交付状态（2026-12-01 回写）**：**SQLite** 已作为第二个后端交付（C2-core）——
+> 实现为 `src/store/sqlite.ts`（`better-sqlite3`，optionalDependency 惰性加载），
+> `store init/status` 与 `sync` 全族在 SQLite 上工作，跨引擎一致性由
+> `tests/store/backend-parity.test.ts` 钉住；**未引入 Kysely**（`Store` 契约是原生 SQL
+> + 位置参数，查询构造器无消费点；PG/MySQL 段重新评估）。**读路径**（`query` / `db` /
+> `stats` / `resolve` 与 ticket 名字解析）的只读沙箱**仍只有 DuckDB 实现**：SQLite 后端上
+> 由 `src/store/capabilities.ts` 的闸门在触库前明确拒绝（C2-read 未交付）。
+> **PG / MySQL 尚未启动**（C2-pg / C2-mysql 两段独立 spec）。
+
 > 一旦纳入会话明细，数据量就变成**行级**（数百万行），这正是 DuckDB 的 OLAP 优势所在。
 
 Kysely **没有官方的 DuckDB dialect**（内置只有 5 种：PG/MySQL/MSSQL/SQLite/PGlite），因此 DuckDB 走原生 API。

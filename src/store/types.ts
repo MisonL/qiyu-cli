@@ -1,8 +1,10 @@
 // src/store/types.ts
 // ⚠️ 本文件**不得**出现任何 DuckDB 类型（DuckDBInstance / getRowObjectsJson …）——
-// C2 接外部后端时只新增 kysely.ts 与 BackendName 成员，不改本文件的方法签名。
+// C2 接外部后端时只新增实现文件与 BackendName 成员，不改本文件的方法签名。
+// C2-core（2026-12-01）：新增 'sqlite'（实现 `store/sqlite.ts`）；读路径命令在
+// sqlite 后端上由 `store/capabilities.ts` 的闸门明确拒绝（C2-read 未交付）。
 
-export type BackendName = 'duckdb'
+export type BackendName = 'duckdb' | 'sqlite'
 export type StoreMode = 'ro' | 'rw'
 
 export interface StoreConfig {

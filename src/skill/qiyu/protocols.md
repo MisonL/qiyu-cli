@@ -66,8 +66,11 @@
      它只核对同步状态记录（实测中窗失败的库同样给 `drift: []` + 退出码 0），快照任务另有
      上游行数核对。windowed 的完整性要另行核对两处：`sync status` 的 `gaps` 与
      `resolved_range`，以及 `sync run` 的 `windows.skipped`（status/verify 都不输出它）。
-   - ⚠️ `locked: true` 是**残留的写者章**（上一轮被强杀），不是「正在同步中」——真持锁的
-     写者会让 `sync status` 先退避等待，等到后读到的是那一轮的结果。重跑 `sync run` 即可。
+   - ⚠️ `locked: true` 是**未清理的写者章**，含义按后端看：duckdb 后端上它不是「正在同步中」
+     ——真持锁的写者会让 `sync status` 先退避等待，读到 `true` 说明是上一轮被强杀留下的
+     残留章，重跑 `sync run` 即可；sqlite 后端上读者不被写者挡住，`true` 也可能就是正在
+     进行的同步（对照 `range_status: pending` 与 `last_synced_at`），确认没有 qiyu 进程在
+     跑后仍是 `true` 才是残留章。
 3. **真的没有数据**。
 
 报告 0 行时写「查询窗口 X 到 Y 内 0 行」，并说明排除了哪几种成因；不要写「系统里没有」。

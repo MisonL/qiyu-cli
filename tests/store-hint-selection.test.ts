@@ -390,6 +390,14 @@ describe('恢复命令指向本次的库（真 DuckDB）', () => {
     }
     // shellArg 是可注入平台的纯函数，与命令渲染器共用同一实现
     expect(storeInitCommand('/tmp/q.db')).toBe('qiyu store init --db /tmp/q.db')
+    // 显式来源的后端随恢复命令回显（Codex 2026-12-01 major）：`--backend sqlite` 建的库，
+    // 恢复命令省略后端会按配置默认（duckdb）建出**错误格式**的新库。
+    expect(storeInitCommand('/tmp/q.db', undefined, 'sqlite'))
+      .toBe('qiyu store init --db /tmp/q.db --backend sqlite')
+    expect(storeInitCommand('/tmp/q.db', 'alpha', 'sqlite'))
+      .toBe('qiyu store init --db /tmp/q.db --profile alpha --backend sqlite')
+    expect(syncRunCommand('/tmp/q.db', undefined, 'sqlite'))
+      .toBe('qiyu sync run --db /tmp/q.db --backend sqlite')
   })
 
   it('--profile 选中的档名随恢复命令回显（sync run 的 robotId 注入面按档读）', async () => {
@@ -421,6 +429,44 @@ describe('恢复命令指向本次的库（真 DuckDB）', () => {
     out = ''
     expect(await syncCommand(['install', '--schedule', '0 2 * * *', '--db', db])).toBe(1)
     expect(String(errorOf().hint)).not.toContain('--profile')
+  })
+
+  it('显式 --backend 随恢复命令回显（配置默认 sqlite 时也不能把重跑建议打偏后端）', async () => {
+    // 配置默认 sqlite、本次显式 --backend duckdb：不带 --backend 的恢复命令会解析回 sqlite
+    //（Codex 2026-12-02 复审：verify/install 与 query/stats/resolve 的 hint 曾漏掉它）。
+    mkdirSync(join(dir, '.config', 'qiyu'), { recursive: true, mode: 0o700 })
+    writeFileSync(join(dir, '.config', 'qiyu', 'config.json'),
+      JSON.stringify({ profiles: { default: { store: { backend: 'sqlite' } } } }))
+    const db = dbPath('b.duckdb')
+    out = ''
+    expect(await storeCommand(['init', '--backend', 'duckdb', '--db', db])).toBe(0)
+
+    // install 的 sync_not_run hint
+    out = ''
+    expect(await syncCommand(['install', '--schedule', '0 2 * * *', '--backend', 'duckdb', '--db', db]))
+      .toBe(1)
+    expect(String(errorOf().hint)).toContain('--backend duckdb')
+
+    // verify 的 state_pending detail
+    const s = await createDuckDbStore(
+      { backend: 'duckdb', path: db, readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    try {
+      await s.transaction(async (tx) => { await markPending(tx, 'reports.overview') })
+    } finally { await s.close() }
+    out = ''
+    expect(await syncCommand(['verify', 'reports.overview', '--backend', 'duckdb', '--db', db])).toBe(1)
+    const tasks = (JSON.parse(out).data as {
+      tasks: Array<{ drift: Array<{ kind: string; detail: string }> }>
+    }).tasks
+    const drift = tasks[0]!.drift.find((d) => d.kind === 'state_pending')
+    expect(drift, JSON.stringify(tasks)).toBeDefined()
+    expect(drift!.detail).toContain('--backend duckdb')
+
+    // 读路径的 warning（空表 → 建议 sync run）同样回显
+    out = ''
+    expect(await queryCommand(['--table', 'sessions', '--backend', 'duckdb', '--db', db])).toBe(0)
+    const w = (meta().warnings ?? []) as string[]
+    expect(w.some((x) => x.includes('--backend duckdb')), w.join('\n')).toBe(true)
   })
 
   it('sync verify 的 state_pending detail 也带 --db（重跑建议同样不能打偏库）', async () => {
@@ -536,13 +582,15 @@ describe('恢复命令的漂移守卫（源码文本）', () => {
       .not.toMatch(/\bsession\.run\(\s*"SELECT table_name FROM information_schema/)
     // 元数据命令必须把渲染器传进去；query 不得传（否则探测给出「改用 qiyu query --sql」）
     expect(dbCode, 'db tables/describe 未把元数据 hint 传给前置探测')
-      .toMatch(/openGuardedSession\(flags, metadataTimeoutHint\)/)
+      .toMatch(/openGuardedSession\(flags, 'db', metadataTimeoutHint\)/)
     const statsCode = stripCommentLines(readFileSync(join(SRC, 'commands', 'stats.ts'), 'utf8'))
     expect(statsCode, 'stats fields 未把元数据 hint 传给前置探测')
-      .toMatch(/openGuardedSession\(\{[\s\S]{0,200}?\}, metadataTimeoutHint\)/)
+      .toMatch(/openGuardedSession\(\{[\s\S]{0,200}?\}, 'stats', metadataTimeoutHint\)/)
     const queryCode = stripCommentLines(readFileSync(join(SRC, 'commands', 'query.ts'), 'utf8'))
+    // ⚠️ 判据用 query 自己的 purpose 判别（CodeRabbit 2026-12-02）：此前的 `'stats'`
+    // 在 query 已改传 `'query'` 后恒不命中 —— 断言名不副实。
     expect(queryCode, 'query 不得给自己套元数据口径的探测 hint')
-      .not.toMatch(/openGuardedSession\(\{[\s\S]{0,200}?\}, metadataTimeoutHint\)/)
+      .not.toMatch(/openGuardedSession\(\{[\s\S]{0,200}?\}, 'query', metadataTimeoutHint\)/)
     // 文案本身：不得沿用 query 的口径、必须指向本次的库、占位符替换契约必须一并带上
     const hint = metadataTimeoutHint({ db: '/tmp/x/q.duckdb' })
     expect(hint).not.toContain('缩小时间范围')

@@ -28,7 +28,8 @@
 import { homedir } from 'node:os'
 import { mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { SCHEMA_VERSION_COLUMNS_SQL, statGuard, schemaVersionMissing, OBJECT_KINDS_SQL, nonBaseTables, sameObjectName } from './store-precheck.js'
+import { statGuard, schemaVersionMissing, nonBaseTables, sameObjectName } from './store-precheck.js'
+import { queryObjectKinds, querySchemaVersionColumns } from '../store/catalog.js'
 import { SYNC_TASKS, taskById, UNSUPPORTED_DATASETS } from '../sync/registry.js'
 import { listGaps, listWatermarks } from '../sync/state.js'
 import type { SyncTask } from '../sync/types.js'
@@ -222,7 +223,8 @@ function selectTasks(ids: string[]): SyncTask[] | number {
 interface StoreFlags { db?: string; profile?: string; backend?: string }
 
 function resolveConfig(flags: StoreFlags): {
-  path: string; backend: string; config: Parameters<typeof openStore>[0]; profileFlag?: string
+  path: string; backend: string; config: Parameters<typeof openStore>[0]
+  profileFlag?: string; backendFlag?: string
 } {
   const resolved = resolveStoreConfig({
     flags,
@@ -231,6 +233,8 @@ function resolveConfig(flags: StoreFlags): {
   return {
     path: resolved.config.path, backend: resolved.config.backend, config: resolved.config,
     ...(resolved.profileFlag !== undefined ? { profileFlag: resolved.profileFlag } : {}),
+    // 显式来源的后端（C2-core）：恢复命令 hint 必须回显，否则按配置默认建出错误格式的库。
+    ...(resolved.backendFlag !== undefined ? { backendFlag: resolved.backendFlag } : {}),
   }
 }
 
@@ -238,20 +242,20 @@ function resolveConfig(flags: StoreFlags): {
 
 /** 打开 ro 库；结构不完整（缺 schema_version）视为「不是本 CLI 创建的库」。 */
 async function openRo(
-  config: Parameters<typeof openStore>[0], profileFlag?: string,
+  config: Parameters<typeof openStore>[0], profileFlag?: string, backendFlag?: string,
 ): Promise<{ store?: Store; code?: number }> {
   let store: Store
   try {
     store = await openStore(config, 'ro')
-  } catch (e) { return { code: thrownToExit(e, profileFlag) } }
+  } catch (e) { return { code: thrownToExit(e, profileFlag, backendFlag) } }
   try {
     const names = await store.tables()
     // ⚠️ 表名不是身份证明（2026-11-07 审查实测）：他人工具的 schema_version 可能没有
     // version 列 —— 只认表名会让后续查询落 internal，把「不是本 CLI 的库」说成损坏。
     const versionColumns = names.some((n) => sameObjectName('schema_version', n))
-      ? (await store.query(SCHEMA_VERSION_COLUMNS_SQL)).rows.map((r) => String(r.column_name))
+      ? await querySchemaVersionColumns(store, config.backend)
       : undefined
-    const missing = schemaVersionMissing(config.path, names, versionColumns)
+    const missing = schemaVersionMissing(config.path, names, versionColumns, backendFlag)
     if (missing !== null) {
       await store.close()
       // 成因分形在共享实现里（有表无 schema_version = 他人库 → 换路径；
@@ -261,7 +265,7 @@ async function openRo(
     return { store }
   } catch (e) {
     try { await store.close() } catch { /* 清理错误不掩盖原异常 */ }
-    return { code: thrownToExit(e, profileFlag) }
+    return { code: thrownToExit(e, profileFlag, backendFlag) }
   }
 }
 
@@ -299,9 +303,9 @@ async function syncStatus(argv: string[]): Promise<number> {
     // （含凭证且权限过宽 —— 退出码 1、只能由人 chmod）。包成 usageFail 会把它降级成
     // 「改参数重来」退出码 2 并丢掉 hint，与 auth/api 那条路径的说法相反。
   } catch (e) { return failFromTagged(e) }
-  const guarded = statGuard(resolved.path)
+  const guarded = statGuard(resolved.path, resolved.backendFlag)
   if (guarded !== null) return guarded
-  const opened = await openRo(resolved.config, resolved.profileFlag)
+  const opened = await openRo(resolved.config, resolved.profileFlag, resolved.backendFlag)
   if (opened.code !== undefined || !opened.store) return opened.code ?? 1
   const store = opened.store
 
@@ -341,7 +345,7 @@ async function syncStatus(argv: string[]): Promise<number> {
     })
     return ok({ tasks: tasksOut }, { field_notes: statusFieldNotes() })
   } catch (e) {
-    return thrownToExit(e)
+    return thrownToExit(e, resolved.profileFlag, resolved.backendFlag)
   } finally {
     await store.close()
   }
@@ -402,9 +406,9 @@ async function syncVerify(argv: string[]): Promise<number> {
     else credError = credOutcome.error
   }
 
-  const guarded = statGuard(resolved.path)
+  const guarded = statGuard(resolved.path, resolved.backendFlag)
   if (guarded !== null) return guarded
-  const opened = await openRo(resolved.config, resolved.profileFlag)
+  const opened = await openRo(resolved.config, resolved.profileFlag, resolved.backendFlag)
   if (opened.code !== undefined || !opened.store) return opened.code ?? 1
   const store = opened.store
 
@@ -417,14 +421,14 @@ async function syncVerify(argv: string[]): Promise<number> {
     // verify 同口径：数不出来就不报数，按 drift 点名（无法核对 ≠ 一致，沿 fetch_failed 的语义）。
     // ⚠️ 按大小写不敏感比对（Codex PR#76 实测）：一条 `"TICKETS"` view 会被 `"tickets"`
     // 解析到并被执行，所以这里不能 `Set.has()` 精确比名字。
-    const nonBases = nonBaseTables((await store.query(OBJECT_KINDS_SQL)).rows)
+    const nonBases = nonBaseTables(await queryObjectKinds(store, resolved.config.backend))
     const isNonBaseTask = (t: SyncTask): boolean => nonBases.some((n) => sameObjectName(t.table, n))
     // 凭证缺失只在**确实要发上游请求**时才致命：所有选中的快照任务本地都不是基表时，
     // 本命令根本用不上凭证 —— 如实报 drift（not_base_table）比报 auth_missing 更有用。
     if (credError !== null && !tasks.filter((t) => t.kind === 'snapshot').every(isNonBaseTask)) {
       return fail(credError)
     }
-    const loc = storeLocationOf(resolved.path, resolved.profileFlag)
+    const loc = storeLocationOf(resolved.path, resolved.profileFlag, resolved.backendFlag)
     const tasksOut: Array<Record<string, unknown>> = []
     for (const t of tasks) {
       const isNonBase = isNonBaseTask(t)
@@ -438,9 +442,9 @@ async function syncVerify(argv: string[]): Promise<number> {
           detail: `本地 ${t.table} 不是基表（view 等），未做行数核对 —— 执行它的主体会读到`
             + '错误数据或直接失败，所以「无法核对」不等于一致。用 `' + dbTablesCommand(loc)
             + '` 确认该名字实际是什么对象（非基表会在 meta.warnings 点名）；若本 CLI 的表已被'
-            + '同名 view 取代：先备份旧库文件，再把 --db 换成新的 .duckdb 路径跑 '
-            + storeInitCommand('<新路径>', resolved.profileFlag) + ' 建库、'
-            + syncRunCommand('<新路径>', resolved.profileFlag) + ' 重新拉取'
+            + '同名 view 取代：先备份旧库文件，再把 --db 换成新的数据库文件路径跑 '
+            + storeInitCommand('<新路径>', resolved.profileFlag, resolved.backendFlag) + ' 建库、'
+            + syncRunCommand('<新路径>', resolved.profileFlag, resolved.backendFlag) + ' 重新拉取'
             + '（把 <新路径> 整段替换成新路径，不要指回出问题的文件）',
         })
       }
@@ -448,7 +452,7 @@ async function syncVerify(argv: string[]): Promise<number> {
         drift.push({
           kind: 'not_synced',
           detail: 'sync_state 无该任务记录（从未同步）。请先运行：'
-            + syncRunCommand(resolved.path, resolved.profileFlag),
+            + syncRunCommand(resolved.path, resolved.profileFlag, resolved.backendFlag),
         })
       } else if (!stateConsistent) {
         drift.push({
@@ -456,7 +460,7 @@ async function syncVerify(argv: string[]): Promise<number> {
           detail: `sync_state.range_status=${st.rangeStatus ?? 'null'}（最后一次运行未完成或中断）。`
             + (t.kind === 'windowed'
               ? 'windowed 任务不做上游全量重拉（成本高）：核对方式为本地行数与 sync_state 成功状态一致性——重跑 '
-                + syncRunCommand(resolved.path, resolved.profileFlag) + ' 补全后再 verify。'
+                + syncRunCommand(resolved.path, resolved.profileFlag, resolved.backendFlag) + ' 补全后再 verify。'
               : '快照任务将以上游取数核对本地行数。'),
         })
       }
@@ -495,7 +499,7 @@ async function syncVerify(argv: string[]): Promise<number> {
     const hasDrift = tasksOut.some((t) => (t.drift as DriftEntry[]).length > 0)
     return hasDrift ? 1 : code
   } catch (e) {
-    return thrownToExit(e)
+    return thrownToExit(e, resolved.profileFlag, resolved.backendFlag)
   } finally {
     await store.close()
   }
@@ -556,7 +560,7 @@ function storeArgsFor(parsed: ParsedFlags, resolved: { path: string; backend: st
     if (envProfile !== undefined) push('--profile', envProfile)
   }
   if (parsed.values['--backend'] === undefined && nonEmptyValue(process.env.QIYU_STORE_BACKEND) !== undefined) {
-    // backend 当前唯一合法值 duckdb（resolveStoreConfig 已校验），固化解析结果而非原始 env 值。
+    // 固化的是 resolveStoreConfig 解析出的后端名（合法取值已校验），而非原始 env 值。
     push('--backend', resolved.backend)
   }
   return args
@@ -571,11 +575,11 @@ function storeArgsFor(parsed: ParsedFlags, resolved: { path: string; backend: st
  * 冷却行（`__ratelimit__:` 前缀）本就不是任务行，按前缀排除。
  */
 async function probeSynced(
-  config: Parameters<typeof openStore>[0], path: string, profileFlag?: string,
+  config: Parameters<typeof openStore>[0], path: string, profileFlag?: string, backendFlag?: string,
 ): Promise<number | null> {
-  const guarded = statGuard(path)
+  const guarded = statGuard(path, backendFlag)
   if (guarded !== null) return guarded
-  const opened = await openRo(config, profileFlag)
+  const opened = await openRo(config, profileFlag, backendFlag)
   if (opened.code !== undefined || !opened.store) return opened.code ?? 1
   const store = opened.store
   try {
@@ -587,7 +591,7 @@ async function probeSynced(
       return fail({
         code: 'sync_not_run', kind: 'sync_not_run', retryable: false,
         message: '尚未成功同步过任何任务（sync_state 无 range_status=complete 且无 last_synced_at 的记录）',
-        hint: '安装调度前请先跑通一次同步：' + syncRunCommand(path, profileFlag),
+        hint: '安装调度前请先跑通一次同步：' + syncRunCommand(path, profileFlag, backendFlag),
       })
     }
     return null
@@ -634,12 +638,14 @@ async function syncInstall(argv: string[]): Promise<number> {
   let path: string
   let backend: string
   let profileFlag: string | undefined
+  let backendFlag: string | undefined
   try {
     const r = resolveConfig({ db: parsed.values['--db'], profile: parsed.values['--profile'], backend: parsed.values['--backend'] })
     config = r.config; path = r.path; backend = r.backend; profileFlag = r.profileFlag
+    backendFlag = r.backendFlag
     // ⚠️ 同 syncStatus：带 kind 的错误（config_insecure）必须如实透出。
   } catch (e) { return failFromTagged(e) }
-  const probe = await probeSynced(config, path, profileFlag)
+  const probe = await probeSynced(config, path, profileFlag, backendFlag)
   if (probe !== null) return probe
 
   // 计划生成（cron 解析 / 平台映射失败 → usage）

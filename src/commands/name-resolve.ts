@@ -75,7 +75,7 @@ export function staffTarget(r: StaffRow): Record<string, unknown> {
 export async function requireBaseTables(
   session: SandboxSession,
   needed: readonly string[],
-  opened: { dbPath: string; profileFlag?: string },
+  opened: { dbPath: string; profileFlag?: string; backendFlag?: string },
 ): Promise<number | undefined> {
   const kinds = await catalogRows(session, OBJECT_KINDS_SQL)
   for (const table of needed) {
@@ -85,14 +85,14 @@ export async function requireBaseTables(
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
         message: `数据库中同名对象不是基表：${table}（view 等，本命令未执行它）`,
         hint: '本地同名对象不是基表（view 等），本命令未执行它。若本 CLI 的表已被同名 view 取代：'
-          + '先备份旧库文件，再用 --db 指向新的 .duckdb 路径重建并重新同步（见 qiyu store init / sync run 帮助）',
+          + '先备份旧库文件，再用 --db 指向新的数据库文件路径重建并重新同步（见 qiyu store init / sync run 帮助）',
       })
     }
     if (!kinds.some((r) => sameObjectName(String(r.table_name), table))) {
       return fail({
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
         message: `数据库中缺表：${table}（${opened.dbPath}）`,
-        hint: missingTableCauses(opened.dbPath, opened.profileFlag),
+        hint: missingTableCauses(opened.dbPath, opened.profileFlag, opened.backendFlag),
       })
     }
   }

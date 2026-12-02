@@ -235,6 +235,7 @@ interface Ctx {
   session: SandboxSession | undefined
   dbPath?: string
   profileFlag?: string
+  backendFlag?: string
   /** 本地库水位（staff.synchronized_at，取一条）；解析结果里回显，点破快照可能过期。 */
   stamp?: string
   /** 惰性打开本地库；返回 undefined = 已就绪，否则是已渲染的退出码。 */
@@ -261,8 +262,8 @@ async function resolveRef(
   if (openErr !== undefined) return { exit: openErr }
   const session = ctx.session!
   const dbPath = ctx.dbPath!
-  const opened = { dbPath, profileFlag: ctx.profileFlag }
-  const loc = storeLocationOf(dbPath, ctx.profileFlag)
+  const opened = { dbPath, profileFlag: ctx.profileFlag, backendFlag: ctx.backendFlag }
+  const loc = storeLocationOf(dbPath, ctx.profileFlag, ctx.backendFlag)
   const missing = await requireBaseTables(session, kind === 'group' ? ['staff_groups'] : ['staff'], opened)
   if (missing !== undefined) return { exit: missing }
 
@@ -270,7 +271,7 @@ async function resolveRef(
     const hits = await resolveStaff(session, input)
     if (hits.length === 0) {
       return { exit: usageFail(`${flag}：${describeArgs([input])} 在本地库里找不到对应客服`,
-        '先 `' + syncRunCommand(dbPath, ctx.profileFlag) + '` 同步，或用 `qiyu resolve --name` 查 id；也可直接传数字 id。'
+        '先 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 同步，或用 `qiyu resolve --name` 查 id；也可直接传数字 id。'
         + '用 `' + syncStatusCommand(loc) + '` 看水位') }
     }
     if (hits.length > 1) {
@@ -290,7 +291,7 @@ async function resolveRef(
   const groups = await resolveGroups(session, input)
   if (groups.length === 0) {
     return { exit: usageFail(`${flag}：${describeArgs([input])} 在本地库里找不到对应组`,
-      '组名用完整 `/` 路径（如 上级/下级）；先 `' + syncRunCommand(dbPath, ctx.profileFlag) + '` 同步。'
+      '组名用完整 `/` 路径（如 上级/下级）；先 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 同步。'
       + '用 `' + syncStatusCommand(loc) + '` 看水位') }
   }
   if (groups.length > 1) {
@@ -586,7 +587,7 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
       try {
         opened = await openGuardedSession({
           db: parsed.values.get('--db'), profile: parsed.values.get('--profile'), backend: parsed.values.get('--backend'),
-        }, metadataTimeoutHint)
+        }, 'ticket-name-resolution', metadataTimeoutHint)
       } catch (e) {
         ctxOpenError = e
         return mapThrownToExit(e)
@@ -595,6 +596,7 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
       ctx.session = opened.session
       ctx.dbPath = opened.dbPath
       ctx.profileFlag = opened.profileFlag
+      ctx.backendFlag = opened.backendFlag
       // 水位是**声明**而不是保证：拿不到就缺席，不伪造时间（与 hint 里的「快照可能过期」一致）。
       try {
         const r = await opened.session.run('SELECT "synchronized_at" FROM "staff" LIMIT 1', {})

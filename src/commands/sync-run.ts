@@ -228,7 +228,7 @@ export function taskOut(r: TaskRunResult, watermark: string | null, lastSyncedAt
  * `sync run → store init → sync run` 死循环，且与 `store status`/`db tables` 对同一失败
  * 给出的 hint 互相矛盾。现在只在**没有**底层 hint 时补缺省建议。
  */
-function storeInitFail(e: unknown, path: string): number {
+function storeInitFail(e: unknown, path: string, backendFlag?: string): number {
   const err = e as { kind?: string; message?: string; retryable?: boolean; hint?: string }
   const msg = err.message ?? String(e)
   // ⚠️ 「不是 DuckDB 文件」的判据走 `store/retry.ts` 的 `classifyOpenFailure`（2026-10-31
@@ -242,7 +242,7 @@ function storeInitFail(e: unknown, path: string): number {
     //（与 store.ts、sandbox.ts 共用 `openFailureHint`，不再各写各的）。
     const hint = err.hint ?? (openFailure !== null
       ? openFailureHint(openFailure)
-      : storeNotInitializedHint(path))
+      : storeNotInitializedHint(path, backendFlag))
     return fail({
       code: 'store_not_initialized', kind: 'store_not_initialized',
       retryable: false,
@@ -250,7 +250,7 @@ function storeInitFail(e: unknown, path: string): number {
       hint,
     })
   }
-  return thrownToExit(e)
+  return thrownToExit(e, undefined, backendFlag)
 }
 
 /** sync run 的完整编排（从 flags/env 到退出码）。返回值即命令退出码。 */
@@ -370,7 +370,7 @@ export async function runSyncRun(argv: string[]): Promise<number> {
     try {
       store = await openStore(resolved.config, 'rw')
       await store.init()
-    } catch (e) { return storeInitFail(e, resolved.config.path) }
+    } catch (e) { return storeInitFail(e, resolved.config.path, resolved.backendFlag) }
 
     // —— 区间合成（时钟注入点：parseTimeArg 接受 clock；Nd/yesterday 已带区间，
     //     YYYY-MM-DD/ISO 只给起点 → end 取本次区间合成的 now 或配对的另一端）——
@@ -450,7 +450,11 @@ export async function runSyncRun(argv: string[]): Promise<number> {
       gate: new RateGate(store, clock),
       clock,
       // gap detail 的恢复动作要复现本次库选择（裸命令会去操作默认库）
-      storeLocation: { db: resolved.config.path, ...(resolved.profileFlag !== undefined ? { profileFlag: resolved.profileFlag } : {}) },
+      storeLocation: {
+        db: resolved.config.path,
+        ...(resolved.profileFlag !== undefined ? { profileFlag: resolved.profileFlag } : {}),
+        ...(resolved.backendFlag !== undefined ? { backendFlag: resolved.backendFlag } : {}),
+      },
     }
     const onProgress = flags['--quiet'] === undefined
       ? (line: string): void => { process.stderr.write(line + '\n') }
@@ -583,7 +587,7 @@ export async function runSyncRun(argv: string[]): Promise<number> {
     }
     return allFailed ? 1 : code
   } catch (e) {
-    return thrownToExit(e)
+    return thrownToExit(e, resolved.profileFlag, resolved.backendFlag)
   } finally {
     // openStore 之前的失败（resolveStoreConfig/凭证/flag）已在更早的 return 处理，
     // 不会进这里；走到本 finally 时 store 可能仍为 undefined（openStore 自身抛错）。

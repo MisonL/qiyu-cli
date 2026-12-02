@@ -583,6 +583,7 @@ interface TableRunInput {
   /** 本次解析出的库路径与档名（空表 warning 的 sync run 建议必须指回它们，见 output.ts）。 */
   dbPath: string
   profileFlag?: string
+  backendFlag?: string
   since?: number
   until?: number
   groupBy: string[]
@@ -732,7 +733,8 @@ async function runTableQuery(session: SandboxSession, input: TableRunInput): Pro
     // 只有「库中缺列」漂移（plan.warnings 只在给了时间过滤时非空，那走上一分支）——
     // 缺列说的是 schema、空表说的是数据，两件独立事实都该说；压掉后者 Agent 会把
     // 「0 行」误读成缺列的副作用。
-    warnings.push('该表无数据；先运行 `' + syncRunCommand(input.dbPath, input.profileFlag) + '`')
+    warnings.push('该表无数据；先运行 `'
+      + syncRunCommand(input.dbPath, input.profileFlag, input.backendFlag) + '`')
   }
 
   // 窗口内部空洞（端到端场景 F4）：iso-day 表 + 完整区间时，比较「区间应覆盖的自然日数」
@@ -900,11 +902,11 @@ export async function queryCommand(argv: string[], deps: QueryDeps = {}): Promis
   //（CodeRabbit 2026-11-05 第六轮 minor）。
   const opened = await openGuardedSession({
     db: flags.db, profile: flags.profile, backend: flags.backend,
-  })
+  }, 'query')
   if ('exit' in opened) return opened.exit
   const session = opened.session
   // 已解析的存储定位：--sql 通道与错误出口的诊断 hint 都指回它（#45 边界 ②）。
-  const openedLoc = storeLocationOf(opened.dbPath, opened.profileFlag)
+  const openedLoc = storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag)
 
   try {
     // 库结构校验（缺 schema_version → store_not_initialized）在 openGuardedSession 里
@@ -934,11 +936,11 @@ export async function queryCommand(argv: string[], deps: QueryDeps = {}): Promis
             // 同名 view：`store init` 不会重建它（迁移已跳过），但**换新路径重建库 + sync run**
               // 能；这段渲染与 `sync verify` 的 not_base_table detail 同口径（占位符带替换契约）。
             ? '本地同名对象不是基表（view 等），本命令未执行它。若本 CLI 的表已被同名 view 取代：'
-              + '先备份旧库文件，再把 --db 换成新的 .duckdb 路径跑 '
-              + storeInitCommand('<新路径>', opened.profileFlag) + ' 建库、'
-              + syncRunCommand('<新路径>', opened.profileFlag) + ' 重新拉取（把 <新路径> 整段替换成新路径，'
+              + '先备份旧库文件，再把 --db 换成新的数据库文件路径跑 '
+              + storeInitCommand('<新路径>', opened.profileFlag, opened.backendFlag) + ' 建库、'
+              + syncRunCommand('<新路径>', opened.profileFlag, opened.backendFlag) + ' 重新拉取（把 <新路径> 整段替换成新路径，'
               + '不要指回出问题的文件）；用 `' + dbTablesCommand(openedLoc) + '` 可确认该名字实际是什么对象'
-            : missingTableCauses(opened.dbPath, opened.profileFlag) + '。用 `'
+            : missingTableCauses(opened.dbPath, opened.profileFlag, opened.backendFlag) + '。用 `'
               + dbTablesCommand(openedLoc) + '` 查看库中实际有数据的表',
         })
       }
@@ -947,6 +949,7 @@ export async function queryCommand(argv: string[], deps: QueryDeps = {}): Promis
     if (tableDef !== undefined) {
       return await runTableQuery(session, {
         table: tableDef, dbPath: opened.dbPath, profileFlag: opened.profileFlag,
+        backendFlag: opened.backendFlag,
         since: sinceMs, until: untilMs, groupBy: flags.groupBy,
         limit, timeoutMs, noMask: flags.noMask, now: nowMs,
       })

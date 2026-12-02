@@ -160,6 +160,20 @@ shell 历史与 `ps` 输出里）。它把配置写到 `~/.config/qiyu/config.js
 - 顶层只认 `defaultProfile` 与 `profiles`；profile 内只认 `store`/`credentials`/`robots`；
   `store` 内只认上面那五个键。**没有 `store` 这一层之外的简写** —— 例如
   `knowledgeRobotIds` 必须在 `profiles.<name>.store.options` 里，放到 `profiles.<name>` 下会被拒绝。
+- **存储后端**：`profiles.<name>.store.backend`（或 `--backend` / `QIYU_STORE_BACKEND`）取
+  `duckdb`（默认）或 `sqlite`。sqlite 后端把同一个 `Store` 契约落到一个 SQLite 文件上（默认
+  `~/.qiyu/sqlite/qiyu.sqlite`，`--db` / `profiles.<name>.store.path` 照常可覆盖；后端
+  **不按文件后缀推断**，只认这三层配置）。
+  ⚠️ `sqlite` 后端要求 **Node ≥ 22**（驱动 `better-sqlite3` 13.x 的 engines 下限；它在
+  Node 20 上不会被 npm 安装，CLI 会在导入前以 `store_not_initialized` 拒绝并提示升级或用
+  duckdb）。`sqlite` 目前只覆盖**写路径**（`store init` / `store status` / `sync` 全族）；
+  只读查询族（`query` / `db tables` / `db describe` / `stats fields` / `resolve`，以及
+  `qiyu ticket` 的名字参数）在 sqlite 后端上会在触库前以 `kind: usage` 拒绝（退出码 2，
+  hint 给出 `--backend duckdb` 或「改用数字 id」的出路）——读路径沙箱的 SQLite 等效实现
+  是 C2-read，尚未交付。`profiles.<name>.store.options` 里的内层键 `busyTimeoutMs`（1–600000，默认 5000）只约束
+  sqlite 写者等锁上限；SQLite 的阻塞方向与 DuckDB 相反（读者会挡住写者的提交、读者自己
+  不被写者挡住），`readOnlyRetryMs`（读者等写者的重试）在该后端没有对应面、不生效。
+
 - ⚠️ `profiles.<name>.store.options` 的内层键**不做未知键校验**（内容由消费方解释）：在它里面把
   `knowledgeRobotIds` 拼成 `knowledgeRobotId` 不会被拒绝，只会静默不生效。改这一块时请对照
   上面的示例逐字核对。
@@ -268,7 +282,7 @@ qiyu api call <id> [--body <JSON>] [--yes] [--no-validate] [--strict]
                                      调用接口
 qiyu api schema <id>                 查看接口参数表与响应形状
 qiyu store init [--db <path>] [--profile <name>] [--backend <name>]
-                                     初始化本地数据库（DuckDB）
+                                     初始化本地数据库（默认 duckdb，可用 --backend sqlite）
 qiyu store status [--db <path>] [--profile <name>] [--backend <name>]
                                      查看数据库状态与各表行数
 qiyu sync tasks                      列出全部同步任务（含敏感列清单）与不支持的数据集
@@ -499,13 +513,15 @@ gaps, gaps_count, locked}`：`resolved_range` 是上次成功推进的水位区�
   **空 `gaps` 不等于完整**（`skipped > 0` 时可能 `gaps` 为空但仍有未覆盖段）。
 - **`pending` 的三种误读**：❌ 不是「库里没数据」（首窗失败时后续成功窗照常落库、只是不推水位，
   实测 pending 且表里有 2 行）；❌ 不是「从未同步过」（先成功一轮、再跑一轮首窗失败同样回到 pending，
-  而 `watermark` 保留上一轮的值）；❌ 也不是「正在同步」（并发写者会让本命令退避等待，
-  等到后读到的是那一轮的结果）。
+  而 `watermark` 保留上一轮的值）；❌ 也不要仅凭它断言「没在同步」：DuckDB 后端上并发写者会让本命令
+  退避等待（等到后读到的是那一轮的结果），SQLite 后端上读者不被挡住、`pending` 可能正是进行中的写入。
 
-`locked:true` 表示 `sync_state` 里有**残留**的写者章（上一轮运行被强杀）——它同样是
-「不是正在同步中」：真正持锁的进程会让本命令退避等待（`readOnlyRetryMs`，默认 30 秒），
-等到说明那一轮已结束（返回 `false`），等不到才报 `store_locked`。看到 `true` 说明写锁
-当前是空的、章是残留的，重跑 `sync run` 即可。
+`locked:true` 表示 `sync_state` 里有一枚未清理的写者章。它是否等于「正在同步中」按后端看：
+DuckDB 后端上真正持锁的进程会把本命令挡在打开阶段（`readOnlyRetryMs` 退避等待，默认 30 秒），
+读到 `true` 说明写锁当前为空、章是上次被强杀留下的残留，重跑 `sync run` 即可；
+SQLite 后端上读者不被写者挡住，本命令可以在一次写入进行中打开——`true` 也可能是**正在进行的**
+同步（对照 `range_status=pending` 与 `last_synced_at`），确认没有 qiyu 进程在跑而仍为 `true`
+时才是残留章。
 
 `gaps` 是 `sync_gaps` 里的**历史**缺口，含已不再适用的旧记录（成功窗只清它自己那个
 起点的缺口；换了窗口边界重跑不会清掉旧起点的记录）——`gaps` 非空 ≠ 当前数据有问题。

@@ -380,8 +380,21 @@ export function ddlFor(t: TableDef): string {
   return `CREATE TABLE IF NOT EXISTS "${t.name}" (${cols}, PRIMARY KEY (${pk}))`
 }
 
+/**
+ * 迁移执行器（C2-core D6）：**可调用**的 `sql(text)`，外加方言语义原语。
+ *
+ * ⚠️ 为什么是「函数 + 属性」而不是纯对象：全部既有迁移都写 `await exec(sql)`，
+ * 改成对象形态会动十几处与方言无关的调用点；把方言差（`ADD COLUMN IF NOT EXISTS`
+ * 只有 DuckDB 认）收敛进 `addColumnIfMissing` 这一个原语，迁移正文就只剩语义。
+ */
+export interface MigrationExec {
+  (sql: string): Promise<void>
+  /** 幂等补列：DuckDB 用 `ADD COLUMN IF NOT EXISTS`；SQLite 先查 `pragma_table_info`。 */
+  addColumnIfMissing(table: string, column: string, type: 'VARCHAR' | 'INTEGER'): Promise<void>
+}
+
 /** 迁移条目：函数式（可 ALTER TABLE）。一版本一行；当前版 = MAX(version)（spec §6.2）。 */
-export interface Migration { version: number; up: (exec: (sql: string) => Promise<void>) => Promise<void> }
+export interface Migration { version: number; up: (exec: MigrationExec) => Promise<void> }
 
 export const MIGRATIONS: Migration[] = [
   {
@@ -395,16 +408,16 @@ export const MIGRATIONS: Migration[] = [
   {
     version: 2,
     up: async (exec) => {
-      await exec('ALTER TABLE "sync_state" ADD COLUMN IF NOT EXISTS "last_synced_at" VARCHAR')
-      await exec('ALTER TABLE "sync_gaps" ADD COLUMN IF NOT EXISTS "detail" VARCHAR')
+      await exec.addColumnIfMissing('sync_state', 'last_synced_at', 'VARCHAR')
+      await exec.addColumnIfMissing('sync_gaps', 'detail', 'VARCHAR')
     },
   },
   // D-T4 迁移：限频闸门的冷却列。
   {
     version: 4,
     up: async (exec) => {
-      await exec('ALTER TABLE "sync_state" ADD COLUMN IF NOT EXISTS "next_allowed_at" VARCHAR')
-      await exec('ALTER TABLE "sync_state" ADD COLUMN IF NOT EXISTS "last_rate_limited_at" VARCHAR')
+      await exec.addColumnIfMissing('sync_state', 'next_allowed_at', 'VARCHAR')
+      await exec.addColumnIfMissing('sync_state', 'last_rate_limited_at', 'VARCHAR')
     },
   },
   // D-T6 迁移：维度表 7 张（staff/staff_groups/staff_group_members/ticket_categories/
@@ -462,8 +475,8 @@ export const MIGRATIONS: Migration[] = [
   {
     version: 9,
     up: async (exec) => {
-      await exec('ALTER TABLE "sync_state" ADD COLUMN IF NOT EXISTS "resolved_range_start" VARCHAR')
-      await exec('ALTER TABLE "sync_state" ADD COLUMN IF NOT EXISTS "resolved_range_end" VARCHAR')
+      await exec.addColumnIfMissing('sync_state', 'resolved_range_start', 'VARCHAR')
+      await exec.addColumnIfMissing('sync_state', 'resolved_range_end', 'VARCHAR')
     },
   },
   // v10（2026-11-05，CodeRabbit PR #67）：sync_gaps 主键补 reason —— 同一窗可能同时

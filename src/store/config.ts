@@ -23,7 +23,23 @@ export const DEFAULTS = {
   backend: 'duckdb' as BackendName,
   readOnlyRetryMs: 30000,
   batchSize: 1000,
+  /** C2-core：SQLite 后端写者等锁的默认上限（毫秒）。仅 sqlite 后端消费。 */
+  busyTimeoutMs: 5000,
 } as const
+
+/** 后端取值闭集（C2-core）。未知值在 resolveStoreConfig 里点名来源层拒绝。 */
+export const BACKEND_NAMES: readonly BackendName[] = ['duckdb', 'sqlite']
+
+/**
+ * 按后端取内置默认库路径 —— **唯一渲染点**（C2-core D3）。
+ * 三层配置都没给 path 时用；任何需要展示「默认路径长什么样」的文案必须经这里，
+ * 不许各自写死 `.qiyu/duckdb/…`（同一句话两种后缀是下一个漂移种子）。
+ */
+export function defaultRelPath(backend: BackendName): string {
+  return backend === 'sqlite'
+    ? join('.qiyu', 'sqlite', 'qiyu.sqlite')
+    : DEFAULTS.relPath
+}
 
 // store 块内的已知键 —— 未知键 fail-closed（spec §3.3）。
 // ⚠️ options（D-T13）：配置面的「透传不校验内容」键——StoreConfig.options 的落点。
@@ -101,6 +117,18 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
    * 守卫，在 profiles 非空且无 default 档时反而让恢复命令失败。
    */
   profileFlag?: string
+  /**
+   * 本次**有显式来源**的后端（`--backend` / `QIYU_STORE_BACKEND`）；来自配置文件或
+   * 内置默认时为 undefined（C2-core，Codex 2026-12-01 评审 major）。
+   *
+   * 为什么恢复命令 hint 必须回显它：`--backend sqlite` 时 hint 写 `qiyu store init --db …`，
+   * 逐字执行会按配置默认（duckdb）**建出错误格式的库** —— 用户照做后拿到一个能建但
+   * 后端不对的库，原命令仍失败。
+   * 为什么**只导出显式来源**：配置文件/内置默认派生的后端，不带 `--backend` 的恢复命令
+   * 会**重新解析同一份配置**得到同一结果；把配置派生值钉进 hint 反而会让 hint 在
+   * 配置变更后失真（同 `storeArgsFor` 对 env 派生才固化的口径）。
+   */
+  backendFlag?: string
 } {
   const home = opts.home ?? homedir()
   const configPath = opts.configPath ?? configPathFor(home)
@@ -194,8 +222,11 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
     { source: `配置文件 profiles.${profileName}.store.backend`, value: storeBlock.backend as string | undefined },
   ], DEFAULTS.backend)
   const rawBackend = backend.value
-  if (rawBackend !== 'duckdb') {
-    throw new Error(`未知后端：${JSON.stringify(rawBackend)}（来自 ${backend.source}）。目前仅支持 duckdb`)
+  if (!BACKEND_NAMES.includes(rawBackend as BackendName)) {
+    // ⚠️ C2-core：闭集有两个成员后，文案必须列出全部合法取值 —— Agent 据错误文本是
+    // 唯一能改对参数的线索；只说「仅支持 duckdb」会把 sqlite 用户引向错误方向。
+    throw new Error(`未知后端：${JSON.stringify(rawBackend)}（来自 ${backend.source}）。`
+      + `合法取值：${BACKEND_NAMES.join('、')}`)
   }
   // ⚠️ path 类型守卫（K 组 M1）：配置写数字/对象时，expandHome 会对非字符串调
   // startsWith 抛裸英文 TypeError，且不点名键路径 —— 违反 fail-closed 点名键路径约定。
@@ -206,7 +237,7 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
     { source: '--db', value: flags.db },
     { source: 'QIYU_DB_PATH', value: nonEmptyValue(env.QIYU_DB_PATH) },
     { source: `配置文件 profiles.${profileName}.store.path`, value: storeBlock.path as string | undefined },
-  ], DEFAULTS.relPath)
+  ], defaultRelPath(rawBackend as BackendName))
   const rawPath = path.value
   // ⚠️ 空串守卫（K 组 M4）：空白值会穿过所有前置检查直达 DuckDB，产出难懂的底层错误。
   // 空串不是合法路径，usage 拒绝。
@@ -225,6 +256,18 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
   const batchSize = storeBlock.batchSize === undefined
     ? DEFAULTS.batchSize
     : assertPositiveInt(storeBlock.batchSize, `profiles.${profileName}.store.batchSize`, 100_000)
+  // C2-core（D2/D10）：SQLite 写者等锁上限 —— options 里本段唯一被消费的键。
+  // ⚠️ 只在 sqlite 后端校验：options 的其余键维持 D-T13 透传不校验（knowledgeRobotIds
+  // 等共享键就在其中），把「透传」改成「按键校验」会破坏既有契约。
+  if (rawBackend === 'sqlite' && storeBlock.options !== undefined) {
+    const opts = storeBlock.options as Record<string, unknown>
+    const raw = opts.busyTimeoutMs
+    if (raw !== undefined &&
+        (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > 600_000)) {
+      throw new Error(`配置文件 profiles.${profileName}.store.options.busyTimeoutMs `
+        + `必须是 1–600000 的整数，实际为 ${JSON.stringify(raw)}`)
+    }
+  }
 
   // 相对路径（内置默认 relPath）按 home 解析；~ 前缀展开为 home（M-6）
   // ⚠️ 刻意不按 cwd 解析（2026-11-07 审查）：`--db` 的值会被固化进**调度条目**
@@ -245,6 +288,9 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
     },
     configPath,
     configExists,
+    ...(backend.source === '--backend' || backend.source === 'QIYU_STORE_BACKEND'
+      ? { backendFlag: rawBackend as string }
+      : {}),
     ...(namedProfile.source !== undefined ? { profileFlag: profileName } : {}),
   }
 }
