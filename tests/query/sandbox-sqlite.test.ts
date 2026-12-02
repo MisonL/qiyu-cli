@@ -1,0 +1,329 @@
+import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { fork, type ChildProcess } from 'node:child_process'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { openSqliteSandbox } from '../../src/query/sandbox-sqlite.js'
+
+// 真实子进程 + 真实 better-sqlite3：这些是安全面测试，不 mock 驱动。
+vi.setConfig({ testTimeout: 60_000 })
+
+interface Failure { kind?: string; code?: string; message: string; hint?: string }
+
+let dir: string
+let dbPath: string
+let Database: typeof import('better-sqlite3')
+
+function cfg(overrides: { readOnlyRetryMs?: number } = {}) {
+  return {
+    backend: 'sqlite' as const,
+    path: dbPath,
+    readOnlyRetryMs: overrides.readOnlyRetryMs ?? 5000,
+    batchSize: 1000,
+  }
+}
+
+async function failureOf(p: Promise<unknown>): Promise<Failure> {
+  try { await p } catch (e) { return e as Failure }
+  throw new Error('期望失败，但成功了')
+}
+
+beforeEach(async () => {
+  dir = mkdtempSync(join(tmpdir(), 'qiyu-c2read-'))
+  dbPath = join(dir, 'qiyu.sqlite')
+  Database = (await import('better-sqlite3')).default as unknown as typeof import('better-sqlite3')
+  const d = new Database(dbPath)
+  d.exec('CREATE TABLE "sessions" ("id" TEXT, "userPhone" TEXT)')
+  d.exec(`INSERT INTO "sessions" VALUES ('1','13800138000'), ('2', NULL)`)
+  d.exec('CREATE TABLE "big" ("v" INTEGER)')
+  d.exec('CREATE TABLE "blob" ("b" BLOB)')
+  d.prepare('INSERT INTO "big" VALUES (?)').run(9007199254740993n)
+  d.prepare('INSERT INTO "blob" VALUES (?)').run(Buffer.from([0x00, 0xff, 0x10]))
+  d.close()
+})
+
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true })
+})
+
+describe('SQLite 只读沙箱：打开与依赖', () => {
+  it('库文件不存在 → store_not_initialized，hint 指向 store init --backend sqlite', async () => {
+    const missing = join(dir, 'nope.sqlite')
+    const f = await failureOf(openSqliteSandbox({ ...cfg(), path: missing }))
+    expect(f.kind).toBe('store_not_initialized')
+    expect(f.message).toContain('无法打开 SQLite 数据库文件')
+    expect(f.hint).toContain('store init')
+    expect(f.hint).toContain('--backend sqlite')
+  })
+
+  it('非 SQLite 文件 → store_not_initialized（点名「不是 SQLite 数据库文件」）', async () => {
+    const fake = join(dir, 'fake.db')
+    writeFileSync(fake, 'this is not a database'.repeat(100))
+    const f = await failureOf(openSqliteSandbox({ ...cfg(), path: fake }))
+    expect(f.kind).toBe('store_not_initialized')
+    expect(f.message).toContain('不是 SQLite 数据库文件')
+  })
+
+  it('会话后端标记为 sqlite', async () => {
+    const s = await openSqliteSandbox(cfg())
+    expect(s.backend).toBe('sqlite')
+    await s.close()
+  })
+})
+
+describe('SQLite 只读沙箱：语句闸门', () => {
+  const blocked = [
+    'INSERT INTO "sessions" VALUES (\'3\', \'x\')',
+    'UPDATE "sessions" SET "id" = \'x\'',
+    'DELETE FROM "sessions"',
+    'CREATE TABLE "x" ("a")',
+    'DROP TABLE "sessions"',
+    'ALTER TABLE "sessions" RENAME TO "s2"',
+    'REPLACE INTO "sessions" VALUES (\'3\', \'x\')',
+    'PRAGMA journal_mode = WAL',
+    "PRAGMA table_info('sessions')",
+    "ATTACH DATABASE ':memory:' AS m",
+    'DETACH DATABASE m',
+    'VACUUM',
+    'ANALYZE',
+    'REINDEX',
+    'BEGIN',
+    'COMMIT',
+    'SAVEPOINT s1',
+    'LOAD EXTENSION \'x\'',
+  ]
+
+  it.each(blocked)('拒绝 %s（sandbox_blocked，且不发生副作用）', async (sql) => {
+    const s = await openSqliteSandbox(cfg())
+    try {
+      const f = await failureOf(s.run(sql))
+      expect(f.kind).toBe('usage')
+      expect(f.code).toBe('sandbox_blocked')
+      // 副作用核对：写语句/DDL 绝不能落到库上。
+      const check = new Database(dbPath)
+      const tables = check.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all()
+      check.close()
+      expect(tables.map((r) => (r as { name: string }).name)).toEqual(['big', 'blob', 'sessions'])
+    } finally {
+      await s.close()
+    }
+  })
+
+  it('VACUUM INTO 不会创建目标文件', async () => {
+    const target = join(dir, 'vacuum-copy.db')
+    const s = await openSqliteSandbox(cfg())
+    try {
+      const f = await failureOf(s.run(`VACUUM INTO '${target}'`))
+      expect(f.code).toBe('sandbox_blocked')
+      expect(existsSync(target)).toBe(false)
+    } finally {
+      await s.close()
+    }
+  })
+
+  it('CTE 包住的 INSERT 被库层只读拒绝（映射为 sandbox_blocked）', async () => {
+    const s = await openSqliteSandbox(cfg())
+    try {
+      // 关键字闸门放行 WITH；写由只读 + query_only 在库层拒绝。
+      const f = await failureOf(s.run('WITH c AS (SELECT 1 AS x) INSERT INTO "sessions" SELECT CAST(x AS TEXT), NULL FROM c'))
+      expect(f.kind).toBe('usage')
+      expect(f.code).toBe('sandbox_blocked')
+    } finally {
+      await s.close()
+    }
+  })
+
+  it('load_extension 被禁用（not authorized → sandbox_blocked）', async () => {
+    const s = await openSqliteSandbox(cfg())
+    try {
+      const f = await failureOf(s.run("SELECT load_extension('evil')"))
+      expect(f.kind).toBe('usage')
+      expect(f.code).toBe('sandbox_blocked')
+      expect(f.message).toContain('扩展加载')
+    } finally {
+      await s.close()
+    }
+  })
+
+  it('多语句 → sandbox_blocked（一次只接受一条）', async () => {
+    const s = await openSqliteSandbox(cfg())
+    try {
+      const f = await failureOf(s.run('SELECT 1; SELECT 2'))
+      expect(f.kind).toBe('usage')
+      expect(f.code).toBe('sandbox_blocked')
+      expect(f.message).toContain('一次只接受一条语句')
+    } finally {
+      await s.close()
+    }
+  })
+
+  it('空串 / 纯注释 → usage', async () => {
+    const s = await openSqliteSandbox(cfg())
+    try {
+      for (const sql of ['', '   ', '-- 只有注释', '/* 块注释 */']) {
+        const f = await failureOf(s.run(sql))
+        expect(f.kind).toBe('usage')
+        expect(f.message).toContain('SQL 为空')
+      }
+    } finally {
+      await s.close()
+    }
+  })
+
+  it('前导注释后的 SELECT 放行', async () => {
+    const s = await openSqliteSandbox(cfg())
+    try {
+      const r = await s.run('-- 注释\n/* 块 */ SELECT COUNT(*) AS n FROM "sessions"')
+      expect(r.rows[0]).toEqual({ n: 2 })
+    } finally {
+      await s.close()
+    }
+  })
+
+  it('PRAGMA 的替代写法（pragma_table_info 表值函数）可用', async () => {
+    const s = await openSqliteSandbox(cfg())
+    try {
+      const r = await s.run("SELECT name FROM pragma_table_info('sessions') ORDER BY cid")
+      expect(r.rows.map((x) => x.name)).toEqual(['id', 'userPhone'])
+    } finally {
+      await s.close()
+    }
+  })
+})
+
+describe('SQLite 只读沙箱：结果形态', () => {
+  it('行截断（limit+1 探测）与 truncated 语义', async () => {
+    const s = await openSqliteSandbox(cfg())
+    try {
+      const r = await s.run('SELECT * FROM "sessions" ORDER BY "id"', { limit: 1 })
+      expect(r.rows).toEqual([{ id: '1', userPhone: '13800138000' }])
+      expect(r.truncated).toBe(true)
+      const all = await s.run('SELECT * FROM "sessions" ORDER BY "id"', { limit: 2 })
+      expect(all.rows).toHaveLength(2)
+      expect(all.truncated).toBe(false)
+    } finally {
+      await s.close()
+    }
+  })
+
+  it('重名列去重为 x / x:1', async () => {
+    const s = await openSqliteSandbox(cfg())
+    try {
+      const r = await s.run('SELECT 1 AS x, 2 AS x')
+      expect(r.columns).toEqual(['x', 'x:1'])
+      expect(r.rows[0]).toEqual({ x: 1, 'x:1': 2 })
+    } finally {
+      await s.close()
+    }
+  })
+
+  it('__proto__ 列与 DuckDB 路径同一条 internal 错误', async () => {
+    const s = await openSqliteSandbox(cfg())
+    try {
+      const f = await failureOf(s.run('SELECT 1 AS "__proto__"'))
+      expect(f.kind).toBe('internal')
+      expect(f.message).toContain('无法安全表示的列名 __proto__')
+    } finally {
+      await s.close()
+    }
+  })
+
+  it('BIGINT 超安全范围 → 十进制字符串；BLOB → 0x hex；NULL 原样', async () => {
+    const s = await openSqliteSandbox(cfg())
+    try {
+      const big = await s.run('SELECT "v" FROM "big"')
+      expect(big.rows[0]).toEqual({ v: '9007199254740993' })
+      const blob = await s.run('SELECT "b" FROM "blob"')
+      expect(blob.rows[0]).toEqual({ b: '0x00ff10' })
+      const nul = await s.run('SELECT "userPhone" FROM "sessions" WHERE "id" = \'2\'')
+      expect(nul.rows[0]).toEqual({ userPhone: null })
+    } finally {
+      await s.close()
+    }
+  })
+
+  it('参数绑定可用（CLI 内部 SQL）', async () => {
+    const s = await openSqliteSandbox(cfg())
+    try {
+      const r = await s.run('SELECT "id" FROM "sessions" WHERE "userPhone" = ?', { params: ['13800138000'] })
+      expect(r.rows).toEqual([{ id: '1' }])
+    } finally {
+      await s.close()
+    }
+  })
+})
+
+describe('SQLite 只读沙箱：错误与资源', () => {
+  it('未知表 → usage/query_error 且 cause 保留原生原文（供候选补算）', async () => {
+    const s = await openSqliteSandbox(cfg())
+    try {
+      const f = await failureOf(s.run('SELECT * FROM "sessions_nope"'))
+      expect(f.kind).toBe('usage')
+      expect(f.code).toBe('query_error')
+      expect((f as unknown as { cause?: Error }).cause?.message).toContain('no such table')
+    } finally {
+      await s.close()
+    }
+  })
+
+  it('超时：长查询在 --timeout 后被 SIGKILL 中断，之后会话可继续用', async () => {
+    const s = await openSqliteSandbox(cfg())
+    try {
+      const started = Date.now()
+      const f = await failureOf(s.run(
+        'WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 40000000) SELECT COUNT(*) FROM c',
+        { timeoutMs: 500 },
+      ))
+      const elapsed = Date.now() - started
+      expect(f.kind).toBe('query_timeout')
+      expect(f.code).toBe('query_timeout')
+      expect(elapsed).toBeLessThan(10_000)
+      // 子进程随后重启：下一条查询正常。
+      const r = await s.run('SELECT COUNT(*) AS n FROM "sessions"')
+      expect(r.rows[0]).toEqual({ n: 2 })
+    } finally {
+      await s.close()
+    }
+  })
+
+  it('写者持 EXCLUSIVE 时读会话按 readOnlyRetryMs 重试，耗尽 → store_locked', async () => {
+    const writer = new Database(dbPath)
+    writer.exec('BEGIN EXCLUSIVE')
+    try {
+      const f = await failureOf(openSqliteSandbox(cfg({ readOnlyRetryMs: 400 })))
+      expect(f.kind).toBe('store_locked')
+      expect(f.hint).toContain('readOnlyRetryMs')
+    } finally {
+      writer.exec('ROLLBACK')
+      writer.close()
+    }
+  })
+
+  it('close 后子进程已退出（无残留）', async () => {
+    const spawned: ChildProcess[] = []
+    const s = await openSqliteSandbox(cfg(), {
+      forkChild: (p) => {
+        const c = fork(p, [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'], execArgv: [] })
+        spawned.push(c)
+        return c
+      },
+    })
+    await s.run('SELECT 1')
+    expect(spawned).toHaveLength(1)
+    await s.close()
+    for (let i = 0; i < 50; i++) {
+      if (spawned.every((c) => c.exitCode !== null || c.signalCode !== null)) break
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    expect(spawned.every((c) => c.exitCode !== null || c.signalCode !== null)).toBe(true)
+  })
+
+  it('close 后不再接受查询', async () => {
+    const s = await openSqliteSandbox(cfg())
+    await s.close()
+    const f = await failureOf(s.run('SELECT 1'))
+    expect(f.kind).toBe('usage')
+    expect(f.message).toContain('数据库连接已关闭')
+    await s.close() // 幂等
+  })
+})

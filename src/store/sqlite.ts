@@ -43,7 +43,7 @@ import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from '.
 import { SQLITE_OBJECT_KINDS_SQL, SQLITE_SV_COLUMNS_SQL, mapSqliteKindRows } from './catalog.js'
 import { planUpsert, upsertSql, upsertParams, assertUpsertRows } from './upsert.js'
 import { isModuleNotFound } from './retry.js'
-import { assertSqliteNodeVersion, sqliteDepError, SQLITE_DRIVER_SPEC } from './sqlite-runtime.js'
+import { assertSqliteNodeVersion, sqliteDepError, sqliteNotInitialized, SQLITE_DRIVER_SPEC } from './sqlite-runtime.js'
 import { DEFAULTS } from './config.js'
 import { storeInitCommand } from '../output.js'
 import type { QueryResult, Store, StoreConfig, StoreMode, WriteTx } from './types.js'
@@ -83,14 +83,6 @@ function usage(msg: string): Error {
   return e
 }
 
-/** 库文件打不开 / 不是 SQLite 库 → store_not_initialized（探针与打开共用）。 */
-function notInitialized(msg: string, path: string, hint?: string): Error {
-  const err = new Error(`${msg}：${path}`)
-  ;(err as { kind?: string }).kind = 'store_not_initialized'
-  ;(err as { hint?: string }).hint = hint ?? ('确认 --db 指向 SQLite 数据库文件；新库请先运行 '
-    + storeInitCommand(path, undefined, 'sqlite'))
-  return err
-}
 
 const SQLITE_BUSY_CODES = new Set(['SQLITE_BUSY', 'SQLITE_LOCKED'])
 
@@ -106,11 +98,11 @@ function translate(e: unknown, path: string): never {
     throw err
   }
   if (code === 'SQLITE_NOTADB') {
-    throw notInitialized('目标文件不是 SQLite 数据库文件', path,
+    throw sqliteNotInitialized('目标文件不是 SQLite 数据库文件', path,
       '确认 --db 指向 SQLite 数据库文件；若该文件是 DuckDB 库，请用 --backend duckdb（或去掉 --backend）')
   }
   if (code === 'SQLITE_CANTOPEN') {
-    throw notInitialized('无法打开 SQLite 数据库文件', path,
+    throw sqliteNotInitialized('无法打开 SQLite 数据库文件', path,
       '确认路径存在且是普通文件；新库请先运行 ' + storeInitCommand(path, undefined, 'sqlite'))
   }
   throw e

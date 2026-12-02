@@ -11,6 +11,7 @@
 // `assertSqliteNodeVersion()`，子进程的 open-failed 由父进程用 `sqliteDepError()` 渲染
 // —— 两条路径共享同一份文案。
 import { isModuleNotFound } from './retry.js'
+import { storeInitCommand } from '../output.js'
 
 /** better-sqlite3 的版本（安装 hint 与 README 同源）。 */
 export const SQLITE_DRIVER_SPEC = 'better-sqlite3@13.2.0'
@@ -33,6 +34,15 @@ export function assertSqliteNodeVersion(nodeMajor?: number): void {
         + '（--backend duckdb，或去掉显式的 sqlite 配置）',
     },
   )
+}
+
+/** 库文件打不开 / 不是 SQLite 库 → store_not_initialized（写路径探针与读路径打开共用）。 */
+export function sqliteNotInitialized(msg: string, path: string, hint?: string): Error {
+  const err = new Error(`${msg}：${path}`)
+  ;(err as { kind?: string }).kind = 'store_not_initialized'
+  ;(err as { hint?: string }).hint = hint ?? ('确认 --db 指向 SQLite 数据库文件；新库请先运行 '
+    + storeInitCommand(path, undefined, 'sqlite'))
+  return err
 }
 
 /**

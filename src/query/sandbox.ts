@@ -23,51 +23,13 @@ import type { ErrorKind } from '../core/errors.js'
 import type { BackendName, StoreConfig } from '../store/types.js'
 import { storeInitCommand } from '../output.js'
 import { deduplicateNames } from './column-names.js'
+import { sandboxError, type SandboxError } from './sandbox-error.js'
 import { isInterrupt, isLayer2Blocked, isExtensionAutoloadBlocked, isOutOfMemory, stripOomSolutions } from './native-error.js'
+import { openSqliteSandbox } from './sandbox-sqlite.js'
 
-export interface SandboxResult {
-  columns: string[]
-  rows: Record<string, unknown>[]
-  truncated: boolean
-}
-
-export interface SandboxRunOptions {
-  params?: unknown[]
-  limit?: number
-  timeoutMs?: number
-  /**
-   * 超时时的 hint。默认是 `query` 通道的可执行建议（缩小时间范围/加过滤条件）；
-   * `db tables` / `db describe` / `stats fields` 不接受任何过滤参数，由 `withTimeoutHint`
-   * 注入它们自己的说法 —— 让它们共用 `query` 的文案等于给一条走不通的路（2026-11-05 审查）。
-   */
-  timeoutHint?: string
-}
-
-/** 超时的默认 hint（`query` 两个通道的可执行建议；其余命令经 `withTimeoutHint` 覆盖）。 */
-export const DEFAULT_TIMEOUT_HINT = '请缩小时间范围或加过滤条件，把查询收窄到能在超时内完成'
-
-/**
- * 把同一个超时 hint 注入到会话的**每一次**查询（元数据命令没有可调过滤参数）。
- *
- * 用包装而不是在每个 `session.run` 上逐个传参：`db tables` 一次要跑十几条内部查询，
- * 漏传任何一条，那条超时就会拿到 `query` 口径的假建议 —— 也就是本包装要修的那个缺陷。
- */
-export function withTimeoutHint(session: SandboxSession, hint: string): SandboxSession {
-  return {
-    backend: session.backend,
-    run: (sql, opts) => session.run(sql, {
-      ...opts, ...(opts?.timeoutHint === undefined ? { timeoutHint: hint } : {}),
-    }),
-    close: () => session.close(),
-  }
-}
-
-export interface SandboxSession {
-  /** 会话所连后端 —— 读路径选择目录/生成式 SQL 方言的唯一依据（C2-read D9）。 */
-  readonly backend: BackendName
-  run(sql: string, opts?: SandboxRunOptions): Promise<SandboxResult>
-  close(): Promise<void>
-}
+export { DEFAULT_TIMEOUT_HINT, withTimeoutHint } from './session.js'
+export type { SandboxResult, SandboxRunOptions, SandboxSession } from './session.js'
+import { DEFAULT_TIMEOUT_HINT, type SandboxResult, type SandboxRunOptions, type SandboxSession } from './session.js'
 
 export interface SandboxDeps {
   importer?: () => Promise<unknown>
@@ -166,29 +128,6 @@ interface DuckDbInstance {
 interface DuckDbModule {
   DuckDBInstance: { create: (path: string, opts?: unknown) => Promise<DuckDbInstance> }
   StatementType?: Record<string, number>
-}
-
-type SandboxError = Error & {
-  kind: ErrorKind
-  code?: string
-  hint?: string
-  retryable?: boolean
-}
-
-/** 所有抛出的错误都带 `kind`（+ 可选 `code`/`hint`/`retryable`），供命令层 thrownToExit 同族映射。 */
-function sandboxError(
-  kind: ErrorKind,
-  message: string,
-  extra: { code?: string; hint?: string; retryable?: boolean; cause?: unknown } = {},
-): SandboxError {
-  const e = new Error(message) as SandboxError
-  e.kind = kind
-  if (extra.code !== undefined) e.code = extra.code
-  if (extra.hint !== undefined) e.hint = extra.hint
-  if (extra.retryable !== undefined) e.retryable = extra.retryable
-  // 原生错误原文（裁决 R9）：Task 5 的 classifyDuckDbError 从这里补算表/列候选。
-  if (extra.cause !== undefined) e.cause = extra.cause
-  return e
 }
 
 /** 依赖缺失 → store_not_initialized（与 store/duckdb.ts 的 depError 同口径、同 hint）。 */
@@ -436,6 +375,13 @@ function mapPrepareError(e: unknown): SandboxError {
  * 「可信 SQL 绕过白名单」的旁路（spec §5.2：旁路 API 本身就是攻击面）。
  */
 export async function openSandbox(cfg: StoreConfig, deps: SandboxDeps = {}): Promise<SandboxSession> {
+  // C2-read：后端分派（D1）。SQLite 实现见 sandbox-sqlite.ts；本函数其余部分是 DuckDB。
+  if (cfg.backend === 'sqlite') {
+    return openSqliteSandbox(cfg, {
+      ...(deps.sleep !== undefined ? { sleep: deps.sleep } : {}),
+      ...(deps.now !== undefined ? { now: deps.now } : {}),
+    })
+  }
   let mod: DuckDbModule
   try {
     mod = (await (deps.importer ?? defaultImporter)()) as unknown as DuckDbModule

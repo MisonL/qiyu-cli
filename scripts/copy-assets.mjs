@@ -93,6 +93,10 @@ console.log('[copy-assets] 已复制注册表参数表 → dist/core/registry/pa
 copyFileFresh('src/core/registry/validate.json', 'dist/core/registry/validate.json')
 console.log('[copy-assets] 已复制注册表校验文件 → dist/core/registry/validate.json')
 
+// —— 2.5 查询层子进程入口（纯 JS，tsc 不产出；C2-read） ——
+copyFileFresh('src/query/sqlite-read-child.mjs', 'dist/query/sqlite-read-child.mjs')
+console.log('[copy-assets] 已复制 SQLite 读子进程 → dist/query/sqlite-read-child.mjs')
+
 // —— 3. skill 正文（排除安装清单） ——
 const skipped = copyDirFresh('src/skill/qiyu', 'dist/skill/qiyu', new Set([MANIFEST]))
 for (const rel of skipped) {
