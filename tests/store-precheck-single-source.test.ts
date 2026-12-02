@@ -387,7 +387,7 @@ describe('catalogRows（沙箱路径的目录读取唯一入口）', () => {
   it('显式传最大上限（缺省 1000 行会截断全目录扫描）', async () => {
     const run = vi.fn(async () => ({ rows: [], truncated: false }))
     await catalogRows({ run }, 'SELECT 1')
-    expect(run).toHaveBeenCalledWith('SELECT 1', { limit: CATALOG_ROW_LIMIT })
+    expect(run).toHaveBeenCalledWith('SELECT 1', { limit: CATALOG_ROW_LIMIT, params: [] })
   })
 
   it('截断 → 抛 internal，不把截断页当完整目录（会把存在的表说成缺失）', async () => {

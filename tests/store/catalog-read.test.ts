@@ -1,0 +1,78 @@
+// tests/store/catalog-read.test.ts —— 读路径目录查询的两个后端出口（C2-read D9）。
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  catalogObjectKinds, catalogObjectNames, catalogColumns, catalogSchemaVersionColumns,
+} from '../../src/commands/store-precheck.js'
+import { openSqliteSandbox } from '../../src/query/sandbox-sqlite.js'
+import { openSandbox } from '../../src/query/sandbox.js'
+import type { BackendName } from '../../src/store/types.js'
+
+vi.setConfig({ testTimeout: 60_000 })
+
+const dirs: string[] = []
+afterEach(() => {
+  while (dirs.length > 0) rmSync(dirs.pop() as string, { recursive: true, force: true })
+})
+
+async function mkSqlite(): Promise<string> {
+  const dir = mkdtempSync(join(tmpdir(), 'qiyu-cat-sqlite-'))
+  dirs.push(dir)
+  const path = join(dir, 'q.sqlite')
+  const Database = (await import('better-sqlite3')).default
+  const db = new Database(path)
+  db.exec('CREATE TABLE "schema_version" ("version" INTEGER NOT NULL)')
+  db.exec('CREATE TABLE "sessions" ("id" TEXT, "userPhone" TEXT)')
+  db.exec('CREATE TABLE "tags" ("id" TEXT)')
+  db.exec('CREATE VIEW "daily_overview" AS SELECT id FROM "tags"')
+  db.close()
+  return path
+}
+
+async function mkDuckDb(): Promise<string> {
+  const dir = mkdtempSync(join(tmpdir(), 'qiyu-cat-duck-'))
+  dirs.push(dir)
+  const path = join(dir, 'q.duckdb')
+  const { DuckDBInstance } = await import('@duckdb/node-api')
+  const inst = await DuckDBInstance.create(path)
+  try {
+    const conn = await inst.connect()
+    try {
+      await conn.run('CREATE TABLE "schema_version" ("version" INTEGER NOT NULL)')
+      await conn.run('CREATE TABLE "sessions" ("id" VARCHAR, "userPhone" VARCHAR)')
+      await conn.run('CREATE TABLE "tags" ("id" VARCHAR)')
+      await conn.run('CREATE VIEW "daily_overview" AS SELECT id FROM "tags"')
+    } finally { conn.closeSync() }
+  } finally { inst.closeSync() }
+  return path
+}
+
+async function kindsOf(backend: BackendName, path: string) {
+  const s = backend === 'sqlite'
+    ? await openSqliteSandbox({ backend, path, readOnlyRetryMs: 5000, batchSize: 1000 })
+    : await openSandbox({ backend, path, readOnlyRetryMs: 30000, batchSize: 1000 })
+  try {
+    const kinds = await catalogObjectKinds(s)
+    return {
+      names: (await catalogObjectNames(s)).sort(),
+      kinds: kinds.map((r) => `${String(r.table_name)}:${String(r.table_type)}`).sort(),
+      cols: (await catalogColumns(s)).map((r) => `${String(r.table_name)}.${String(r.column_name)}`).sort(),
+      sessionCols: (await catalogColumns(s, 'sessions')).map((r) => String(r.column_name)).sort(),
+      sv: await catalogSchemaVersionColumns(s),
+    }
+  } finally { await s.close() }
+}
+
+describe('读路径目录查询 · 两后端同形', () => {
+  it('SQLite 与 DuckDB 的对象/列/schema_version 结果一致（含 view 的 VIEW 词汇）', async () => {
+    const sqlite = await kindsOf('sqlite', await mkSqlite())
+    const duck = await kindsOf('duckdb', await mkDuckDb())
+    expect(sqlite).toEqual(duck)
+    expect(sqlite.kinds).toEqual([
+      'daily_overview:VIEW', 'schema_version:BASE TABLE', 'sessions:BASE TABLE', 'tags:BASE TABLE',
+    ])
+    expect(sqlite.sv).toEqual(['version'])
+  })
+})

@@ -3,10 +3,10 @@
 //
 // 为什么在 store/ 而不是 commands/：`store/duckdb.ts` 的 `init()` 自身也必须判断
 // 「这个对象是不是基表」（他人库指纹不认同名 view），而 `store/` 不得 import
-// `commands/`。SQL 字符串在 `commands/store-precheck.ts` 的 `OBJECT_KINDS_SQL`
+// `commands/`。SQL 字符串在 `store/catalog.ts`（`readObjectsSql` / 两个后端常量）
 // （那里按命令层用法导出），本模块只放**判据**——两边共用这一份。
 
-/** `{table_name, table_type}` 行（`OBJECT_KINDS_SQL` 的结果形态）。 */
+/** `{table_name, table_type}` 行（对象清单 SQL 的结果形态）。 */
 export interface ObjectKind {
   name: string
   /** 元数据原样（`BASE TABLE` / `VIEW`），未大小写归一。 */

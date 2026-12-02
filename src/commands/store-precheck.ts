@@ -22,7 +22,8 @@ import { lstatSync, statSync } from 'node:fs'
 import { fail, storeInitCommand } from '../output.js'
 import type { ErrorInput } from '../output.js'
 import { TABLES } from '../store/schema.js'
-import { DUCKDB_OBJECT_KINDS_SQL, DUCKDB_SV_COLUMNS_SQL } from '../store/catalog.js'
+import { mapSqliteKindRows, readColumnsSql, readObjectsSql, readSvColumnsSql, readTableNamesSql } from '../store/catalog.js'
+import type { BackendName } from '../store/types.js'
 import { objectKinds, isBaseTable, sameObjectName } from '../store/object-kinds.js'
 import { missingTableCauses } from '../query/errors.js'
 
@@ -197,7 +198,7 @@ export function undeclaredTablesWarning(undeclared: readonly string[]): string[]
 }
 
 /**
- * 库内对象的**类型**清单 SQL —— 与 `SCHEMA_VERSION_COLUMNS_SQL` 同款：唯一字符串，
+ * 库内对象的**类型**清单 SQL（C2-read 起由 `store/catalog.ts` 的 `readObjectsSql()` 选择）：
  * 由各命令经自己的会话执行，判据本体在下面的纯函数里。
  *
  * ⚠️ 必须查出**元数据里的原样名字**（不是 `lower(table_name)`，Codex PR#76）：DuckDB 的
@@ -205,10 +206,9 @@ export function undeclaredTablesWarning(undeclared: readonly string[]): string[]
  * `SELECT COUNT(*) FROM "tickets"` 执行的是那个 view），而本 CLI 的表名全是小写。
  * 判据见 `nonBaseTables()`：按「声明 vs 实际」比对，声明名一律小写，所以元数据必须保留原样。
  */
-export const OBJECT_KINDS_SQL = DUCKDB_OBJECT_KINDS_SQL
 
 /**
- * 目录类 SQL（`OBJECT_KINDS_SQL` / `SCHEMA_VERSION_COLUMNS_SQL`）经查询沙箱执行时的行数上限 ——
+ * 目录类 SQL（对象/列/schema_version 清单）经查询沙箱执行时的行数上限 ——
  * **必须显式传**（CodeRabbit + Codex PR#78 实测）：`SandboxSession.run` 缺省 `limit: 1000`，
  * 一个 1125 个对象的库会返回 1000 行并置 `truncated: true`（探针实测），于是目标表若排在
  * 截断之后就被误报成「缺表」。10000 是 `run` 允许的最大值；对象数超过它仍会截断，
@@ -223,10 +223,11 @@ export const CATALOG_ROW_LIMIT = 10000
  * 是不是基表」的判定 —— 截断页当成完整目录，会把真实存在的表说成缺失（假归因）。
  */
 export async function catalogRows(
-  session: { run: (sql: string, opts?: { limit?: number }) => Promise<{ rows: Array<Record<string, unknown>>; truncated: boolean }> },
+  session: { run: (sql: string, opts?: { limit?: number; params?: unknown[] }) => Promise<{ rows: Array<Record<string, unknown>>; truncated: boolean }> },
   sql: string,
+  params: unknown[] = [],
 ): Promise<Array<Record<string, unknown>>> {
-  const r = await session.run(sql, { limit: CATALOG_ROW_LIMIT })
+  const r = await session.run(sql, { limit: CATALOG_ROW_LIMIT, params })
   if (r.truncated) {
     throw Object.assign(
       new Error(`库内对象超过 ${CATALOG_ROW_LIMIT} 个，目录查询被截断，无法可靠判定表是否存在`),
@@ -237,8 +238,44 @@ export async function catalogRows(
   return r.rows
 }
 
+/** 目录会话的最小形态（DuckDB/SQLite 两种 SandboxSession 都满足）。 */
+interface CatalogSession {
+  readonly backend: BackendName
+  run: (sql: string, opts?: { limit?: number; params?: unknown[] }) => Promise<{ rows: Array<Record<string, unknown>>; truncated: boolean }>
+}
+
 /**
- * 从 `OBJECT_KINDS_SQL` 的结果里挑出**不是基表**的对象（view / 外部表等）。
+ * 全库对象清单（`{table_name, table_type}`，SQLite 行已归一到 `information_schema`
+ * 词汇：`BASE TABLE`/`VIEW` 等）。读路径所有「对象在不在 / 是不是基表」判定共用这一处
+ * —— 命令层不得再内联 `information_schema` 或 `pragma_table_list` 字面量（C2-read D9）。
+ */
+export async function catalogObjectKinds(
+  session: CatalogSession,
+): Promise<Array<Record<string, unknown>>> {
+  const rows = await catalogRows(session, readObjectsSql(session.backend))
+  return session.backend === 'sqlite' ? mapSqliteKindRows(rows) : rows
+}
+
+/** 全库对象名（与 `catalogObjectKinds` 同源，只是投影出名字）。 */
+export async function catalogObjectNames(session: CatalogSession): Promise<string[]> {
+  return (await catalogRows(session, readTableNamesSql(session.backend))).map((r) => String(r.table_name))
+}
+
+/** 列清单（全库或单表）：`{table_name, column_name}` / 单表时 `{column_name}`。 */
+export async function catalogColumns(
+  session: CatalogSession, table?: string,
+): Promise<Array<Record<string, unknown>>> {
+  const q = readColumnsSql(session.backend, table)
+  return await catalogRows(session, q.sql, q.params)
+}
+
+/** `schema_version` 的列名（两个后端同形）。 */
+export async function catalogSchemaVersionColumns(session: CatalogSession): Promise<string[]> {
+  return (await catalogRows(session, readSvColumnsSql(session.backend))).map((r) => String(r.column_name))
+}
+
+/**
+ * 从 `catalogObjectKinds()` 的结果里挑出**不是基表**的对象（view / 外部表等）。
  *
  * ⚠️ 为什么（2026-11-14，历史审查 PR#4 复核实测）：`store status` 对全库逐表 COUNT，
  * 而 `information_schema.tables` **把 view 也算作表** —— 一条与声明表同名的 view 会作为
@@ -293,7 +330,6 @@ export function storeTablesWarnings(
  * 列名原样返回（调用方按 `versionColumns` 判），表名匹配交给 DuckDB 解析器 —— 它在
  * 目录表上不区分大小写，`"SCHEMA_VERSION"` 表同样会返回它的列。
  */
-export const SCHEMA_VERSION_COLUMNS_SQL = DUCKDB_SV_COLUMNS_SQL
 
 /**
  * 库结构校验：已有 `schema_version` → `null`；否则给出**按成因分形**的失败载荷。
@@ -305,7 +341,7 @@ export const SCHEMA_VERSION_COLUMNS_SQL = DUCKDB_SV_COLUMNS_SQL
  * ⚠️ **表名不是身份证明**（2026-11-07 审查实测）：别的工具也会建叫 `schema_version`
  * 的表。探针实测 `schema_version(version_id, applied_at)` 的库：旧判据放行，`store status`
  * 落 internal「存储操作失败（底层：Binder Error: … version not found）」+「备份重建」hint
- * —— 把一个只是**不是本 CLI 的库**说成损坏缓存。调用方用 `SCHEMA_VERSION_COLUMNS_SQL`
+ * —— 把一个只是**不是本 CLI 的库**说成损坏缓存。调用方用 `catalogSchemaVersionColumns()`
  * 查到列名后传 `versionColumns`；**没传**时保持旧判据（不猜）。
  *
  * ⚠️ 返回载荷而不是自己 `fail()`：调用方失败前还得先关掉自己持有的会话

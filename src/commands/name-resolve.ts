@@ -14,7 +14,7 @@
 import { fail } from '../output.js'
 import { missingTableCauses } from '../query/errors.js'
 import type { SandboxSession } from '../query/sandbox.js'
-import { OBJECT_KINDS_SQL, nonBaseTables, sameObjectName, catalogRows } from './store-precheck.js'
+import { catalogObjectKinds, nonBaseTables, sameObjectName } from './store-precheck.js'
 
 export interface StaffRow {
   id: string
@@ -77,7 +77,7 @@ export async function requireBaseTables(
   needed: readonly string[],
   opened: { dbPath: string; profileFlag?: string; backendFlag?: string },
 ): Promise<number | undefined> {
-  const kinds = await catalogRows(session, OBJECT_KINDS_SQL)
+  const kinds = await catalogObjectKinds(session)
   for (const table of needed) {
     const nonBase = nonBaseTables(kinds).some((n) => sameObjectName(table, n))
     if (nonBase) {

@@ -33,7 +33,7 @@ import { thrownToQueryExit, missingTableCauses } from '../query/errors.js'
 import type { SandboxSession } from '../query/sandbox.js'
 import { openGuardedSession } from './db.js'
 import { DB_PATH_HELP } from './store-flags.js'
-import { OBJECT_KINDS_SQL, nonBaseTables, sameObjectName, catalogRows } from './store-precheck.js'
+import { catalogObjectKinds, nonBaseTables, sameObjectName } from './store-precheck.js'
 import {
   ok, fail, usageFail, sanitizeControlChars, describeArgs, setPretty,
   storeLocationOf, metadataTimeoutHint,

@@ -7,8 +7,8 @@
 // 本模块是这两类目录查询的**唯一出口**；判据（基表/名字大小写）仍在 `object-kinds.ts`。
 //
 // ⚠️ 读路径（query/db/stats/resolve）的目录查询走的是**沙箱会话**（`commands/store-precheck.ts`
-// 的 `catalogRows`），不是这里 —— 那条路径只服务 DuckDB，SQLite 上由 `store/capabilities.ts`
-// 的闸门在触库前拒绝。
+// 的 `catalogRows`），执行器不同、SQL 仍是这里的两份常量（C2-read 起由 `read*Sql()` 选择器
+// 唯一出口）；`store/precheck` 与命令层不得再内联 `information_schema` 字面量。
 import type { BackendName, Store } from './types.js'
 
 /** DuckDB：全库对象（含 view），`table_schema='main'`（别库同名表不算数）。 */
@@ -50,6 +50,59 @@ export function mapSqliteKindRows(
       table_type: t === 'table' ? 'BASE TABLE' : t.toUpperCase(),
     }
   })
+}
+
+// —— 读路径（沙箱会话）的 SQL 选择器（C2-read D9，唯一出口）——
+// 与 store 路径共享同一批 SQLite 常量与 `mapSqliteKindRows`；执行器不同（会话 vs Store）。
+
+/** 全库对象（`{table_name, table_type}` 行；SQLite 原样 type，调用方过 `mapSqliteKindRows`）。 */
+export function readObjectsSql(backend: BackendName): string {
+  return backend === 'sqlite' ? SQLITE_OBJECT_KINDS_SQL : DUCKDB_OBJECT_KINDS_SQL
+}
+
+/** 全库表名（`{table_name}` 行；包含 view —— 与 `information_schema.tables` 同口径）。 */
+export function readTableNamesSql(backend: BackendName): string {
+  return backend === 'sqlite'
+    // 复用对象清单（含 view/virtual/shadow），列名与 DuckDB 侧一致。
+    ? SQLITE_OBJECT_KINDS_SQL
+    : "SELECT table_name FROM information_schema.tables WHERE table_schema='main'"
+}
+
+/**
+ * 全库（或单表）的 `{table_name, column_name}` 行。
+ * `table` 为 `undefined` 时返回所有基表/view 的列；SQLite 用 `pragma_table_info` 的
+ * 表值函数（参数绑定表名，不拼字符串）。
+ */
+export function readColumnsSql(
+  backend: BackendName, table?: string,
+): { sql: string; params: unknown[] } {
+  if (backend === 'sqlite') {
+    if (table === undefined) {
+      return {
+        sql: 'SELECT m.name AS table_name, p.name AS column_name '
+          + 'FROM pragma_table_list m, pragma_table_info(m.name) p '
+          + "WHERE m.schema = 'main' AND m.type IN ('table', 'view') "
+          + "AND m.name NOT LIKE 'sqlite_%'",
+        params: [],
+      }
+    }
+    return { sql: 'SELECT name AS column_name FROM pragma_table_info(?)', params: [table] }
+  }
+  if (table === undefined) {
+    return {
+      sql: "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema='main'",
+      params: [],
+    }
+  }
+  return {
+    sql: "SELECT column_name FROM information_schema.columns WHERE table_schema='main' AND table_name=?",
+    params: [table],
+  }
+}
+
+/** `schema_version` 的列名（两个后端同形：`{column_name}` 行）。 */
+export function readSvColumnsSql(backend: BackendName): string {
+  return backend === 'sqlite' ? SQLITE_SV_COLUMNS_SQL : DUCKDB_SV_COLUMNS_SQL
 }
 
 /** 全库对象（`{table_name, table_type}` 行；两个后端同形）。 */
