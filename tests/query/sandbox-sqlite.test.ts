@@ -370,6 +370,9 @@ describe.skipIf(!NODE_OK)('SQLite 只读沙箱：解析 UDF 与 DuckDB TRY_CAST 
         ['9223372036854775807', '9223372036854775807'], ['9223372036854775808', null],
         ['-1.5', -2], ['0.4', 0], ['1.5e1', 15], ['1e20', null],
         ['1__0', null], ['_1', null], ['1_', null],
+        // 极端指数：归零/溢出/边界上「远离零」取整（不得抛 RangeError 或做无界补零）。
+        ['1e-999', 0], ['5e-401', 1], ['2e-401', 0], ['1e999', null],
+        ['1' + '0'.repeat(401) + 'e-401', 0], ['9' + '0'.repeat(400) + 'e-401', 1],
       ]
       for (const [input, want] of cases) {
         const r = await s.run('SELECT qiyu_try_int(?) AS v', { params: [input] })

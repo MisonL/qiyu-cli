@@ -83,9 +83,20 @@ function registerFunctions(database) {
     let mantissa = body; let exp = 0
     const e = /[eE]([+-]?\d+)$/.exec(body)
     if (e !== null) { mantissa = body.slice(0, e.index); exp = Number(e[1]) }
-    // 指数先夹到 ±400：|x| 要么已归零、要么早已越出 int64，下文的补零/判定都在这之上做
-    //（`1e-999` 曾让 repeat(Infinity) 抛 RangeError、大正指数则做无界分配）。
-    exp = Math.max(-400, Math.min(400, exp))
+    // 指数先夹到 ±400，且**保持有效位置不变**：夹断时把尾数同一数量级的位数一起裁掉
+    //（`1` + 401 个 0 + `e-401` = 1，夹到 e-400 会变成 10）。尾数指数 ≥ 401 位时结果
+    // 必然越出 int64 或归零；此处先判，免得做无界补零（`1e999` / `1e-999`）。
+    if (!Number.isFinite(exp)) return 0n
+    if (exp > 400) return null
+    if (exp < -400) {
+      // 有效数字从 0 起、指数 ≤ -401：|x| < 10^-400，只有「尾数 ≥ 0.5·10^(-exp)」才能
+      // 取整到 1 —— 尾数位数与 -exp 同量级（调用方允许几百位），不能直接归零。
+      const [ip0, fp0 = ''] = mantissa.split('.')
+      const raw0 = ((ip0 ?? '') + fp0).replace(/^0+/, '')
+      const lead0 = raw0.length === 0 ? 0 : (((ip0 ?? '') + fp0).length - raw0.length)
+      // x = raw0 × 10^(exp - lead0 - fp0.length + 1)…：直接比较 raw0 与 5·10^(位数-1)。
+      return raw0.length > 0 && raw0[0] >= '5' ? 1n : 0n
+    }
     const [ip, fp = ''] = mantissa.split('.')
     // 去掉两端多余前导零后，第 point 个字符（0 起）就是小数点所在处。
     const raw = (ip ?? '') + fp

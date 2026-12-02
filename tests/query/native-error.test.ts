@@ -289,9 +289,12 @@ describe('sqliteSaysMissingName —— SQLite 的「表/列不存在」判据', 
     expect(sqliteSaysMissingName('near "SELEC": syntax error')).toBeNull()
   })
 
-  it('isSqliteSyntaxError 锚开头', () => {
+  it('isSqliteSyntaxError 锚开头，认 SQLite 的真实报文形态', () => {
     expect(isSqliteSyntaxError('near "SELEC": syntax error')).toBe(true)
     expect(isSqliteSyntaxError('incomplete input')).toBe(true)
+    expect(isSqliteSyntaxError('unrecognized token: "@"')).toBe(true)
+    expect(isSqliteSyntaxError("unrecognized token: \"'abc\"")).toBe(true)
+    expect(isSqliteSyntaxError('unrecognized token')).toBe(false) // 缺引号里的记号 = 不是本形态
     expect(isSqliteSyntaxError('Conversion Error: near "SELEC": syntax error')).toBe(false)
   })
 })
