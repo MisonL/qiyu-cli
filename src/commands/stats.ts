@@ -310,7 +310,7 @@ async function statsFields(argv: string[]): Promise<number> {
   if ('exit' in opened) return opened.exit
   // 超时 hint 换成元数据命令的说法（本命令没有可调过滤参数，query 那句对它是死路）。
   const session = withTimeoutHint(opened.session,
-    metadataTimeoutHint(storeLocationOf(opened.dbPath, opened.profileFlag)))
+    metadataTimeoutHint(storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag)))
 
   try {
     // 目标表存在性校验（spec §十一「库不存在/缺表 → store_not_initialized、退出码 1」）：
@@ -328,8 +328,8 @@ async function statsFields(argv: string[]): Promise<number> {
         message: `数据库中同名对象不是基表：${table}（view 等，本命令未执行它）`,
         hint: '本地同名对象不是基表（view 等），本命令未执行它。若本 CLI 的表已被同名 view 取代：'
           + '先备份旧库文件，再把 --db 换成新的数据库文件路径跑 '
-          + storeInitCommand('<新路径>', opened.profileFlag) + ' 建库、'
-          + syncRunCommand('<新路径>', opened.profileFlag) + ' 重新拉取（把 <新路径> 整段替换成新路径，'
+          + storeInitCommand('<新路径>', opened.profileFlag, opened.backendFlag) + ' 建库、'
+          + syncRunCommand('<新路径>', opened.profileFlag, opened.backendFlag) + ' 重新拉取（把 <新路径> 整段替换成新路径，'
           + '不要指回出问题的文件）',
       })
     }
@@ -340,7 +340,7 @@ async function statsFields(argv: string[]): Promise<number> {
       return fail({
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
         message: `数据库中缺表：${table}（${opened.dbPath}）`,
-        hint: missingTableCauses(opened.dbPath, opened.profileFlag),
+        hint: missingTableCauses(opened.dbPath, opened.profileFlag, opened.backendFlag),
       })
     }
 
@@ -382,7 +382,7 @@ async function statsFields(argv: string[]): Promise<number> {
     if (badJson > 0) {
       warnings.push(`该表有 ${badJson} 行 payload 不是合法 JSON，未计入统计`
         + '（正常同步写入的是 JSON 字符串；这些行可能来自旧版 CLI、外部工具或库损坏）。'
-        + '用 `' + querySqlCommand(storeLocationOf(opened.dbPath, opened.profileFlag))
+        + '用 `' + querySqlCommand(storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag))
         + '` 单独查看它们以确认成因（' + SQL_ARG_REPLACE_NOTE + '）')
     }
     const emptyKey = countOf(shape.empty_key)
@@ -401,7 +401,7 @@ async function statsFields(argv: string[]): Promise<number> {
         // 有行、只是空键被排除：不得把它归进「NULL / 空对象 / 非对象」（`{"":1}` 都不是）
         warnings.push(`该表有 ${n} 行，但 0 个可观测字段：${emptyKey} 行 payload 只有空字符串键 ""`
           + '（空键不计入统计，原因见上一行）。'
-          + '若这不是预期，用 `' + querySqlCommand(storeLocationOf(opened.dbPath, opened.profileFlag))
+          + '若这不是预期，用 `' + querySqlCommand(storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag))
           + '` 直接查看 payload（' + SQL_ARG_REPLACE_NOTE + '）')
       } else {
         warnings.push(`该表有 ${n} 行，但 payload 均无可观测字段（payload 为 NULL / 空对象 / 非对象）。`
@@ -417,12 +417,12 @@ async function statsFields(argv: string[]): Promise<number> {
         + `${result.rows.length} 个字段；该表的字段集可能不完整`)
     }
 
-    const loc = storeLocationOf(opened.dbPath, opened.profileFlag)
+    const loc = storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag)
     return ok(
       { table, sentinel: SENTINEL, declared: Object.fromEntries(declared), observed, unknown_fields: unknownFields },
       { field_notes: statsFieldNotes(loc), warnings })
   } catch (e) {
-    return thrownToQueryExit(e, TABLES, false, storeLocationOf(opened.dbPath, opened.profileFlag))
+    return thrownToQueryExit(e, TABLES, false, storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag))
   } finally {
     await session.close()
   }

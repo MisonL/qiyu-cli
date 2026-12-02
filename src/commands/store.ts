@@ -275,7 +275,7 @@ export async function storeCommand(argv: string[]): Promise<number> {
         .map((n) => tableByName(n)?.name ?? n)
       const svOut = schemaVersionNumber(sv.rows[0]?.v)
       const warnings = [
-        ...(storeTablesWarnings(all, config.path, profileFlag) ?? []),
+        ...(storeTablesWarnings(all, config.path, profileFlag, backendFlag) ?? []),
         ...(nonBaseTablesWarning(nonBase) ?? []),
         ...(svOut.warning !== undefined ? [svOut.warning] : []),
       ]
@@ -347,7 +347,7 @@ export async function storeCommand(argv: string[]): Promise<number> {
     // 同一库上 `db tables` 会警告、`store status` 报 ok 且干净，README 又教 Agent
     // 「数量不等时先读 warnings」，于是 Agent 读到空 warnings 反而确认了「没事」。
     const svOut = schemaVersionNumber(sv.rows[0]?.v)
-    const warnings = storeTablesWarnings(names, config.path, profileFlag)
+    const warnings = storeTablesWarnings(names, config.path, profileFlag, backendFlag)
     const allWarnings = [
       ...(warnings ?? []),
       ...(nonBaseTablesWarning(nonBase) ?? []),

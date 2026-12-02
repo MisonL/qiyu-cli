@@ -196,7 +196,16 @@ export function syncRunCommand(path: string, profileFlag?: string, backendFlag?:
  * `db` 常是**已解析出的绝对路径**（命令层 `opened.dbPath`）；前置闭集校验阶段
  * （尚未解析）传用户原始 flag 值，语义仍是「复现本次选择」。
  */
-export interface StoreLocation { db?: string; profile?: string }
+export interface StoreLocation {
+  db?: string
+  profile?: string
+  /**
+   * 本次**有显式来源**的后端（`resolveStoreConfig().backendFlag`，配置派生不传）——
+   * 恢复/诊断命令不带上它，在「配置默认 sqlite、本次显式 --backend duckdb」时会被
+   * 重新解析成 sqlite，得到错误的库格式或能力闸门拒绝（Codex 2026-12-02 复审）。
+   */
+  backend?: string
+}
 
 /**
  * 从**尚未解析**的 `--db`/`--profile` 原始取值构造定位（前置闭集校验阶段的用法）。
@@ -213,8 +222,12 @@ export function storeLocationFromFlags(
 }
 
 /** 已解析出的库路径/档名 → 定位（命令层 `opened` 的用法）。 */
-export function storeLocationOf(db: string, profile?: string): StoreLocation {
-  return profile === undefined ? { db } : { db, profile }
+export function storeLocationOf(db: string, profile?: string, backend?: string): StoreLocation {
+  return {
+    db,
+    ...(profile !== undefined ? { profile } : {}),
+    ...(backend !== undefined ? { backend } : {}),
+  }
 }
 
 /** `--db <p> [--profile <q>]`（带前导空格）；两者都没有时返回空串。 */
@@ -223,6 +236,7 @@ export function storeLocationFlags(loc?: StoreLocation): string {
   let s = ''
   if (loc.db !== undefined) s += ` --db ${shellArg(loc.db)}`
   if (loc.profile !== undefined) s += ` --profile ${shellArg(loc.profile)}`
+  if (loc.backend !== undefined) s += ` --backend ${shellArg(loc.backend)}`
   return s
 }
 

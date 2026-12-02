@@ -75,7 +75,7 @@ export function staffTarget(r: StaffRow): Record<string, unknown> {
 export async function requireBaseTables(
   session: SandboxSession,
   needed: readonly string[],
-  opened: { dbPath: string; profileFlag?: string },
+  opened: { dbPath: string; profileFlag?: string; backendFlag?: string },
 ): Promise<number | undefined> {
   const kinds = await catalogRows(session, OBJECT_KINDS_SQL)
   for (const table of needed) {
@@ -92,7 +92,7 @@ export async function requireBaseTables(
       return fail({
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
         message: `数据库中缺表：${table}（${opened.dbPath}）`,
-        hint: missingTableCauses(opened.dbPath, opened.profileFlag),
+        hint: missingTableCauses(opened.dbPath, opened.profileFlag, opened.backendFlag),
       })
     }
   }

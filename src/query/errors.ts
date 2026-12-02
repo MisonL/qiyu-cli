@@ -227,11 +227,12 @@ function matchMissingName(msg: string, patterns: readonly RegExp[]): RegExpExecA
  * `--db <自定义路径>` 的输出里，裸 `qiyu store init` 会建**默认库**、原命令仍缺表。
  * 渲染走 `storeInitCommand(path)` / `syncRunCommand(path)`（output.ts 的唯一实现）。
  */
-export function missingTableCauses(path: string, profileFlag?: string): string {
-  return '若为建库未完成（迁移未跑完），运行 ' + storeInitCommand(path) + ' 可补建缺失的迁移；'
+export function missingTableCauses(path: string, profileFlag?: string, backendFlag?: string): string {
+  return '若为建库未完成（迁移未跑完），运行 ' + storeInitCommand(path, undefined, backendFlag)
+    + ' 可补建缺失的迁移；'
     + '若迁移已完成而表被删或损坏，store init 不会重建该表，重新同步也只会写入失败（缺表）'
-    + '——需重建库：先备份库文件，再删除并重新 ' + storeInitCommand(path) + '、'
-    + syncRunCommand(path, profileFlag)
+    + '——需重建库：先备份库文件，再删除并重新 ' + storeInitCommand(path, undefined, backendFlag) + '、'
+    + syncRunCommand(path, profileFlag, backendFlag)
     + '（未声明表与超出 API 回补窗口的本地历史无法靠重建恢复，删除前先确认）'
 }
 
@@ -506,7 +507,7 @@ export function driftFailureFor(table: TableDef, e: unknown, loc?: StoreLocation
       message: `表 ${table.name} 在库中不存在——与 TABLES 声明漂移（表被删或建库不完整）`,
       hint: '这不是你的查询写错了：本命令的 SQL 由 CLI 生成。用 `' + dbDescribeCommand(table.name, loc) + '` 核对，'
         + '并考虑重新同步或重建库（`'
-        + (loc?.db !== undefined ? storeInitCommand(loc.db) : 'qiyu store init')
+        + (loc?.db !== undefined ? storeInitCommand(loc.db, undefined, loc.backend) : 'qiyu store init')
         + '` 只补未执行的迁移，不重建已删的表）',
     }
   }

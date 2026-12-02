@@ -46,8 +46,12 @@ export const RANGE_STATUS_NOTES = {
     + '⚠️ 三种误读都要避免。① 不代表库里没有数据：首窗失败时后续成功窗照常落库、'
     + '只是不推水位（实测 3 窗首窗失败 → pending 且表里有 2 行）。② 不代表「从未同步过」：'
     + '先成功一轮、再跑一轮首窗失败，同样回到 pending 而 watermark 保留着上一轮的值'
-    + '（实测 watermark 仍是上一轮的 1970-01-04）。③ 不代表「正在同步」：运行中的写者会让'
-    + '本命令先退避等待、等到后读到的是那一轮的结果',
+    // ⚠️ 本段是枚举释义（renderNotes 用 `；` 拼接取值）——正文里**不得**出现 `；` 与
+    // Markdown `**`（sync-state-legends / command-legends-reverse 钉着）。
+    + '（实测 watermark 仍是上一轮的 1970-01-04）。③ 不代表「正在同步」需要按后端看：'
+    + 'duckdb 后端上运行中的写者会把本命令挡在打开阶段（退避等待，读到的是那一轮的结果）。'
+    + 'sqlite 后端上读者不被写者挡住，本命令可以在一次写入进行中打开——'
+    + '结合 locked 与 last_synced_at 判断，不要仅凭 pending 断言「没在跑」',
   complete: '水位推进过。⚠️ 不代表「全窗口成功」：引擎每个成功窗都写 complete，'
     + '中窗失败时 run 报 partial 而这里仍是 complete（实测）。判定数据完整要综合三个判据：'
     + '覆盖范围（resolved_range / windows.skipped）、历史缺口新鲜度（按 range 对照）与'
@@ -214,11 +218,12 @@ export function statusFieldNotes(): Record<string, string> {
     'tasks[].range_status': renderNotes(RANGE_STATUS_NOTES),
     'tasks[].watermark': WATERMARK_NOTE,
     'tasks[].last_synced_at': LAST_SYNCED_AT_NOTE,
-    'tasks[].locked': 'true = sync_state 里有残留的写者章（上一轮运行被强杀，来不及清）。'
-      + '⚠️ 这不是「正在同步中」：真正持有写锁的进程会让本命令先退避等待'
-      + '（readOnlyRetryMs，默认 30 秒）——等到了说明那一轮已结束、章也清了（返回 false），'
-      + '等不到才报 store_locked。所以看到 true 说明写锁当前是空的、章是残留的，'
-      + '重跑 sync run 即可（引擎会重新盖章）',
+    'tasks[].locked': 'true = sync_state 里有一枚未清理的写者章。⚠️ duckdb 后端上它不是「正在同步中」：'
+      + '真正持锁的进程会把本命令挡在打开阶段（readOnlyRetryMs 退避等待，默认 30 秒），'
+      + '读到 true 说明写锁当前为空、章是上次运行被强杀留下的残留，重跑 sync run 即可。'
+      + 'sqlite 后端上读者不被写者挡住，本命令可以在一次写入进行中打开——'
+      + 'true 也可能就是正在进行的同步（对照 range_status=pending 与 last_synced_at），'
+      + '确认没有 qiyu 进程在跑而仍为 true 时才是残留章',
     'tasks[].gaps': 'sync_gaps 里的历史缺口。⚠️ 它是历史记录、不等于当前仍缺：成功窗只清它自己那个'
       + '起点的缺口，换窗口边界重跑不会清掉旧起点的记录——旧记录的 reason 与新记录相同，'
       + '按 reason 区分不出新旧。range 也只能说明「相关」：换边界重跑后数据可能已补齐，'

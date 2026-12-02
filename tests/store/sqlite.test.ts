@@ -2,19 +2,25 @@
 //
 // 形态沿 tests/store/duckdb.test.ts：临时目录、真实 better-sqlite3 驱动（原生模块已装）。
 // **不触网**；所有库文件在临时目录，测完删除。
-import { describe, expect, it, afterEach } from 'vitest'
+import { describe, expect, it, afterEach, vi } from 'vitest'
+
+// 首例要跑完全部迁移并重开库；宿主机被外部负载压满时实测 >7s（2026-12-02 分片实测
+// 1239s 总耗时、setup 789s），默认 5s 会超时。与 duckdb/parity 同款放宽。
+vi.setConfig({ testTimeout: 30_000 })
 
 // better-sqlite3 13 的 engines 是 Node >=22；CI 的 20.12 job 上这些用例跳过（后端本身
 // 在 Node 20 上会以 store_not_initialized + hint 拒绝，不是假能力）。
 const SQLITE_OK = Number(process.versions.node.split('.')[0]) >= 22
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { createSqliteStore } from '../../src/store/sqlite.js'
 import { LATEST_VERSION, TABLES } from '../../src/store/schema.js'
 import type { Store } from '../../src/store/types.js'
 
 let dirs: string[] = []
+/** 锁身份是真实路径派生的 `<db>.lock`（与实现同源，避免测试按字符串路径算错）。 */
+const lockOf = (db: string): string => `${join(realpathSync(dirname(db)), basename(db))}.lock`
 const tmp = (): string => {
   const d = mkdtempSync(join(tmpdir(), 'qiyu-sqlite-'))
   dirs.push(d)
@@ -261,27 +267,33 @@ describe.skipIf(!SQLITE_OK)('锁与打开失败', () => {
 
   it('无法识别的锁文件 → store_locked，且不删除（可能是别的程序的同名文件）', async () => {
     const p = join(tmp(), 'q.db')
-    writeFileSync(`${p}.lock`, 'not-json-other-tool')
+    writeFileSync(lockOf(p), 'not-json-other-tool')
     await expect(open(p)).rejects.toMatchObject({ kind: 'store_locked' })
-    expect(readFileSync(`${p}.lock`, 'utf8'), '不可识别的锁文件不得被删除/改写').toBe('not-json-other-tool')
-    rmSync(`${p}.lock`)
+    expect(readFileSync(lockOf(p), 'utf8'), '不可识别的锁文件不得被删除/改写').toBe('not-json-other-tool')
+    rmSync(lockOf(p))
   })
 
-  it('活进程持有的锁不因时间过期（年龄不能推翻持有者仍活着）', async () => {
+  it('锁由 SQLite 排他事务持有：另一连接持 EXCLUSIVE 时拒绝，释放后可开', async () => {
     const p = join(tmp(), 'q.db')
-    writeFileSync(`${p}.lock`, JSON.stringify({ pid: process.pid, at: '2000-01-01T00:00:00.000Z', token: 'x' }))
+    const Database = (await import('better-sqlite3')).default as new (p: string, o?: { timeout?: number }) => {
+      exec: (s: string) => void; close: () => void
+    }
+    const raw = new Database(lockOf(p), { timeout: 0 })
+    raw.exec('BEGIN EXCLUSIVE')
     await expect(open(p)).rejects.toMatchObject({ kind: 'store_locked' })
-    expect(existsSync(`${p}.lock`)).toBe(true)
-    rmSync(`${p}.lock`)
+    raw.exec('ROLLBACK'); raw.close()
+    const s = await open(p); await s.init(); await s.close()
   })
 
-  it('释放只删自己的锁：锁被替换成其他持有者后，旧 release 不删它', async () => {
+  it('锁数据库残留（无持有者）不阻挡下一次打开（崩溃后由系统释放锁）', async () => {
     const p = join(tmp(), 'q.db')
-    const a = await open(p); await a.init()
-    writeFileSync(`${p}.lock`, JSON.stringify({ pid: 1, token: 'other-holder' }))
-    await a.close()
-    expect(existsSync(`${p}.lock`), '旧持有者的 release 删掉了新持有者的锁').toBe(true)
-    rmSync(`${p}.lock`)
+    // 造一个「上次运行留下的」锁库文件：打开后直接关闭，不持有任何锁。
+    const Database = (await import('better-sqlite3')).default as new (p: string) => {
+      exec: (s: string) => void; close: () => void
+    }
+    const raw = new Database(lockOf(p)); raw.close()
+    expect(existsSync(lockOf(p))).toBe(true)
+    const s = await open(p); await s.init(); await s.close()
   })
 
   it('旧事务结束后，带着旧令牌的延迟续体不得另开事务（ALS 判据）', async () => {
@@ -302,16 +314,12 @@ describe.skipIf(!SQLITE_OK)('锁与打开失败', () => {
     await s.close()
   })
 
-  it('跨进程写者排他：同一库的第二个 rw 打开被挡；关闭后可用；死进程留下的锁可抢占', async () => {
+  it('跨进程写者排他：同一库的第二个 rw 打开被挡；关闭后可用', async () => {
     const p = join(tmp(), 'q.db')
     const a = await open(p); await a.init()
     await expect(open(p, 'rw')).rejects.toMatchObject({ kind: 'store_locked' })
-    // 活进程的锁文件不被误判为陈旧
     await a.close()
     const b = await open(p); await b.init(); await b.close()
-    // 模拟崩溃残留：pid 指向一个必然不存在的进程
-    writeFileSync(`${p}.lock`, JSON.stringify({ pid: 999999999, at: new Date().toISOString() }))
-    const c = await open(p); await c.close()
   })
 
   it('query() 拒绝带 RETURNING 的写语句（readonly 判据，不是 reader）', async () => {

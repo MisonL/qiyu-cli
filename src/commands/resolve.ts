@@ -116,7 +116,7 @@ export async function resolveCommand(argv: string[]): Promise<number> {
     backend: parsed.values.get('--backend'),
   }, 'resolve', metadataTimeoutHint)
   if ('exit' in opened) return opened.exit
-  const loc = storeLocationOf(opened.dbPath, opened.profileFlag)
+  const loc = storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag)
 
   try {
     const missing = await requireBaseTables(opened.session,

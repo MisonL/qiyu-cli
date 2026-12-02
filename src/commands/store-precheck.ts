@@ -275,13 +275,13 @@ export function nonBaseTablesWarning(nonBase: readonly string[]): string[] | und
  * 两半都为空 → `undefined`（`meta.warnings` 是条件键）。
  */
 export function storeTablesWarnings(
-  names: readonly string[], path: string, profileFlag?: string,
+  names: readonly string[], path: string, profileFlag?: string, backendFlag?: string,
 ): string[] | undefined {
   const warnings: string[] = []
   const missing = declaredMissingTables(names)
   if (missing.length > 0) {
     warnings.push(`声明有而库中无：${missing.join('、')}。这些表不出现在 tables 中。`
-      + missingTableCauses(path, profileFlag))
+      + missingTableCauses(path, profileFlag, backendFlag))
   }
   warnings.push(...(undeclaredTablesWarning(undeclaredTables(names)) ?? []))
   return warnings.length > 0 ? warnings : undefined

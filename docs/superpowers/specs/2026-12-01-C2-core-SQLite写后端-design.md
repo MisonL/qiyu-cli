@@ -91,7 +91,7 @@
 - 实例级串行：实现内所有操作经同一条串行队列（与 `duckdb.ts` 相同的「同一实例操作串行 await」契约）。
 - `transaction(fn)`：`BEGIN IMMEDIATE` → 回调（`WriteTx` 视图）→ `COMMIT`；异常 `ROLLBACK` 后原样抛出；嵌套 → usage。
 - `SQLITE_BUSY` / `SQLITE_LOCKED` → `store_locked`（文案点名 SQLite 与可能性：另一个同步/写入进程正持有写锁；提示稍后重试）。
-- 跨进程 `rw` 排他：`<db>.lock` 协作标记（真实路径派生，符号链接别名共用一把锁）。协议：O_EXCL 创建、内容含 `pid`/`at`/`token`；释放前复核 token（迟到 release 不删新持有者的锁）；死进程遗留走「rename 到墓碑 → 复核内容 → 删除」原子抢占，活进程的锁**不按时间过期**；无法识别的锁文件**不删除**，拒绝并给人工出路。真正的写互斥仍由 SQLite 自身文件锁（`BEGIN IMMEDIATE` + `busy_timeout`）保证（2026-12-02 CodeRabbit 评审后收敛）。
+- 跨进程 `rw` 排他：`<db>.lock` 是一个**只承担锁的 SQLite 数据库**（真实路径派生，符号链接别名共用一把锁）。rw 打开时在其中持有 `BEGIN EXCLUSIVE` 事务直到 close：获取/释放由系统文件锁原语保证原子，进程死亡立即释放，不需要 pid 判定、陈旧回收或时间启发。第二个 rw 进程在 BEGIN 处得到 `SQLITE_BUSY` → `store_locked`（不等锁）。不可识别（非 SQLite 数据库）的锁文件**不删除**，拒绝并给人工出路；锁数据库在释放后保留（0 字节合法空库）。边界：NFS 等网络文件系统上 SQLite 锁可靠性有限（与 SQLite 官方声明一致）。（2026-12-02：CodeRabbit 指出「读 token → unlink」「rename 复核 → 重建」两段 TOCTOU 后，由 pid 文件改为 SQLite 锁库。）
 - `ROLLBACK` 失败且驱动仍报告 `inTransaction` → 连接不可复用：关闭连接、锁死本实例并交回 internal（未提交行不可被后续读者看见）；该分支无故障注入入口，未实测。
 - 读者不重试、写者不重试（C1）。
 

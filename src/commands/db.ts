@@ -209,9 +209,10 @@ export async function openGuardedSession(
   flags: StoreFlags,
   purpose: ReadPathPurpose,
   probeTimeoutHint?: (loc: StoreLocation) => string,
-): Promise<{ session: SandboxSession; dbPath: string; profileFlag?: string } | { exit: number }> {
+): Promise<{ session: SandboxSession; dbPath: string; profileFlag?: string; backendFlag?: string } | { exit: number }> {
   let config: StoreConfig
   let profileFlag: string | undefined
+  let backendFlag: string | undefined
   try {
     const resolved = resolveStoreConfig({
       flags: { db: flags.db, profile: flags.profile, backend: flags.backend },
@@ -219,6 +220,7 @@ export async function openGuardedSession(
     })
     config = resolved.config
     profileFlag = resolved.profileFlag
+    backendFlag = resolved.backendFlag
   } catch (e) {
     // ⚠️ failFromTagged（不是 usageFail）：配置层会抛带 `kind: config_insecure` 的错误
     // （含凭证且权限过宽 —— 退出码 1、只能由人 chmod）。包成 usageFail 会把它降级成
@@ -239,7 +241,7 @@ export async function openGuardedSession(
   let session: SandboxSession
   try {
     session = await openSandbox(config)
-  } catch (e) { return { exit: thrownToQueryExit(e, TABLES, false, storeLocationOf(config.path, profileFlag)) } }
+  } catch (e) { return { exit: thrownToQueryExit(e, TABLES, false, storeLocationOf(config.path, profileFlag, backendFlag)) } }
   // ⚠️ 这次探测同样会超时，而它的超时**先于**调用方的 `withTimeoutHint` 包装发生 ——
   // 不在这里注入的话，前置检查超时拿到的是 `query` 口径的「缩小时间范围或加过滤条件」，
   // 而 `db tables` / `db describe` / `stats fields` 根本没有这些参数（Codex 2026-11-05
@@ -247,7 +249,7 @@ export async function openGuardedSession(
   // ⚠️ 但 hint 由**调用方**决定（CodeRabbit 2026-11-05 第六轮 minor）：`query` 也走本函数，
   // 它**有** --since/--limit/--timeout，探测超时沿用 `DEFAULT_TIMEOUT_HINT` 才对 ——
   // 无脑注入元数据口径，会让 `query` 探测超时时建议「改用 qiyu query --sql」这条它正在跑的路。
-  const loc = storeLocationOf(config.path, profileFlag)
+  const loc = storeLocationOf(config.path, profileFlag, backendFlag)
   const metaHint = probeTimeoutHint === undefined ? session : withTimeoutHint(session, probeTimeoutHint(loc))
 
   try {
@@ -273,9 +275,13 @@ export async function openGuardedSession(
     }
   } catch (e) {
     await session.close()
-    return { exit: thrownToQueryExit(e, TABLES, false, storeLocationOf(config.path, profileFlag)) }
+    return { exit: thrownToQueryExit(e, TABLES, false, storeLocationOf(config.path, profileFlag, backendFlag)) }
   }
-  return { session, dbPath: config.path, ...(profileFlag !== undefined ? { profileFlag } : {}) }
+  return {
+    session, dbPath: config.path,
+    ...(profileFlag !== undefined ? { profileFlag } : {}),
+    ...(backendFlag !== undefined ? { backendFlag } : {}),
+  }
 }
 
 async function dbTables(argv: string[]): Promise<number> {
@@ -297,7 +303,7 @@ async function dbTables(argv: string[]): Promise<number> {
   if ('exit' in opened) return opened.exit
   // 超时 hint 换成元数据命令的说法（本命令没有可调过滤参数，query 那句对它是死路）。
   const session = withTimeoutHint(opened.session,
-    metadataTimeoutHint(storeLocationOf(opened.dbPath, opened.profileFlag)))
+    metadataTimeoutHint(storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag)))
 
   try {
     // 实际表集 → 与声明比对（spec §8.1「声明与实况的差异不得静默」）。
@@ -319,7 +325,7 @@ async function dbTables(argv: string[]): Promise<number> {
     // 只拼「库中有而声明无」—— 同一库两种漂移，两条命令各报一半，缺表那半在 store 上
     // 静默。这里与 store 现在共用同一个渲染器，`declaredMissing` 也不再单独算。
     const warnings = [
-      ...(storeTablesWarnings(actualNames, opened.dbPath, opened.profileFlag) ?? []),
+      ...(storeTablesWarnings(actualNames, opened.dbPath, opened.profileFlag, opened.backendFlag) ?? []),
       ...(nonBaseTablesWarning(nonBase) ?? []),
     ]
 
@@ -381,7 +387,7 @@ async function dbTables(argv: string[]): Promise<number> {
           timeRange = await timeRangeOf(session, t)
           const dirty = await dirtyTimeValues(session, t)
           if (dirty > 0) warnings.push(
-            dirtyTimeWarning(t.name, tc.name, dirty, storeLocationOf(opened.dbPath, opened.profileFlag)))
+            dirtyTimeWarning(t.name, tc.name, dirty, storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag)))
         } else {
           warnings.push(`表 ${t.name} 缺少时间列 ${tc.name}（可能来自旧版 CLI 或库损坏），time_range 置 null`)
         }
@@ -397,7 +403,7 @@ async function dbTables(argv: string[]): Promise<number> {
 
     return ok({ tables }, { notice: PII_NOTICE, warnings, field_notes: tablesFieldNotes() })
   } catch (e) {
-    return thrownToQueryExit(e, TABLES, false, storeLocationOf(opened.dbPath, opened.profileFlag))
+    return thrownToQueryExit(e, TABLES, false, storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag))
   } finally {
     await session.close()
   }
@@ -457,7 +463,7 @@ async function dbDescribe(argv: string[]): Promise<number> {
   if ('exit' in opened) return opened.exit
   // 超时 hint 换成元数据命令的说法（本命令没有可调过滤参数，query 那句对它是死路）。
   const session = withTimeoutHint(opened.session,
-    metadataTimeoutHint(storeLocationOf(opened.dbPath, opened.profileFlag)))
+    metadataTimeoutHint(storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag)))
 
   try {
     const warnings: string[] = []
@@ -471,7 +477,7 @@ async function dbDescribe(argv: string[]): Promise<number> {
     if (isNonBase) {
       warnings.push(`表 ${table.name} 在库中不是基表（view 等），本命令未执行它：以下为声明元数据`
         + '（row_count/time_range 无法得知，置 null）。用 `'
-        + dbTablesCommand(storeLocationOf(opened.dbPath, opened.profileFlag))
+        + dbTablesCommand(storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag))
         + '` 确认该名字实际是什么对象')
     }
 
@@ -485,7 +491,7 @@ async function dbDescribe(argv: string[]): Promise<number> {
       // 这个分支：未同步的库 25 张声明表全在、库文件缺失/零表早在 openGuardedSession 里
       // 报 store_not_initialized）。与 db tables/query/stats 共用 missingTableCauses()。
       warnings.push(`表 ${table.name} 在库中不存在（声明有而库中无）；以下为声明元数据`
-        + '（row_count/time_range 无法得知，置 null）。' + missingTableCauses(opened.dbPath, opened.profileFlag))
+        + '（row_count/time_range 无法得知，置 null）。' + missingTableCauses(opened.dbPath, opened.profileFlag, opened.backendFlag))
     } else if (isNonBase) {
       // 上面已点名、row_count/time_range 保持 null —— 只出声明元数据
     } else {
@@ -510,7 +516,7 @@ async function dbDescribe(argv: string[]): Promise<number> {
         timeRange = await timeRangeOf(session, table)
         const dirty = await dirtyTimeValues(session, table)
         if (dirty > 0) warnings.push(
-          dirtyTimeWarning(table.name, tc.name, dirty, storeLocationOf(opened.dbPath, opened.profileFlag)))
+          dirtyTimeWarning(table.name, tc.name, dirty, storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag)))
       }
       // tc 缺失时 timeRange 保持 null；下面的「少列」warning 已点名该时间列。
 
@@ -535,7 +541,7 @@ async function dbDescribe(argv: string[]): Promise<number> {
       pii_columns: piiColumnsOf(table),
     }, { notice: PII_NOTICE, warnings, field_notes: describeFieldNotes() })
   } catch (e) {
-    return thrownToQueryExit(e, TABLES, false, storeLocationOf(opened.dbPath, opened.profileFlag))
+    return thrownToQueryExit(e, TABLES, false, storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag))
   } finally {
     await session.close()
   }

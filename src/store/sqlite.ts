@@ -6,10 +6,14 @@
 //      （写者要 EXCLUSIVE）；所以 `store_locked` 的持有者可能是任一进程，文案不把它
 //      限定成「写者」。`readOnlyRetryMs` 在本后端**没有对应阻塞面**（打开不撞锁），
 //      既不生效也不假装生效；写者等锁由 `busyTimeoutMs` 约束（D4）。
-//   ② 跨进程写者排他：DuckDB 由**库文件锁**天然保证；SQLite 没有等价物，本实现在 rw
-//      打开时持有一把 `<db>.lock` 文件锁（O_EXCL + pid 活体判定 + 24h 陈旧兜底），
-//      关闭时释放。没有它，两个 `sync run` 可以并发全删重插同一张表并都报成功
-//      （Codex 2026-12-01 评审 major）。
+//   ② 跨进程写者排他：DuckDB 由**库文件锁**天然保证；SQLite 本身允许多连接并存。
+//      本实现在 rw 打开时于 `<db>.lock` 这个**只承担锁的 SQLite 数据库**里持有一个
+//      `BEGIN EXCLUSIVE` 事务直到 close：锁由系统文件锁原语实现，获取是原子的、
+//      进程死亡立即释放，没有 pid/时间启发（2026-12-02 Codex 复审：pid 文件协议的
+//      「读 token → unlink」与「rename 复核 → 重建」两段都有 TOCTOU）。没有它，两个
+//      `sync run` 可以并发全删重插同一张表并都报成功（Codex 2026-12-01 评审 major）。
+//      边界：锁数据库文件在释放后保留（不是数据文件；仅在确认无人持有时删除才安全）；
+//      NFS 等网络文件系统上 SQLite 锁的可靠性有限（与 SQLite 官方声明一致）。
 //   ③ 类型宽度：SQLite 只有 64 位整数，超过 `Number.MAX_SAFE_INTEGER` 的值按
 //      **十进制字符串**交回（JSON 安全，不丢精度，见 D5）。
 //   ④ 驱动同步：better-sqlite3 是同步 API，事务回调里的 await 期间**别的调用方**
@@ -21,12 +25,12 @@
 // ⚠️ 并发契约：同一实例上的操作必须串行 await（与 duckdb.ts 相同）。
 // ⚠️ SQL 红线：本文件 + `store/upsert.ts` 的 SQL 全部来自可信代码常量；
 // 外部派生字符串（用户输入的 where/SQL）仍然禁止进 `query()`。
-// ⚠️ WAL 与伴生文件：本实现**不启用 WAL**（D4 的伴生文件顾虑是 `-wal`/`-shm`；
-// 本实现自己的 `.lock` 是排他锁，不是数据文件，关闭即删、崩溃后由 pid 判定清理）。
+// ⚠️ WAL 与伴生文件：本实现**不启用 WAL**（D4 的伴生文件顾虑是 `-wal`/`-shm`）；
+// 本实现自己的 `<db>.lock` 是锁数据库（非数据文件），进程崩溃由系统释放锁、
+// 文件本身保留且无害）。
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { closeSync, linkSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeSync } from 'node:fs'
+import { realpathSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { randomBytes } from 'node:crypto'
 import { MIGRATIONS, tableByName, type MigrationExec, type TableDef } from './schema.js'
 import { objectKinds, isBaseTable, sameObjectName, type ObjectKind } from './object-kinds.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
@@ -188,48 +192,24 @@ export function schemaVersionOf(r: Record<string, unknown> | undefined): {
 const SCHEMA_VERSION_STAT_SQL =
   'SELECT COUNT(*) AS n, MAX(version) AS v, typeof(MAX(version)) AS tv FROM schema_version'
 
-// —— 跨进程写者排他（本文件头 ②）：`<db>.lock` 协作标记 ——
+// —— 跨进程写者排他（本文件头 ②）：`<db>.lock` 锁数据库 ——
 //
-// ⚠️ 语义边界（CodeRabbit 2026-12-02 评审后如实收敛）：**真正的写互斥由 SQLite 自身的
-// 文件锁保证**（`BEGIN IMMEDIATE` 取 RESERVED 锁，等锁受 `busy_timeout` 约束）。
-// 这个 `.lock` 文件是**协作标记**：让第二个 rw 进程尽早收到清晰的 `store_locked`，
-// 而不是等到写语句超时；它不单独承担数据一致性（一个可手改的普通文件也承担不了）。
-// 协议三条：
-//   · 释放前复核 **token**：迟到的 release 不能删掉抢占后新持有者的锁；
-//   · 抢占死进程的锁走「rename 到墓碑 → 复核内容 → 删除」：rename 原子，两个抢占者
-//     最多一个成功；复核失败（读取之后被换成了新锁）就放回并拒绝；
-//   · **无法识别的锁文件不删除**（可能是别的程序的同名文件）：拒绝并给人工出路的 hint。
-// 残余窗口如实记录：rename 复核与再次创建之间第三方仍可插入 —— 最坏是两个进程都拿到
-// `.lock`，写语句仍会被 SQLite 自身串行化，不会双写；本文件不声称文件锁绝对原子。
-const LOCK_RECLAIM_MARK = '.reclaim-'
-
-interface LockInfo { pid: number; at?: string; token?: string }
-
-function parseLock(raw: string): LockInfo | null {
-  try {
-    const v = JSON.parse(raw) as Record<string, unknown> | null
-    if (v === null || typeof v !== 'object') return null
-    const pid = v['pid']
-    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return null
-    return {
-      pid,
-      ...(typeof v['at'] === 'string' ? { at: v['at'] } : {}),
-      ...(typeof v['token'] === 'string' ? { token: v['token'] } : {}),
-    }
-  } catch { return null }
-}
-
-function lockOwnerAlive(pid: number): boolean {
-  try { process.kill(pid, 0); return true } catch (e) {
-    // EPERM = 进程存在但无权限发信号 → 存活；ESRCH（及其他）= 不存在。
-    return (e as NodeJS.ErrnoException).code === 'EPERM'
-  }
-}
+// 锁的实现选型（2026-12-02，Codex 复审 blocker）：此前的 pid 文件协议有两个 TOCTOU ——
+// ① 释放时「读到自己的 token → 按路径 unlink」之间锁可被替换，旧主会删掉新主的锁；
+// ② 抢占死进程时「rename → 复核 → 删除 → 重建」之间可插入新 writer。纯文件系统原语
+// 没有「条件删除」，两段都无法做到真原子。改用 SQLite 自身的文件锁：`<db>.lock` 是
+// 一个只承担锁的 SQLite 数据库，rw 打开时在其中持有 `BEGIN EXCLUSIVE` 直到 close。
+// 获取/释放由系统锁原语保证原子；进程死亡时操作系统立即释放，不需要 pid 判定、
+// 不需要陈旧回收、也不存在 pid 复用。第二个 rw 进程在 BEGIN 处得到 SQLITE_BUSY →
+// store_locked（不等锁：与 DuckDB 单写者契约一致）。
+// 锁身份用**真实路径**（符号链接别名共用一把锁）。
+// 边界：锁数据库文件释放后保留（0 字节的合法空库）；仅在确认无人持有时删除才安全；
+// NFS 等网络文件系统上 SQLite 锁的可靠性有限（SQLite 官方同样声明）。
 
 /**
- * 锁身份用**真实路径**（CodeRabbit 2026-12-02）：`/data/alias.sqlite` 是
- * `/data/q.sqlite` 的符号链接时，两个字符串路径会得到两个 `.lock`，同一个库被两个
- * rw Store 同时打开。库文件尚不存在（首次 init）时退到「真实父目录 + 文件名」。
+ * 锁身份用**真实路径**：`/data/alias.sqlite` 是 `/data/q.sqlite` 的符号链接时，
+ * 两个字符串路径会得到两个 `.lock`，同一个库被两个 rw Store 同时打开。
+ * 库文件尚不存在（首次 init）时退到「真实父目录 + 文件名」。
  */
 function lockPathFor(path: string): string {
   let canonical = path
@@ -239,86 +219,51 @@ function lockPathFor(path: string): string {
   return `${canonical}.lock`
 }
 
-function writerLockedError(path: string, holder: string, hintSuffix = ''): Error {
-  const err = new Error(`SQLite 数据库正被另一个进程持有写锁：${path}（持有者：${holder}）`)
+function writerLockedError(path: string, lockPath: string): Error {
+  const err = new Error(`SQLite 数据库正被另一个进程持有写锁：${path}`)
   ;(err as { kind?: string }).kind = 'store_locked'
   ;(err as { hint?: string }).hint = '另一个 qiyu 进程（同步/写入）正在使用这个库；等它结束后重试。'
-    + '只有在确认没有 qiyu 进程、且该锁文件是崩溃残留时，才删除它后重试'
-    + hintSuffix
+    + `进程崩溃时锁由系统自动释放，锁文件本身保留无害。若长时间失败，请确认 ${lockPath} 未被其他程序占用`
   return err
 }
 
-/**
- * 尝试取写者锁；成功返回释放函数。
- * 活进程持有 → store_locked；**死进程**遗留（pid 不存在）→ 原子抢占一次；
- * 活进程的锁不因时间过期（CodeRabbit 2026-12-02：年龄不能推翻「持有者仍活着」）。
- * pid 复用导致「死进程的号被无关进程占用」时不会自动抢占 —— 拒绝并提示人工确认。
- */
-function acquireWriterLock(path: string): () => void {
+/** 打开锁数据库并取得排他锁；失败按原因分形，成功的返回值是释放函数。 */
+function acquireWriterLock(ctor: SqliteCtor, path: string): () => void {
   const lockPath = lockPathFor(path)
-  const token = randomBytes(8).toString('hex')
-  const content = JSON.stringify({ pid: process.pid, at: new Date().toISOString(), token })
-  const create = (): (() => void) | null => {
-    try {
-      const fd = openSync(lockPath, 'wx')
-      try { writeSync(fd, content) } finally { closeSync(fd) }
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'EEXIST') return null
-      throw e
+  const fail = (e: unknown): never => {
+    const code = (e as { code?: unknown })?.code
+    const msg = e instanceof Error ? e.message : String(e)
+    if (code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED') throw writerLockedError(path, lockPath)
+    if (code === 'SQLITE_NOTADB') {
+      throw Object.assign(
+        new Error(`写锁文件不可识别：${lockPath}（不是本 CLI 的锁数据库，未被删除）`),
+        {
+          kind: 'store_locked',
+          hint: '该路径下的锁文件不是本 CLI 写入的，可能属于其他程序 —— 请勿直接删除未知文件。'
+            + '确认它不是别的工具的锁后，可手工删除它再重试',
+        },
+      )
     }
-    let released = false
-    return () => {
-      if (released) return
-      released = true
-      // 只删自己的锁：抢占发生后，旧持有者的 release 不能删掉新持有者的锁。
-      try {
-        if (parseLock(readFileSync(lockPath, 'utf8'))?.token !== token) return
-        unlinkSync(lockPath)
-      } catch { /* 已不存在/不可写：尽力而为 */ }
-    }
-  }
-  const first = create()
-  if (first !== null) return first
-
-  let raw = ''
-  let info: LockInfo | null = null
-  try { raw = readFileSync(lockPath, 'utf8'); info = parseLock(raw) } catch { /* 按无法识别处理 */ }
-  if (info === null) {
     throw Object.assign(
-      new Error(`写锁文件无法识别：${lockPath}（内容不是本 CLI 的锁格式，未被删除）`),
-      {
-        kind: 'store_locked',
-        hint: '该文件不是本 CLI 写入的锁文件，可能属于其他程序 —— 请勿直接删除未知文件。'
-          + `确认它不是别的工具的锁后，可手工删除 ${lockPath} 再重试；`
-          + `若它是本 CLI 的锁但内容被截断/改写，删除前请先确认没有 qiyu 进程在写这个库`,
-      },
+      new Error(`无法取得 SQLite 写锁（${lockPath}）：${msg}`),
+      { kind: 'store_locked', hint: '请检查该路径的读写权限与磁盘空间后重试' },
     )
   }
-  if (lockOwnerAlive(info.pid)) throw writerLockedError(path, `pid ${info.pid}`)
-
-  // 死进程遗留：rename 是原子的，两名抢占者最多一个成功。
-  const tomb = `${lockPath}${LOCK_RECLAIM_MARK}${process.pid}-${token}`
-  try { renameSync(lockPath, tomb) } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
-      // 被别的抢占者先拿走了：再试一次创建。
-      const retry = create()
-      if (retry !== null) return retry
-      throw writerLockedError(path, '另一个进程（抢占竞态）')
-    }
-    throw e
+  let lockDb: SqliteDatabase
+  try { lockDb = new ctor(lockPath, { timeout: 0 }) } catch (e) { return fail(e) }
+  try {
+    lockDb.exec('BEGIN EXCLUSIVE')
+  } catch (e) {
+    try { lockDb.close() } catch { /* 已坏：忽略 */ }
+    return fail(e)
   }
-  let moved = ''
-  try { moved = readFileSync(tomb, 'utf8') } catch { /* 读失败按不匹配处理 */ }
-  if (moved !== raw) {
-    // 读取之后锁被换成了新持有者的：把新锁（rename 搬走的正是它）放回原位并拒绝。
-    try { linkSync(tomb, lockPath) } catch { /* 原位已有新锁：保留它 */ }
-    try { unlinkSync(tomb) } catch { /* 尽力而为 */ }
-    throw writerLockedError(path, '另一个进程（锁在读取后被替换）')
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    try { lockDb.exec('ROLLBACK') } catch { /* 连接已坏：close 仍会释放 */ }
+    try { lockDb.close() } catch { /* 尽力而为 */ }
   }
-  try { unlinkSync(tomb) } catch { /* 尽力而为 */ }
-  const second = create()
-  if (second !== null) return second
-  throw writerLockedError(path, `pid ${info.pid}（锁刚被其他进程抢占）`)
 }
 
 export async function createSqliteStore(
@@ -359,7 +304,7 @@ export async function createSqliteStore(
     ? rawBusy
     : DEFAULTS.busyTimeoutMs
   // rw 打开先取写者锁（跨进程排他；ro 不需要 —— 读者不写）。
-  const releaseWriterLock = mode === 'rw' ? acquireWriterLock(cfg.path) : () => {}
+  const releaseWriterLock = mode === 'rw' ? acquireWriterLock(ctor, cfg.path) : () => {}
   let db: SqliteDatabase
   let opened: SqliteDatabase | undefined
   try {

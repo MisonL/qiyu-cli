@@ -431,6 +431,44 @@ describe('恢复命令指向本次的库（真 DuckDB）', () => {
     expect(String(errorOf().hint)).not.toContain('--profile')
   })
 
+  it('显式 --backend 随恢复命令回显（配置默认 sqlite 时也不能把重跑建议打偏后端）', async () => {
+    // 配置默认 sqlite、本次显式 --backend duckdb：不带 --backend 的恢复命令会解析回 sqlite
+    //（Codex 2026-12-02 复审：verify/install 与 query/stats/resolve 的 hint 曾漏掉它）。
+    mkdirSync(join(dir, '.config', 'qiyu'), { recursive: true, mode: 0o700 })
+    writeFileSync(join(dir, '.config', 'qiyu', 'config.json'),
+      JSON.stringify({ profiles: { default: { store: { backend: 'sqlite' } } } }))
+    const db = dbPath('b.duckdb')
+    out = ''
+    expect(await storeCommand(['init', '--backend', 'duckdb', '--db', db])).toBe(0)
+
+    // install 的 sync_not_run hint
+    out = ''
+    expect(await syncCommand(['install', '--schedule', '0 2 * * *', '--backend', 'duckdb', '--db', db]))
+      .toBe(1)
+    expect(String(errorOf().hint)).toContain('--backend duckdb')
+
+    // verify 的 state_pending detail
+    const s = await createDuckDbStore(
+      { backend: 'duckdb', path: db, readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    try {
+      await s.transaction(async (tx) => { await markPending(tx, 'reports.overview') })
+    } finally { await s.close() }
+    out = ''
+    expect(await syncCommand(['verify', 'reports.overview', '--backend', 'duckdb', '--db', db])).toBe(1)
+    const tasks = (JSON.parse(out).data as {
+      tasks: Array<{ drift: Array<{ kind: string; detail: string }> }>
+    }).tasks
+    const drift = tasks[0]!.drift.find((d) => d.kind === 'state_pending')
+    expect(drift, JSON.stringify(tasks)).toBeDefined()
+    expect(drift!.detail).toContain('--backend duckdb')
+
+    // 读路径的 warning（空表 → 建议 sync run）同样回显
+    out = ''
+    expect(await queryCommand(['--table', 'sessions', '--backend', 'duckdb', '--db', db])).toBe(0)
+    const w = (meta().warnings ?? []) as string[]
+    expect(w.some((x) => x.includes('--backend duckdb')), w.join('\n')).toBe(true)
+  })
+
   it('sync verify 的 state_pending detail 也带 --db（重跑建议同样不能打偏库）', async () => {
     const db = dbPath('p.duckdb')
     out = ''

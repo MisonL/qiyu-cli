@@ -428,7 +428,7 @@ async function syncVerify(argv: string[]): Promise<number> {
     if (credError !== null && !tasks.filter((t) => t.kind === 'snapshot').every(isNonBaseTask)) {
       return fail(credError)
     }
-    const loc = storeLocationOf(resolved.path, resolved.profileFlag)
+    const loc = storeLocationOf(resolved.path, resolved.profileFlag, resolved.backendFlag)
     const tasksOut: Array<Record<string, unknown>> = []
     for (const t of tasks) {
       const isNonBase = isNonBaseTask(t)
@@ -452,7 +452,7 @@ async function syncVerify(argv: string[]): Promise<number> {
         drift.push({
           kind: 'not_synced',
           detail: 'sync_state 无该任务记录（从未同步）。请先运行：'
-            + syncRunCommand(resolved.path, resolved.profileFlag),
+            + syncRunCommand(resolved.path, resolved.profileFlag, resolved.backendFlag),
         })
       } else if (!stateConsistent) {
         drift.push({
@@ -460,7 +460,7 @@ async function syncVerify(argv: string[]): Promise<number> {
           detail: `sync_state.range_status=${st.rangeStatus ?? 'null'}（最后一次运行未完成或中断）。`
             + (t.kind === 'windowed'
               ? 'windowed 任务不做上游全量重拉（成本高）：核对方式为本地行数与 sync_state 成功状态一致性——重跑 '
-                + syncRunCommand(resolved.path, resolved.profileFlag) + ' 补全后再 verify。'
+                + syncRunCommand(resolved.path, resolved.profileFlag, resolved.backendFlag) + ' 补全后再 verify。'
               : '快照任务将以上游取数核对本地行数。'),
         })
       }
@@ -591,7 +591,7 @@ async function probeSynced(
       return fail({
         code: 'sync_not_run', kind: 'sync_not_run', retryable: false,
         message: '尚未成功同步过任何任务（sync_state 无 range_status=complete 且无 last_synced_at 的记录）',
-        hint: '安装调度前请先跑通一次同步：' + syncRunCommand(path, profileFlag),
+        hint: '安装调度前请先跑通一次同步：' + syncRunCommand(path, profileFlag, backendFlag),
       })
     }
     return null
