@@ -100,6 +100,25 @@ describe.skipIf(!NODE_OK)('SQLite 读路径：错误翻译', () => {
   })
 })
 
+describe.skipIf(!NODE_OK)('SQLite 读路径：EXPLAIN 穿透面', () => {
+  it('EXPLAIN PRAGMA query_only=OFF → sandbox_blocked；会话未被降级（下一条查询仍被只读保护）', async () => {
+    const code = await queryCommand(['--sql', 'EXPLAIN PRAGMA query_only=OFF', ...DB()])
+    expect(code).toBe(2)
+    expect(errOf().code).toBe('sandbox_blocked')
+    // 若 PRAGMA 被执行，query_only 会被关掉；用一条写语句确认它仍是只读（仍被拦）。
+    out = ''
+    const w = await queryCommand(['--sql', "INSERT INTO \"tags\" (\"id\",\"name\",\"color\") VALUES ('x','x','x')", ...DB()])
+    expect(w).toBe(2)
+    expect(errOf().code).toBe('sandbox_blocked')
+  })
+
+  it('EXPLAIN ANALYZE（SQLite 无此语法）→ SQL 语法错误，而不是「沙箱不接受」', async () => {
+    const code = await queryCommand(['--sql', 'EXPLAIN ANALYZE SELECT 1', ...DB()])
+    expect(code).toBe(2)
+    expect(String(errOf().message)).toContain('SQL 语法错误')
+  })
+})
+
 describe.skipIf(!NODE_OK)('SQLite 读路径：脱敏两通道', () => {
   it('--sql 列名级：userPhone 被脱敏，masked_columns 点名', async () => {
     const code = await queryCommand(['--sql', 'SELECT "userPhone" FROM "sessions"', ...DB()])

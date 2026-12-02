@@ -189,6 +189,39 @@ describe('SQLite 只读沙箱：语句闸门', () => {
     }
   })
 
+  it('EXPLAIN 之后的 PRAGMA/ATTACH/DETACH/VACUUM 一律拒绝；EXPLAIN SELECT / QUERY PLAN 放行', async () => {
+    // 实测（2026-12-02）：`EXPLAIN PRAGMA query_only=OFF` 在只读连接上**真的执行**了 PRAGMA
+    // （会话 query_only 变成 0），结果却是满行表格 —— 必须拒绝。
+    const s = await openSqliteSandbox(cfg())
+    try {
+      for (const sql of [
+        'EXPLAIN PRAGMA query_only=OFF',
+        'EXPLAIN -- 注释\n PRAGMA query_only=OFF',
+        'EXPLAIN QUERY PLAN PRAGMA table_info("sessions")',
+        "EXPLAIN QUERY PLAN ATTACH DATABASE ':memory:' AS m",
+        "EXPLAIN QUERY PLAN VACUUM INTO '/tmp/qiyu-c2read-never.db'",
+      ]) {
+        const f = await failureOf(s.run(sql))
+        expect(f.code, sql).toBe('sandbox_blocked')
+      }
+      // 合法计划查询照常放行；`EXPLAIN ANALYZE …`（SQLite 无此语法）交 prepare 报语法错。
+      const plan = await s.run('EXPLAIN QUERY PLAN SELECT * FROM "sessions"')
+      expect(plan.rows.length).toBeGreaterThan(0)
+      const ex = await s.run('EXPLAIN SELECT 1')
+      expect(ex.rows.length).toBeGreaterThan(0)
+      // 沙箱层只做分类（cause 带原生原文）；「SQL 语法错误：…」的中文纠正是命令层
+      // `query/errors.ts` 的出口（`tests/commands/query-sqlite.test.ts` 钉着）。
+      const an = await failureOf(s.run('EXPLAIN ANALYZE SELECT 1'))
+      expect(an.code).toBe('query_error')
+      expect((an as unknown as { cause?: Error }).cause?.message).toContain('syntax error')
+      // 会话仍完好。
+      const r = await s.run('SELECT COUNT(*) AS n FROM "sessions"')
+      expect(r.rows[0]).toEqual({ n: 2 })
+    } finally {
+      await s.close()
+    }
+  })
+
   it('前导注释后的 SELECT 放行', async () => {
     const s = await openSqliteSandbox(cfg())
     try {
@@ -426,8 +459,9 @@ describe('SQLite 只读沙箱：错误与资源', () => {
       { timeoutMs: 300 },
     ))
     const pending = failureOf(s.run('SELECT 1'))
-    // 让替代子进程先启动一会儿（两条收尾路径：就绪前 close 直接杀、就绪后见 closed 再杀）。
-    await new Promise((r) => setTimeout(r, 20))
+    // 轮等替代子进程真的启动（有界；不靠固定延时）。
+    for (let i = 0; i < 500 && spawned.length < 2; i++) await new Promise((r) => setTimeout(r, 10))
+    expect(spawned.length).toBeGreaterThanOrEqual(2)
     const closing = s.close()
     const f = await pending
     // 时序相关的两种结果都合法：close 先到 → usage「已关闭」；替代子进程先被 close 杀掉、

@@ -86,6 +86,31 @@ describe('读路径目录查询 · 坏对象只降级不拖垮', () => {
   })
 })
 
+describe('读路径目录查询 · 运行状况失败不降级', () => {
+  it('写者在列查询阶段持 EXCLUSIVE 直到重试预算耗尽：catalogColumns 原样抛出 store_locked', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qiyu-cat-locked-'))
+    dirs.push(dir)
+    const path = join(dir, 'q.sqlite')
+    const Database = (await import('better-sqlite3')).default
+    const db = new Database(path)
+    db.exec('CREATE TABLE "good" ("a" TEXT)')
+    db.close()
+    const s = await openSqliteSandbox({ backend: 'sqlite', path, readOnlyRetryMs: 1500, batchSize: 1000 })
+    // 先在空闲连接上完成目录对象查询，再让写者独占：列查询撞锁并耗尽预算。
+    const writer = new Database(path)
+    try {
+      writer.exec('BEGIN EXCLUSIVE')
+      let caught: unknown
+      try { await catalogColumns(s) } catch (e) { caught = e }
+      expect((caught as { kind?: string }).kind).toBe('store_locked')
+    } finally {
+      writer.exec('ROLLBACK')
+      writer.close()
+      await s.close()
+    }
+  })
+})
+
 describe('读路径目录查询 · 两后端同形', () => {
   it('SQLite 与 DuckDB 的对象/列/schema_version 结果一致（含 view 的 VIEW 词汇）', async () => {
     const sqlite = await kindsOf('sqlite', await mkSqlite())

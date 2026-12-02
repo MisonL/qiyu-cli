@@ -237,6 +237,15 @@ function runQuery(m) {
       send({ type: 'error', id: m.id, code: 'NON_READER_EXECUTED', message: '只读沙箱内执行了没有结果列的语句' })
       return
     }
+    // ⚠️ `EXPLAIN PRAGMA query_only=OFF` 在这条连接上真的执行了 PRAGMA（实测：会话 query_only
+    // 变成 0，返回的是 PRAGMA 的满行结果）；`EXPLAIN ATTACH …` 会挂上临时库。父进程的闸门已
+    // 拒绝这一家（`EXPLAIN_BLOCKED_INNER`），这里是纵深：执行后核对三条加固 PRAGMA 未被改掉，
+    // 被改掉就以 SELF_CHECK_FAILED 交回（映射为 internal），不降级放行。
+    const qo = db.pragma('query_only', { simple: true })
+    if (qo !== 1) {
+      send({ type: 'error', id: m.id, code: 'SELF_CHECK_FAILED', message: `执行后 query_only=${qo}（只读沙箱被关闭）` })
+      return
+    }
     const columns = st.columns().map((c) => c.name)
     const params = Array.isArray(m.params) ? m.params : []
     const limit = m.limit

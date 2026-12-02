@@ -26,6 +26,7 @@ import { mapSqliteKindRows, readColumnsSql, readObjectsSql, readSvColumnsSql, re
 import type { BackendName } from '../store/types.js'
 import { objectKinds, isBaseTable, sameObjectName } from '../store/object-kinds.js'
 import { missingTableCauses } from '../query/errors.js'
+import { isObjectDefinitionFailure } from '../query/sandbox-sqlite.js'
 
 /**
  * 「库尚未初始化」的恢复命令 hint —— **唯一渲染点**。
@@ -283,6 +284,9 @@ export async function catalogColumns(
           return (await catalogRows(session, q.perObjectSql, [name]))
             .map((r) => ({ table_name: name, column_name: r.column_name }))
         } catch (e) {
+          // 只降级「对象定义本身坏了」（坏视图/坏触发器）；撞锁耗尽、超时、子进程崩溃是
+          // 运行状况问题，原样抛出由命令层报错（CodeRabbit 2026-12-02）。
+          if (!isObjectDefinitionFailure(e)) throw e
           return [{ table_name: name, error: e instanceof Error ? e.message : String(e) }]
         }
       }))

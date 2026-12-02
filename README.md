@@ -811,7 +811,9 @@ body 分级校验：`api call` 的 `--body` 与注册表参数表比对——缺
   文件读写、网络、`ATTACH`、`COPY TO`、多语句全部被拦；`EXPLAIN ANALYZE` 也拒（它会真正
   执行内层语句）。SQLite 上的等效形态：只读打开 + `PRAGMA query_only=ON` + 语句白名单
   `SELECT` / `WITH` / `VALUES` / `EXPLAIN`（`stmt.readonly` 对 `ATTACH`/`PRAGMA` 也返回
-  true，不可作判据；实测 2026-12-02）。`--sql` 执行的是**后端方言**的 SQL：同一条语句
+  true，不可作判据；实测 2026-12-02）。SQLite 上 `EXPLAIN` 后面的目标语句是
+  `PRAGMA`/`ATTACH`/`DETACH`/`VACUUM` 时同样拒绝（实测 `EXPLAIN PRAGMA query_only=OFF`
+  会**真的执行**该 PRAGMA）；`EXPLAIN ANALYZE` 在 SQLite 上本来就是语法错。`--sql` 执行的是**后端方言**的 SQL：同一条语句
   不保证在两个后端上都能跑（DuckDB 的 `TRY_CAST`/`SUMMARIZE` 与 SQLite 的
   `pragma_table_info`/`json_each` 各自是方言差异）；CLI 自己生成的查询（`--table`、
   `db tables`、`stats fields`）才保证跨后端等价。

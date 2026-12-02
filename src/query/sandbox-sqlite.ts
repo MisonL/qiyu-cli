@@ -36,6 +36,72 @@ export interface SqliteSandboxDeps {
 const ALLOWED_KEYWORDS = new Set(['SELECT', 'WITH', 'VALUES', 'EXPLAIN'])
 
 /**
+ * `EXPLAIN` 之后是否紧跟 `PRAGMA` / `ATTACH` / `DETACH` / `VACUUM`（C2-read D16）。
+ *
+ * ⚠️ 实测（2026-12-02）：`EXPLAIN PRAGMA query_only=OFF` 返回 `reader=true` 满行结果 ——
+ * 它**真的执行**了 PRAGMA（会话 `query_only` 变成 0 可回读），且结果列是 PRAGMA 的输出，
+ * `SANDBOX-BLOCKED` 被当成数据。即「EXPLAIN 不执行正文」不适用于这些语句；`VACUUM INTO` /
+ * `ATTACH` 经 `EXPLAIN QUERY PLAN` 不执行、普通 `EXPLAIN` 是语法错。只读 + query_only 挡住
+ * 写，但挡不住同一个只读连接上的query_only 关闭、临时库 ATTACH 与内建文件读写（只读连接上
+ * `load_extension` 失败，但 `pragma_*` 覆盖 sqlite3 内建虚拟表）。所以这一家（PRAGMA/ATTACH/
+ * DETACH/VACUUM）在闸门处直接拒绝，hint 指向表值函数写法。
+ */
+const EXPLAIN_BLOCKED_INNER = new Set(['PRAGMA', 'ATTACH', 'DETACH', 'VACUUM'])
+
+/**
+ * EXPLAIN 的「目标语句」关键字。SQLite 的 EXPLAIN 语法是 `EXPLAIN [QUERY ]PLAN <语句>`
+ * （沿 statement-start，`EXPLAIN` 自身也可再嵌套一次）—— 取过程前缀之后再读目标关键字，
+ * 不能再把 `PLAN` 当成目标（否则 `EXPLAIN QUERY PLAN PRAGMA …` 会漏判）。
+ */
+export function explainTarget(sql: string): string | null {
+  if (firstSqlKeyword(sql) !== 'EXPLAIN') return null
+  // 从首个非注释字符起，依次吃掉前置的 EXPLAIN / QUERY PLAN 记号。
+  let i = 0
+  const skipSpaceComments = (): void => {
+    for (;;) {
+      while (i < sql.length && /\s/.test(sql[i])) i += 1
+      if (sql.startsWith('--', i)) { while (i < sql.length && sql[i] !== '\n') i += 1; continue }
+      if (sql.startsWith('/*', i)) { const e = sql.indexOf('*/', i + 2); i = e === -1 ? sql.length : e + 2; continue }
+      return
+    }
+  }
+  const word = (): string | null => {
+    skipSpaceComments()
+    const m = /^[A-Za-z_]+/.exec(sql.slice(i))
+    return m === null ? null : m[0].toUpperCase()
+  }
+  const eat = (): void => { const m = /^[A-Za-z_]+/.exec(sql.slice(i)); i += m === null ? 0 : m[0].length }
+  for (;;) {
+    const w = word()
+    if (w === 'EXPLAIN') { eat(); continue }
+    if (w === 'QUERY') {
+      eat()
+      if (word() === 'PLAN') { eat(); continue }
+      return 'QUERY'
+    }
+    if (w === 'PLAN') { eat(); continue }
+    return w
+  }
+}
+
+/** 剥注释/空白后的「下一个非注释单词」；无则 null。 */
+function keywordAfter(text: string): string | null {
+  let i = 0
+  const skip = (): void => {
+    for (;;) {
+      while (i < text.length && /\s/.test(text[i])) i += 1
+      if (text.startsWith('--', i)) { while (i < text.length && text[i] !== '\n') i += 1; continue }
+      if (text.startsWith('/*', i)) { const e = text.indexOf('*/', i + 2); i = e === -1 ? text.length : e + 2; continue }
+      break
+    }
+  }
+  skip()
+  if (i >= text.length) return null
+  const m = /^[A-Za-z_]+/.exec(text.slice(i))
+  return m === null ? null : m[0].toUpperCase()
+}
+
+/**
  * 已知的**危险语句头**：这些在 prepare 之前就拒绝，并给出 sandbox_blocked。
  * 其余未知单词交给 prepare 报语法错（`SELEC 1` 应得到「SQL 语法错误」而不是
  * 「沙箱不接受 SELEC 语句」——后者把拼写错误说成沙箱限制，Agent 会去改写法而不是改拼写）。
@@ -150,6 +216,12 @@ function mapChildError(cfg: StoreConfig, code: string, msg: string): Error {
       cause: Object.assign(new Error(msg), { code }),
     })
   }
+  if (code === 'SELF_CHECK_FAILED') {
+    return sandboxError('internal', `只读沙箱自检失败：${msg}`, {
+      code: 'internal',
+      hint: '当前 SQLite 版本的 PRAGMA 行为可能已变化；请报告此问题，不要在只读沙箱里执行改配置的语句',
+    })
+  }
   if (code === 'NON_READER_EXECUTED') {
     return sandboxError('internal', '只读沙箱内执行了没有结果列的语句（应已被只读层拒绝）', {
       code: 'internal',
@@ -184,6 +256,18 @@ function mapOpenFailed(cfg: StoreConfig, m: ChildReply): Error {
   }
   return sqliteNotInitialized('无法打开 SQLite 数据库文件', cfg.path,
     '确认路径存在且是普通文件；新库请先运行 ' + `qiyu store init --db ${JSON.stringify(cfg.path)} --backend sqlite`)
+}
+
+/**
+ * 目录查询里「单个对象查不出列」是否只是**对象定义本身**的问题（SQLite：引用已删底表的
+ * view → `no such table` / `no such column` / `malformed database schema`）。其余成因
+ * （撞锁耗尽、超时、子进程崩溃）是运行状况问题，调用方必须原样抛出、不得降级成
+ * 「该对象列未知」（CodeRabbit 2026-12-02：写者持锁期间 `db tables` 会把每张表都说成缺列）。
+ * 唯一实现点：`store-precheck.ts` 的 catalogColumns 用它分流。
+ */
+export function isObjectDefinitionFailure(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e)
+  return /no such (table|column)|malformed database schema/.test(msg)
 }
 
 export async function openSqliteSandbox(
@@ -265,6 +349,7 @@ export async function openSqliteSandbox(
 
   const closedError = (): Error => sandboxError('usage', '数据库连接已关闭', { code: 'query_error' })
 
+
   const route = (msg: ChildReply): void => {
     if (msg.type === 'result' && typeof msg.id === 'number') {
       settle(msg.id, (p) => {
@@ -340,6 +425,11 @@ export async function openSqliteSandbox(
   try {
     current = await openWithRetry()
   } catch (e) {
+    // 打开失败就没有会话、调用方也不会 close()：在重抛前撤掉 exit 钩子并杀掉启动中的子进程，
+    // 否则同一进程里反复失败会累积监听器与闭包（CodeRabbit 2026-12-02）。
+    process.removeListener('exit', onParentExit)
+    for (const c of starting) kill(c)
+    starting.clear()
     // 打开超时与撞锁是同一类后果（等不到库）——与 DuckDB 侧 `openSandbox` 同口径。
     if ((e as { timedOut?: boolean }).timedOut === true) throw busyError(cfg)
     throw e
@@ -403,6 +493,18 @@ export async function openSqliteSandbox(
           code: 'query_error',
           hint: '请提供一条查询；--sql 要传给工具的是 SQL 文本本身，注释与空白不算语句',
         })
+      }
+      if (keyword === 'EXPLAIN') {
+        // 尾部语句是 unknown 词（如 `EXPLAIN ANALYZE …`）时直接交 prepare：SQLite 会报
+        // 语法错，比在这里编一个「沙箱不接受」的成因更诚实。
+        const inner = explainTarget(sql)
+        if (inner !== null && EXPLAIN_BLOCKED_INNER.has(inner)) {
+          throw sandboxError('usage', `只读沙箱不接受 EXPLAIN ${inner} 语句`, {
+            code: 'sandbox_blocked',
+            hint: 'EXPLAIN 只接受查询计划（EXPLAIN SELECT … / EXPLAIN QUERY PLAN SELECT …）；'
+              + '查看表结构请用 SELECT * FROM pragma_table_info(\'表名\')',
+          })
+        }
       }
       if (!ALLOWED_KEYWORDS.has(keyword) && KNOWN_BLOCKED_KEYWORDS.has(keyword)) {
         throw sandboxError('usage', `只读沙箱不接受 ${keyword} 语句`, {
