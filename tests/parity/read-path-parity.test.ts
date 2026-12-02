@@ -96,6 +96,9 @@ const loc = (backend: BackendName, path: string): string[] => ['--backend', back
  */
 function norm(json: Record<string, unknown>, backend: BackendName, path: string): Record<string, unknown> {
   const text = JSON.stringify(json)
+    // JSON 里的反斜杠是成对的（Windows 路径 `C:\\dir`）：先把两种转义形态都归一，
+    // 否则 `.split(path)` 永远落空，parity 在 Windows 上是假绿（2026-12-02 真机抓到）。
+    .split(JSON.stringify(path).slice(1, -1)).join('<db>')
     .split(path).join('<db>')
     .split(`--backend ${backend}`).join('--backend <backend>')
   return JSON.parse(text) as Record<string, unknown>
