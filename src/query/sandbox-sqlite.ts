@@ -266,8 +266,20 @@ function mapOpenFailed(cfg: StoreConfig, m: ChildReply): Error {
  * 唯一实现点：`store-precheck.ts` 的 catalogColumns 用它分流。
  */
 export function isObjectDefinitionFailure(e: unknown): boolean {
-  const msg = e instanceof Error ? e.message : String(e)
-  return /no such (table|column)|malformed database schema/.test(msg)
+  // 先排除结构化运行状况错误：它们自带 kind/retryable，而外层 message 会拼进用户给的
+  // 路径（路径里可以有 `no such table` 字样，CodeRabbit 2026-12-02）。
+  // 有 cause 时以 cause 为准（sandbox 把原生报文挂在 cause 上，外层 kind 是分类结果）；
+  // 没有 cause 时，带 kind 的错误就是已分类的运行状况错误，不是对象定义问题。
+  const tagged = (e !== null && typeof e === 'object' ? e : {}) as { kind?: unknown; retryable?: unknown; cause?: unknown }
+  if (tagged.cause === undefined) {
+    if (tagged.kind !== undefined) return false
+    if (tagged.retryable === true) return false
+  } else if (tagged.retryable === true && !(tagged.cause instanceof Error)) {
+    return false
+  }
+  // 只看原生报文本身（sandbox 会把原文挂在 cause 上）。
+  const native = tagged?.cause instanceof Error ? tagged.cause.message : (e instanceof Error ? e.message : String(e))
+  return /^\s*no such (table|column):|malformed database schema/.test(native)
 }
 
 export async function openSqliteSandbox(
@@ -285,14 +297,32 @@ export async function openSqliteSandbox(
     // 「子进程组被连坐」两条路径会互相干扰。
     detached: process.platform !== 'win32',
   }))
-  // 父进程被 SIGKILL 时什么都来不及做；其余退出路径（正常/异常/信号兜底）统一杀掉当前
-  // 子进程，避免残留。同步子进程卡在长查询时，「父进程死亡就退出」由子进程自己的看门狗
-  // 保证（见 `sqlite-read-child.mjs` 的 GUARD_CODE）。
+  // 父进程退出时杀掉当前/启动中的子进程。`exit` 钩子在正常返回与 `process.exit()` 时都跑；
+  // ⚠️ **默认的 SIGINT（Ctrl-C）/ SIGTERM 不会触发 `exit` 事件**（2026-12-02 实测：Node 24
+  // 收到 SIGINT 直接终止，exit 监听器不执行），而子进程以独立进程组启动、也收不到前台组的
+  // SIGINT —— 所以必须自己接管这两个信号：先清理（走与 close 相同的路径），再按 Node
+  // 默认语义退出（SIGINT → 130、SIGTERM → 143）。
   const onParentExit = (): void => {
     if (current !== null) kill(current)
     for (const c of starting) kill(c)
   }
+  const onSignal = (sig: 'SIGINT' | 'SIGTERM'): void => {
+    if (!closed) close()
+    process.removeListener('exit', onParentExit)
+    process.removeListener('SIGINT', onSigint)
+    process.removeListener('SIGTERM', onSigterm)
+    process.exit(sig === 'SIGINT' ? 130 : 143)
+  }
+  const onSigint = (): void => onSignal('SIGINT')
+  const onSigterm = (): void => onSignal('SIGTERM')
+  const untrack = (): void => {
+    process.removeListener('exit', onParentExit)
+    process.removeListener('SIGINT', onSigint)
+    process.removeListener('SIGTERM', onSigterm)
+  }
   process.once('exit', onParentExit)
+  process.on('SIGINT', onSigint)
+  process.on('SIGTERM', onSigterm)
 
   let closed = false
   let current: ChildProcess | null = null
@@ -427,7 +457,7 @@ export async function openSqliteSandbox(
   } catch (e) {
     // 打开失败就没有会话、调用方也不会 close()：在重抛前撤掉 exit 钩子并杀掉启动中的子进程，
     // 否则同一进程里反复失败会累积监听器与闭包（CodeRabbit 2026-12-02）。
-    process.removeListener('exit', onParentExit)
+    untrack()
     for (const c of starting) kill(c)
     starting.clear()
     // 打开超时与撞锁是同一类后果（等不到库）——与 DuckDB 侧 `openSandbox` 同口径。
@@ -529,21 +559,24 @@ export async function openSqliteSandbox(
   const close = async (): Promise<void> => {
     if (closed) return
     closed = true
-    process.removeListener('exit', onParentExit)
+    untrack()
     failAllPending(sandboxError('usage', '数据库连接已关闭', { code: 'query_error' }))
-    for (const c of starting) kill(c)
+    // 启动中的替代子进程连同当前子进程一起杀，并**一起**做有界等待（CodeRabbit
+    // 2026-12-02：只杀不等会让 close() 返回时进程还活着）。
+    const all: ChildProcess[] = [...starting]
+    if (current !== null) all.push(current)
     starting.clear()
-    const child = current
     current = null
-    if (child !== null) {
-      const exited = new Promise<void>((resolve) => {
-        if (child.exitCode !== null || child.signalCode !== null) { resolve(); return }
-        child.once('exit', () => resolve())
-      })
-      kill(child)
-      // 有界等待：子进程已被 SIGKILL，正常 1s 内退出；卡住也不拖住命令退出。
-      await Promise.race([exited, new Promise<void>((r) => setTimeout(r, 1000))])
-    }
+    const exits = all.map((c) => new Promise<void>((resolve) => {
+      if (c.exitCode !== null || c.signalCode !== null) { resolve(); return }
+      c.once('exit', () => resolve())
+      kill(c)
+    }))
+    // 有界等待：子进程已被 SIGKILL，正常 1s 内退出；卡住也不拖住命令退出。
+    await Promise.race([
+      Promise.all(exits).then(() => undefined),
+      new Promise<void>((r) => setTimeout(r, 1000)),
+    ])
   }
 
   return { backend, run, close }

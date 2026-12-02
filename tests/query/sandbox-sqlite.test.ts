@@ -323,7 +323,7 @@ describe('SQLite 只读沙箱：严格时间比较键与上海日历日', () => 
       // 无时区的 `2026-10-13T10:00:00` 形态：DuckDB 把裸时间当本会话时区（非 UTC），
       // SQLite 按 UTC —— 两边都可能判合法，取决于运行时 TZ，不能作为稳定判据，故不测。
       for (const v of ['2026-02-30T00:00:00Z', '2026-02-29T00:00:00Z', '2026-10-13T24:00:00Z',
-        '2026-10-13T23:60:00Z', 'abc']) {
+        '2026-10-13T23:60:00Z', '2026-10-13T10:00:00+08:99', '2026-10-13T10:00:00+25:00', 'abc']) {
         const r = await s.run('SELECT qiyu_julianday(?) AS a', { params: [v] })
         expect(r.rows[0]?.a, v).toBeNull()
       }
@@ -345,6 +345,10 @@ describe('SQLite 只读沙箱：严格时间比较键与上海日历日', () => 
       }
       const bad = await s.run("SELECT qiyu_shanghai_date('2026-02-30T00:00:00Z') AS d")
       expect(bad.rows[0]?.d).toBeNull()
+      // 紧贴午夜的毫微秒：必须在上海日「取整」后判日，双精度噪声不得把它推过午夜。
+      const edge = await s.run(`SELECT qiyu_shanghai_date('2026-10-13T15:59:59.999999Z') AS a,
+        qiyu_shanghai_date('2026-10-13T16:00:00.000001Z') AS b`)
+      expect(edge.rows[0]).toEqual({ a: '2026-10-13', b: '2026-10-14' })
     } finally { await s.close() }
   })
 })
@@ -475,6 +479,53 @@ describe('SQLite 只读沙箱：错误与资源', () => {
     }
     expect(spawned.length).toBeGreaterThanOrEqual(2)
     expect(spawned.every((c) => c.exitCode !== null || c.signalCode !== null)).toBe(true)
+  })
+
+  it.skipIf(process.platform === 'win32')('父进程收到 SIGINT/SIGTERM：子进程被清理，进程按默认语义退出', async () => {
+    // Node 24 的默认信号终止**不跑** `exit` 监听器（实测），子进程组也收不到前台 SIGINT ——
+    // 沙箱自己接管信号、走 close 清理后以 130/143 退出。
+    // 子进程跑的是构建产物（`dist/query/sandbox-sqlite.js`，require 相对定位同款）：
+    // 没 build 时跳过，而不是让这条用例失败。
+    const { spawn } = await import('node:child_process')
+    const { writeFileSync, existsSync } = await import('node:fs')
+    const distSandbox = new URL('../../dist/query/sandbox-sqlite.js', import.meta.url).pathname
+    if (!existsSync(distSandbox)) return
+    for (const [sig, want] of [['SIGINT', 130], ['SIGTERM', 143]] as const) {
+      const srcPath = join(dir, `parent-${sig}.mjs`)
+      // 同进程内多处 `process.on` 会累积 MaxListeners 警告，这里允许出现。
+      writeFileSync(srcPath, `
+process.setMaxListeners(0)
+const { openSqliteSandbox } = await import(${JSON.stringify(distSandbox)})
+const { createRequire } = await import('node:module')
+const Req = createRequire(${JSON.stringify(new URL('../../package.json', import.meta.url).pathname)})
+const D = Req('better-sqlite3')
+const d = new D(${JSON.stringify(dbPath)}); d.exec('CREATE TABLE IF NOT EXISTS t(a)'); d.close()
+const s = await openSqliteSandbox({ backend: 'sqlite', path: ${JSON.stringify(dbPath)}, readOnlyRetryMs: 1000, batchSize: 1000 })
+void s.run('WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c', { timeoutMs: 0 }).catch(() => {})
+process.stdout.write('READY\\n')
+setInterval(() => {}, 1000)
+`)
+      const parent = spawn(process.execPath, [srcPath], { stdio: ['ignore', 'pipe', 'pipe'], cwd: dir })
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let buf = ''
+          const t = setTimeout(() => reject(new Error('子进程 10s 内未就绪')), 10_000)
+          parent.stdout.on('data', (d) => {
+            buf += String(d)
+            if (buf.includes('READY')) { clearTimeout(t); resolve() }
+          })
+          let err = ''
+          parent.stderr.on('data', (d) => { err += String(d) })
+          parent.on('exit', (c) => { clearTimeout(t); reject(new Error(`父进程提前退出（code=${String(c)}）：${err.slice(0, 400)}`)) })
+        })
+        await new Promise((r) => setTimeout(r, 300))
+        process.kill(parent.pid as number, sig)
+        const code = await new Promise<number | null>((resolve) => parent.on('exit', (c) => resolve(c)))
+        expect(code, sig).toBe(want)
+      } finally {
+        try { parent.kill('SIGKILL') } catch { /* 已退出 */ }
+      }
+    }
   })
 
   it('close 后不再接受查询', async () => {

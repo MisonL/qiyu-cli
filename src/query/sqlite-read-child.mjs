@@ -88,7 +88,7 @@ function registerFunctions(database) {
       if (hh > 23 || mi > 59 || ss > 59) return null
       if (m[8] !== 'Z') {
         const z = /^([+-])(\d{2}):?(\d{2})$/.exec(m[8])
-        if (z === null) return null
+        if (z === null || Number(z[2]) > 23 || Number(z[3]) > 59) return null
         zoneMin = (z[1] === '-' ? -1 : 1) * (Number(z[2]) * 60 + Number(z[3]))
       }
     }
@@ -98,19 +98,32 @@ function registerFunctions(database) {
     const m2 = mo + 12 * a - 3
     const jdn = d + Math.floor((153 * m2 + 2) / 5) + 365 * y2
       + Math.floor(y2 / 4) - Math.floor(y2 / 100) + Math.floor(y2 / 400) - 32045
-    const seconds = hh * 3600 + mi * 60 + ss
-      + (m[7] === undefined ? 0 : Number('0.' + m[7]))
-    return jdn - 0.5 + (seconds - zoneMin * 60) / 86400
+    // 精度：相对 epoch 的整秒（~1.8e9）与小数秒分开 —— 不把 2.4e6 的儒略日乘进秒数里，
+    // 否则整秒换算会被双精度噪声吃掉 1 微秒（恰好落在午夜边界上时算错一天）。
+    // `sec` 取整到秒（含闰/负偏移都要向负无穷取，保证「整秒」与日历日一致），`frac` 是
+    // 小数秒（仅在**同一次**解析里出现，不经过任何大数运算）。
+    const epochSec = (jdn - 2440588) * 86400 + hh * 3600 + mi * 60 + ss - zoneMin * 60
+    const frac = m[7] === undefined ? 0 : Number('0.' + m[7])
+    return { epochSec, frac, jd: 2440587.5 + (epochSec + frac) / 86400 }
   }
-  database.function('qiyu_julianday', { deterministic: true }, parseIsoStrict)
+  database.function('qiyu_julianday', { deterministic: true }, (x) => {
+    const p = parseIsoStrict(x)
+    return p === null ? null : p.jd
+  })
   // 上海日历日（`YYYY-MM-DD`）：北京时间 = UTC + 8 小时；JDN 减 2440588 即
   // 1970-01-01 起的天数。Asia/Shanghai 自 1991 年起无夏令时，早于该年的历史时间戳
   // 会与 DuckDB 的 tz 数据库差 1 小时（已知边界，七鱼数据不涉及）。
+  // ⚠️ 先把时刻**精确到秒**地取整到上海日，再加小数秒判定是否越过午夜 —— 直接对
+  // 儒略日（~2.46e6）加 8/24 再取整，双精度误差会在 `…T15:59:59.999999Z` 这类紧贴
+  // 午夜的输入上把日算错一天（CodeRabbit 2026-12-02 实测）。用 UTC 毫秒数：儒略日
+  // 相对 1970-01-01 的整秒再换算，避免把儒略日本身乘进毫秒量级。
   database.function('qiyu_shanghai_date', { deterministic: true }, (x) => {
-    const jd = parseIsoStrict(x)
-    if (jd === null) return null
-    const dayMs = (Math.floor(jd + 8 / 24 + 0.5) - 2440588) * 86400000
-    return new Date(dayMs).toISOString().slice(0, 10)
+    const p = parseIsoStrict(x)
+    if (p === null) return null
+    // 与 julianday 的「按原始序列取整」口径一致：整数秒相对 epoch（~1.8e9）计算，
+    // 不经过儒略日（~2.4e6）的乘除。
+    const days = Math.floor((p.epochSec + 8 * 3600) / 86400)
+    return new Date(days * 86400000).toISOString().slice(0, 10)
   })
   // 语义对齐 DuckDB 的 TRY_CAST(text AS BIGINT)（2026-12-02 实测：'0x10'→16、'0b10'→2、
   // '1.0'→1、'1e3'→1000、' 1 '→1、'+1'→1、'-0.5'→-1（远离零取整）、'Infinity'/'NaN'→NULL）。

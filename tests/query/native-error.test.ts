@@ -16,6 +16,7 @@ import {
   duckDbSaysMissingName, isBinderOrCatalogError, isOutOfMemory, isParserError,
   stripOomSolutions, sqliteSaysMissingName, isSqliteSyntaxError,
 } from '../../src/query/native-error.js'
+import { isObjectDefinitionFailure } from '../../src/query/sandbox-sqlite.js'
 
 describe('withoutSqlEcho —— 剥掉 DuckDB 的 SQL 回显', () => {
   it('裁掉 \\nLINE n: 及其后全文，保留类别与行号标记', () => {
@@ -292,5 +293,21 @@ describe('sqliteSaysMissingName —— SQLite 的「表/列不存在」判据', 
     expect(isSqliteSyntaxError('near "SELEC": syntax error')).toBe(true)
     expect(isSqliteSyntaxError('incomplete input')).toBe(true)
     expect(isSqliteSyntaxError('Conversion Error: near "SELEC": syntax error')).toBe(false)
+  })
+})
+
+describe('isObjectDefinitionFailure —— 只把「对象定义」失败降级', () => {
+  it('坏视图的原生报文 → true；结构化运行状况错误 → false（即使报文里拼着路径）', () => {
+    expect(isObjectDefinitionFailure(new Error('no such table: main.gone'))).toBe(true)
+    expect(isObjectDefinitionFailure(new Error('malformed database schema (v)'))).toBe(true)
+    const locked = Object.assign(new Error('数据库被写进程占用（等待 300ms 后超时）：/x/no such table/y.sqlite'), { kind: 'store_locked', retryable: true })
+    expect(isObjectDefinitionFailure(locked)).toBe(false)
+    const timeout = Object.assign(new Error('查询超过 1000ms 未完成'), { kind: 'query_timeout' })
+    expect(isObjectDefinitionFailure(timeout)).toBe(false)
+    // 包装后的查询错误把原生报文挂在 cause 上：以 cause 为准。
+    const wrapped = Object.assign(new Error('SQL 无法执行'), { kind: 'usage', cause: new Error('no such column: x') })
+    expect(isObjectDefinitionFailure(wrapped)).toBe(true)
+    // 报文只在中间提到 no such table（不是开头）→ 不是本判据。
+    expect(isObjectDefinitionFailure(new Error('Eval Error: x no such table: y'))).toBe(false)
   })
 })
