@@ -265,6 +265,21 @@ describe.skipIf(!SQLITE_OK)('锁与打开失败', () => {
     await b.close()
   })
 
+  it('外来 SQLite 数据库放在锁路径：拒绝且不修改（身份校验 application_id）', async () => {
+    const p = join(tmp(), 'q.db')
+    const Database = (await import('better-sqlite3')).default as new (p: string) => {
+      exec: (s: string) => void; prepare: (s: string) => { get: () => unknown }; close: () => void
+    }
+    const raw = new Database(lockOf(p))
+    raw.exec('CREATE TABLE theirs (x INTEGER); INSERT INTO theirs VALUES (1)')
+    raw.close()
+    await expect(open(p)).rejects.toMatchObject({ kind: 'store_locked' })
+    const check = new Database(lockOf(p))
+    expect(check.prepare('SELECT COUNT(*) AS n FROM theirs').get(), '外来库必须原样保留')
+      .toMatchObject({ n: 1 })
+    check.close()
+  })
+
   it('无法识别的锁文件 → store_locked，且不删除（可能是别的程序的同名文件）', async () => {
     const p = join(tmp(), 'q.db')
     writeFileSync(lockOf(p), 'not-json-other-tool')
@@ -294,6 +309,41 @@ describe.skipIf(!SQLITE_OK)('锁与打开失败', () => {
     const raw = new Database(lockOf(p)); raw.close()
     expect(existsSync(lockOf(p))).toBe(true)
     const s = await open(p); await s.init(); await s.close()
+  })
+
+  it('事务外注册的 handler：事务进行中被拒，事务结束后另开事务是合法外部调用', async () => {
+    // ⚠️ 这是**写明的边界**（Codex 2026-12-02 两轮追问）：事务外注册的 .then handler
+    // 在 AsyncLocalStorage 语义上属于外部调用方；它在事务进行中发起写入必须被拒（并发链），
+    // 在事务结束后另开事务与任何外部调用不可区分，允许提交 —— 若业务要求「事务失败后
+    // 绝不继续写」，要在自己的回调里判断事务结果。
+    const p = join(tmp(), 'q.db')
+    const s = await open(p); await s.init()
+    const row = { ...staffRow('9', 'external'), realname: null }
+    let resolveOuter!: () => void
+    const outer = new Promise<void>((res) => { resolveOuter = res })
+    let duringTx = 'not-run'
+    let afterTx = 'pending'
+    outer.then(() => {
+      void s.upsert('staff', [row]).then(
+        () => { duringTx = 'committed' },
+        (e) => { duringTx = 'rejected:' + String((e as { kind?: string }).kind) },
+      )
+      setTimeout(() => {
+        s.transaction(async (tx) => tx.upsert('staff', [row])).then(
+          () => { afterTx = 'committed' },
+          (e) => { afterTx = 'rejected:' + String((e as { kind?: string }).kind) },
+        )
+      }, 0)
+    })
+    await s.transaction(async () => {
+      resolveOuter()
+      throw new Error('rollback')
+    }).catch(() => undefined)
+    await new Promise((r) => setTimeout(r, 30))
+    expect(duringTx, '事务进行中的外部写入必须被拒').toBe('rejected:internal')
+    expect(afterTx, '事务结束后的外部事务是合法用法').toBe('committed')
+    expect(await s.count('staff')).toBe(1)
+    await s.close()
   })
 
   it('旧事务结束后，带着旧令牌的延迟续体不得另开事务（ALS 判据）', async () => {

@@ -117,6 +117,12 @@ describe('skill 文档', () => {
         file: 'errors.md',
         pattern: /DuckDB 与 SQLite 的读者都会挡住写者的提交/,
       },
+      {
+        since: 6,
+        name: 'locked 章的「是否正在同步」按后端分写（SQLite 读者不被挡）',
+        file: 'protocols.md',
+        pattern: /sqlite 后端上读者不被写者挡住，`true` 也可能就是正在/,
+      },
     ]
 
     it('标记条数 == 契约号 - 1（版本 1 为初版，无标记）', () => {

@@ -18,6 +18,12 @@
 //      **十进制字符串**交回（JSON 安全，不丢精度，见 D5）。
 //   ④ 驱动同步：better-sqlite3 是同步 API，事务回调里的 await 期间**别的调用方**
 //      由本模块的串行队列挡住（`txPending`/`activeTx` + AsyncLocalStorage）。
+//      ⚠️ ALS 所有权边界（2026-12-02 两轮复审后写明）：判据拒绝的是「携带已结束事务
+//      令牌的续体」与「事务进行中从其他上下文发起的调用」。一个**在事务外注册**的
+//      handler（Promise `.then`、`AsyncResource` 等）在事务结束后另开事务，与真正的外部
+//      调用在 AsyncLocalStorage 语义上不可区分，属合法用法（测试钉住）；若业务代码希望
+//      「事务失败后绝不继续写」，请在自己的回调里判断事务结果，而不是依赖本模块猜测
+//      async 血缘。
 //
 // ⚠️ 运行时要求：better-sqlite3 13 的 engines 是 Node **≥22**。CLI 的 engines（≥20.12）
 // 不因此抬升（DuckDB 后端在 20 上照常可用）；在 Node <22 上打开 SQLite 后端会得到
@@ -62,6 +68,7 @@ export interface SqliteDatabase {
   exec(sql: string): void
   close(): void
   readonly inTransaction: boolean
+  pragma(source: string, options?: { simple?: boolean }): unknown
 }
 export type SqliteCtor = new (path: string, options?: Record<string, unknown>) => SqliteDatabase
 
@@ -227,6 +234,13 @@ function writerLockedError(path: string, lockPath: string): Error {
   return err
 }
 
+/**
+ * 锁数据库的身份标记（`PRAGMA application_id`，取值是 "qiyu" 的 ASCII）。
+ * 没有它，放在 `<db>.lock` 路径上的任意一个 SQLite 数据库都会被当成锁库使用
+ * （CodeRabbit/Codex 2026-12-02）——身份校验之外，外来库一律不改动。
+ */
+const LOCK_APP_ID = 0x71697975
+
 /** 打开锁数据库并取得排他锁；失败按原因分形，成功的返回值是释放函数。 */
 function acquireWriterLock(ctor: SqliteCtor, path: string): () => void {
   const lockPath = lockPathFor(path)
@@ -244,14 +258,45 @@ function acquireWriterLock(ctor: SqliteCtor, path: string): () => void {
         },
       )
     }
-    throw Object.assign(
-      new Error(`无法取得 SQLite 写锁（${lockPath}）：${msg}`),
-      { kind: 'store_locked', hint: '请检查该路径的读写权限与磁盘空间后重试' },
-    )
+    // 权限 / 磁盘满 / 只读挂载等环境问题：不是「正被另一个进程持有」，不归 store_locked
+    //（Codex 2026-12-02 第二轮：此前除 BUSY/LOCKED/NOTADB 外全部归 store_locked）。
+    if (code === 'SQLITE_CANTOPEN' || code === 'SQLITE_PERM' || code === 'SQLITE_READONLY'
+      || code === 'SQLITE_IOERR' || code === 'SQLITE_FULL' || code === 'SQLITE_NOMEM') {
+      throw Object.assign(
+        new Error(`无法创建或打开 SQLite 写锁数据库（${lockPath}）：${msg}`),
+        {
+          kind: 'store_not_initialized',
+          hint: '请检查该路径所在目录的写权限与磁盘空间；库文件本身未受影响',
+        },
+      )
+    }
+    // 真正未知的错误原样交回，由命令层归 internal —— 不冒认成锁竞争。
+    throw e
   }
   let lockDb: SqliteDatabase
   try { lockDb = new ctor(lockPath, { timeout: 0 }) } catch (e) { return fail(e) }
   try {
+    // 身份校验：只接受「本 CLI 的锁库」或「空白的 SQLite 文件」（首次使用时盖章）。
+    // 外来 SQLite 数据库（有表或非零 user_version / application_id）一律拒绝且不修改。
+    const appId = Number(lockDb.pragma('application_id', { simple: true }) ?? 0)
+    if (appId !== LOCK_APP_ID) {
+      const tables = Number(
+        (lockDb.prepare('SELECT COUNT(*) AS n FROM sqlite_master').get() as { n?: unknown } | undefined)?.n ?? 0,
+      )
+      const userVersion = Number(lockDb.pragma('user_version', { simple: true }) ?? 0)
+      if (tables > 0 || userVersion !== 0) {
+        try { lockDb.close() } catch { /* 已坏：忽略 */ }
+        throw Object.assign(
+          new Error(`写锁路径上是另一个 SQLite 数据库（未被修改）：${lockPath}`),
+          {
+            kind: 'store_locked',
+            hint: '该文件不是本 CLI 的锁库，可能是别的程序放在这里的数据库 —— 请勿删除或改写，'
+              + `请换一个 --db 路径，或确认这个文件确实无主后再手工移走 ${lockPath}`,
+          },
+        )
+      }
+      lockDb.pragma(`application_id = ${LOCK_APP_ID}`)
+    }
     lockDb.exec('BEGIN EXCLUSIVE')
   } catch (e) {
     try { lockDb.close() } catch { /* 已坏：忽略 */ }

@@ -141,7 +141,7 @@ export async function resolveCommand(argv: string[]): Promise<number> {
           + (searchGroups ? '客服 username/realname/nickname 或组名' : `客服 ${by}`)
           + '（本命令不做模糊/拼音匹配；展示名重名时也不会替你挑一个）。'
           + '⚠️ 也可能是库未同步到最新：先 `' + syncStatusCommand(loc) + '` 看水位，'
-          + '必要时 `' + syncRunCommand(opened.dbPath, opened.profileFlag) + '`。'
+          + '必要时 `' + syncRunCommand(opened.dbPath, opened.profileFlag, opened.backendFlag) + '`。'
           + '要看库里全部客服，用 `' + dbTablesCommand(loc) + '` 确认表状态，再按表结构查询',
       })
     }

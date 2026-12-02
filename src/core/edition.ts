@@ -33,7 +33,7 @@
  *     `needs_confirmation` 与 ambiguous 拒发语义。**必须递增**：0.2.4 的 CLI 没有 ticket
  *     命令，旧 CLI 配新正文会把 Agent 引向不存在的入口。
  */
-export const SKILL_CONTRACT_VERSION = 5
+export const SKILL_CONTRACT_VERSION = 6
 
 /** 包版本占位值；构建期被 copy-assets.mjs 替换为 package.json 的 version。 */
 export const PACKAGE_VERSION = '0.0.0-dev'

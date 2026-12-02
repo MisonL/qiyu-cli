@@ -35,6 +35,8 @@
 
 - skill 契约版本 4 → 5：`errors.md` 的 `store_locked` 释义补 SQLite 语义
   （阻塞方向与 DuckDB 相反：SQLite 的读者会挡住写者的提交）。
+- skill 契约 5 → 6：`protocols.md` 的 `locked: true` 释义按后端分写（duckdb 上是残留章，
+  sqlite 上也可能是正在进行的同步——读者不被写者挡住）。
 
 ## [0.2.5] - 2026-12-01
 

@@ -396,7 +396,8 @@ async function statsFields(argv: string[]): Promise<number> {
     if (observed.length === 0) {
       const n = Number(shape.total)
       if (n === 0) {
-        warnings.push('该表无数据；先运行 `' + syncRunCommand(opened.dbPath, opened.profileFlag) + '`')
+        warnings.push('该表无数据；先运行 `'
+          + syncRunCommand(opened.dbPath, opened.profileFlag, opened.backendFlag) + '`')
       } else if (emptyKey > 0) {
         // 有行、只是空键被排除：不得把它归进「NULL / 空对象 / 非对象」（`{"":1}` 都不是）
         warnings.push(`该表有 ${n} 行，但 0 个可观测字段：${emptyKey} 行 payload 只有空字符串键 ""`

@@ -212,12 +212,15 @@ export interface StoreLocation {
  * 两者都没给 → `undefined`（渲染不带任何 flag，等价于默认解析）。
  */
 export function storeLocationFromFlags(
-  flags: { db?: string; profile?: string },
+  flags: { db?: string; profile?: string; backend?: string },
 ): StoreLocation | undefined {
-  if (flags.db === undefined && flags.profile === undefined) return undefined
+  if (flags.db === undefined && flags.profile === undefined && flags.backend === undefined) return undefined
   const loc: StoreLocation = {}
   if (flags.db !== undefined) loc.db = flags.db
   if (flags.profile !== undefined) loc.profile = flags.profile
+  // 显式 --backend 同样回显（Codex 2026-12-02 第二轮）：诊断命令不带它会在「配置默认
+  // sqlite、本次显式 duckdb」时解析到错误后端。此阶段配置已解析成功，取值已校验。
+  if (flags.backend !== undefined) loc.backend = flags.backend
   return loc
 }
 
