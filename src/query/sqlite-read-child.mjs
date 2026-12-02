@@ -75,46 +75,42 @@ function registerFunctions(database) {
   // 连续/紧邻小数点）不剥 —— 剥了会把 `_1` 之类错误地解析成数字。
   const stripDigitSeparators = (t) => t.replace(/(\d)_(?=\d)/g, '$1')
   /**
-   * 十进制文本（无符号，已剥分组下划线）→ BigInt，按「远离零」取整（DuckDB 的 BIGINT 转换
-   * 规则）。科学计数法转成数字串后走同一路径。指数超过 ±400 时用 double 兜底（那时必然
-   * 超出 int64 或归零）。
+   * 十进制文本（无符号，已剥分组下划线）→ BigInt，语义 = DuckDB 的 VARCHAR→BIGINT
+   * （TRY_CAST 对相同文本返回同值或 NULL，2026-12-02 逐条实测）：
+   *   ① 整数部分（小数点前的数字）先按带符号量查 int64：负数可到 2^63，正数到 2^63-1。
+   *      这一步**先于**指数 —— `'1'+19 个 0+'e-19'` 的数值是 1，但整数部分 10^19 越界 → NULL；
+   *   ② 指数移位后按「远离零」取整（被丢掉的首位 ≥ 5 进一）；
+   *   ③ 结果必须仍落在 int64 内（`9223372036854775807.6` → 移位取整后越界 → NULL）。
+   * 指数本身溢出成 ±Infinity（`1e`+309 个 9）时 DuckDB 也返回 NULL。
    */
   const parseDecimal = (body, neg) => {
     let mantissa = body; let exp = 0
     const e = /[eE]([+-]?\d+)$/.exec(body)
     if (e !== null) { mantissa = body.slice(0, e.index); exp = Number(e[1]) }
-    // 指数先夹到 ±400，且**保持有效位置不变**：夹断时把尾数同一数量级的位数一起裁掉
-    //（`1` + 401 个 0 + `e-401` = 1，夹到 e-400 会变成 10）。尾数指数 ≥ 401 位时结果
-    // 必然越出 int64 或归零；此处先判，免得做无界补零（`1e999` / `1e-999`）。
-    if (!Number.isFinite(exp)) return 0n
-    if (exp > 400) return null
-    if (exp < -400) {
-      // 有效数字从 0 起、指数 ≤ -401：|x| < 10^-400，只有「尾数 ≥ 0.5·10^(-exp)」才能
-      // 取整到 1 —— 尾数位数与 -exp 同量级（调用方允许几百位），不能直接归零。
-      const [ip0, fp0 = ''] = mantissa.split('.')
-      const raw0 = ((ip0 ?? '') + fp0).replace(/^0+/, '')
-      const lead0 = raw0.length === 0 ? 0 : (((ip0 ?? '') + fp0).length - raw0.length)
-      // x = raw0 × 10^(exp - lead0 - fp0.length + 1)…：直接比较 raw0 与 5·10^(位数-1)。
-      return raw0.length > 0 && raw0[0] >= '5' ? 1n : 0n
-    }
+    if (!Number.isFinite(exp)) return null
     const [ip, fp = ''] = mantissa.split('.')
-    // 去掉两端多余前导零后，第 point 个字符（0 起）就是小数点所在处。
-    const raw = (ip ?? '') + fp
-    if (raw === '') return null
-    const leadZeros = raw.search(/[^0]/) === -1 ? raw.length : raw.search(/[^0]/)
-    const digits = raw.slice(leadZeros) || '0'
-    const point = (ip ?? '').length + exp - leadZeros
-    const mag = (() => {
-      if (point <= 0) {
-        // |x| < 1：远离零取整 → 0.5 及以上为 1，否则 0。
-        const lead = '0'.repeat(-point) + digits
-        return lead[0] >= '5' ? 1n : 0n
-      }
-      if (point >= digits.length) return BigInt(digits + '0'.repeat(point - digits.length))
-      const intPart = BigInt(digits.slice(0, point))
-      return intPart + (digits[point] >= '5' ? 1n : 0n)
-    })()
-    return neg ? -mag : mag
+    // ① 整数部分的 int64 关；先看长度，避免对超长数字串建 BigInt。
+    const intTrim = ip.replace(/^0+/, '')
+    if (intTrim.length > 19) return null
+    const intMag = intTrim === '' ? 0n : BigInt(intTrim)
+    if (intMag > (neg ? -INT64_MIN : INT64_MAX)) return null
+    // ② 有效数字从第一个非零位起算（`0.00…1` 的前导零不参与位置计算）。全零直接是 0。
+    const raw = ip + fp
+    const firstNonZero = raw.search(/[^0]/)
+    if (firstNonZero === -1) return 0n
+    const digits = raw.slice(firstNonZero)
+    // 小数点相对有效数字起点的位置（= 最高有效位位置 + 1；0 = 个位）。
+    const point = ip.length + exp - firstNonZero
+    // 数值 < 0.1 → 0；[0.1, 1) 只看首位（远离零取整）。
+    if (point < 0) return 0n
+    if (point === 0) return digits[0] >= '5' ? (neg ? -1n : 1n) : 0n
+    if (point > 19) return null
+    // point ∈ [1, 19]：整数部分 ≤ 19 位、补零 ≤ 19 个，长度有界。
+    const mag = point >= digits.length
+      ? BigInt(digits + '0'.repeat(point - digits.length))
+      : BigInt(digits.slice(0, point)) + (digits[point] >= '5' ? 1n : 0n)
+    const signed = neg ? -mag : mag
+    return inInt64(signed) ? signed : null
   }
   const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
   const isLeap = (y) => (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0
@@ -203,9 +199,7 @@ function registerFunctions(database) {
       else if (/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(body)) {
         // 十进制/科学计数：用 BigInt 精确解析（不能先转 double —— `9007199254740993.0`
         // 会丢成 9007199254740992），再按 DuckDB 的**远离零**规则取整。
-        const dec = parseDecimal(body, neg)
-        if (dec !== null) return inInt64(dec) ? dec : null
-        return toBigIntFromDouble(Number(body))
+        return parseDecimal(body, neg)
       } else return null
       b *= sign
     } catch { return null }
