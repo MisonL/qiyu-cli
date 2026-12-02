@@ -23,6 +23,7 @@ import {
   storeLocationFromFlags, storeLocationOf,
 } from '../output.js'
 import { catalogObjectKinds, nonBaseTables, sameObjectName } from './store-precheck.js'
+import type { BackendName } from '../store/types.js'
 import type { StoreLocation } from '../output.js'
 import { withTimeoutHint } from '../query/sandbox.js'
 import { GLOBAL_FLAGS, helpArgsError, prettyAfterSubcommand, prettyPositionalProblem, REJECTED_FLAGS, STORE_FLAGS } from './spec-types.js'
@@ -89,7 +90,8 @@ const SENTINEL = {
  * 新旧两版输出**逐字相同**，仅 `TRY(json_type(payload)) = 'OBJECT'` 把非对象行挡在外面。
  * `min/max` 走 `e.value ->> '$'`（JSON 值转文本再转 DOUBLE），非数值自然为 NULL。
  */
-function observeSql(table: string): string {
+function observeSql(backend: BackendName, table: string): string {
+  if (backend === 'sqlite') return observeSqlSqlite(table)
   return `WITH kv AS (
   SELECT e.key AS k, e.value AS raw, e.type AS jt,
          TRY_CAST(e.value ->> '$' AS DOUBLE) AS num
@@ -112,7 +114,8 @@ FROM kv GROUP BY k ORDER BY k`
  * 观测 SQL 已用 `TRY`/过滤兜住这两类，本查询负责点名成因并进 `meta.warnings`
  * （「有坏行」与「表为空」是不同的事实，不能混成一句）。
  */
-function shapeSql(table: string): string {
+function shapeSql(backend: BackendName, table: string): string {
+  if (backend === 'sqlite') return shapeSqlSqlite(table)
   return `SELECT
     COUNT(*) AS total,
     COUNT(*) FILTER (
@@ -120,6 +123,46 @@ function shapeSql(table: string): string {
     COUNT(*) FILTER (
       WHERE TRY(json_valid(payload)) IS TRUE AND
         EXISTS (SELECT 1 FROM unnest(TRY(json_keys(payload))) AS j(k) WHERE j.k = '')) AS empty_key
+  FROM "${table}"`
+}
+
+/**
+ * SQLite 的观测 SQL（C2-read D10）—— 与 DuckDB 版**逐项同语义**：
+ *   · 只展开顶层是 JSON object 的行（`json_valid` 先判，`json_type` 对坏 JSON 会抛）；
+ *   · 数值：JSON integer/real 直接用；JSON text 经 `qiyu_try_double`（对齐 DuckDB 的
+ *     `e.value ->> '$'` + TRY_CAST：字符串 `"-1"` 也算 -1，`true/false/null` 不算）；
+ *   · JSON null 计数按 `e.type = 'null'`（SQLite 的 json_each type 是小写）。
+ * 用 `json_each` 展开、不拼 JSON 路径（与 DuckDB 版同一取舍，键名不受信）。
+ */
+function observeSqlSqlite(table: string): string {
+  return `WITH kv AS (
+  SELECT e.key AS k, e.type AS jt,
+         CASE WHEN e.type IN ('integer', 'real') THEN e.value
+              WHEN e.type = 'text' THEN qiyu_try_double(e.value)
+         END AS num
+  FROM (SELECT payload FROM "${table}"
+        WHERE CASE WHEN json_valid(payload) THEN json_type(payload) END = 'object') t,
+       json_each(t.payload) AS e
+  WHERE e.key <> ''
+)
+SELECT k AS field, COUNT(*) AS rows_present,
+       SUM(CASE WHEN num = -1 THEN 1 ELSE 0 END) AS minus_one,
+       SUM(CASE WHEN jt = 'null' THEN 1 ELSE 0 END) AS nulls,
+       MIN(CASE WHEN num <> -1 THEN num END) AS min,
+       MAX(CASE WHEN num <> -1 THEN num END) AS max
+FROM kv GROUP BY k ORDER BY k`
+}
+
+/** SQLite 的库形态计数：坏 JSON 与空键各自点名（`json_each` 对坏 JSON 会抛，先经 CASE 门）。 */
+function shapeSqlSqlite(table: string): string {
+  return `SELECT
+    COUNT(*) AS total,
+    COUNT(*) FILTER (
+      WHERE payload IS NOT NULL AND json_valid(payload) IS NOT 1) AS bad_json,
+    COUNT(*) FILTER (
+      WHERE CASE WHEN json_valid(payload) THEN
+        EXISTS (SELECT 1 FROM json_each(payload) AS j WHERE j.key = '')
+      END) AS empty_key
   FROM "${table}"`
 }
 
@@ -344,8 +387,8 @@ async function statsFields(argv: string[]): Promise<number> {
       })
     }
 
-    const result = await session.run(observeSql(table))
-    const shape = (await session.run(shapeSql(table))).rows[0] ?? {}
+    const result = await session.run(observeSql(session.backend, table))
+    const shape = (await session.run(shapeSql(session.backend, table))).rows[0] ?? {}
     const observed: Observed[] = result.rows.map((r) => ({
       field: String(r.field),
       rows_present: countOf(r.rows_present),

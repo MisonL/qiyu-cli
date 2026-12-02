@@ -166,13 +166,15 @@ shell 历史与 `ps` 输出里）。它把配置写到 `~/.config/qiyu/config.js
   **不按文件后缀推断**，只认这三层配置）。
   ⚠️ `sqlite` 后端要求 **Node ≥ 22**（驱动 `better-sqlite3` 13.x 的 engines 下限；它在
   Node 20 上不会被 npm 安装，CLI 会在导入前以 `store_not_initialized` 拒绝并提示升级或用
-  duckdb）。`sqlite` 目前只覆盖**写路径**（`store init` / `store status` / `sync` 全族）；
-  只读查询族（`query` / `db tables` / `db describe` / `stats fields` / `resolve`，以及
-  `qiyu ticket` 的名字参数）在 sqlite 后端上会在触库前以 `kind: usage` 拒绝（退出码 2，
-  hint 给出 `--backend duckdb` 或「改用数字 id」的出路）——读路径沙箱的 SQLite 等效实现
-  是 C2-read，尚未交付。`profiles.<name>.store.options` 里的内层键 `busyTimeoutMs`（1–600000，默认 5000）只约束
-  sqlite 写者等锁上限；SQLite 的阻塞方向与 DuckDB 相反（读者会挡住写者的提交、读者自己
-  不被写者挡住），`readOnlyRetryMs`（读者等写者的重试）在该后端没有对应面、不生效。
+  duckdb）。`sqlite` 覆盖**两条路径**：写路径（`store init` / `store status` / `sync` 全族）
+  与读路径（`query` / `db tables` / `db describe` / `stats fields` / `resolve`，以及
+  `qiyu ticket` 的名字参数）。读路径在两个后端上都经三层只读沙箱：sqlite 的查询在独立
+  子进程里执行（超时会 `SIGKILL` 该子进程，父进程随后按需重启），语句白名单是
+  `SELECT` / `WITH` / `VALUES` / `EXPLAIN`（`ATTACH`、`PRAGMA`、`VACUUM`、写语句与多语句
+  一律拒绝；看表结构用 `SELECT * FROM pragma_table_info('表名')`）。`profiles.<name>.store.options`
+  里的内层键 `busyTimeoutMs`（1–600000，默认 5000）只约束 sqlite 写者等锁上限；
+  `readOnlyRetryMs`（读者等写者的重试）在 sqlite 上同样生效——回滚日志模式下写者的
+  提交会短暂挡住读者，读者在该预算内重试，耗尽报 `store_locked`。
 
 - ⚠️ `profiles.<name>.store.options` 的内层键**不做未知键校验**（内容由消费方解释）：在它里面把
   `knowledgeRobotIds` 拼成 `knowledgeRobotId` 不会被拒绝，只会静默不生效。改这一块时请对照
@@ -801,13 +803,18 @@ body 分级校验：`api call` 的 `--body` 与注册表参数表比对——缺
   ⚠️ 这些是**警告不是防护**：`--sql` 通道的 payload 缺口只能靠 Agent 读到警告后改用
   `--table` 或 `--no-mask` 显式承担风险来闭合，CLI 无法在保持报表 payload 可用的前提下
   替你做整值替换。
-- **只读沙箱三层缺一不可**：`query --sql` 只接受单条**只读语句**——DuckDB 判为只读的形态都放行
-  （`SELECT` / `DESCRIBE` / `SHOW` / `EXPLAIN` / `PRAGMA` 查询 / `VALUES` / `TABLE <表>` / `FROM <表>`；
-  实测 2026-11-09），拒绝的是非只读类型（写操作、`SET`/`CALL` 之类的实例配置、`PRAGMA x='y'`
-  这类解析成 SET 的赋值）；
-  每实例首次连接时 `enable_external_access=false` + `lock_configuration=true`，
-  实例 `access_mode=READ_ONLY`。文件读写、网络、`ATTACH`、`COPY TO`、多语句全部被拦；
-  `EXPLAIN ANALYZE` 也拒（它会真正执行内层语句）。
+- **只读沙箱三层缺一不可**：`query --sql` 只接受单条**只读语句**。DuckDB 上判为只读的
+  形态都放行（`SELECT` / `DESCRIBE` / `SHOW` / `EXPLAIN` / `PRAGMA` 查询 / `VALUES` /
+  `TABLE <表>` / `FROM <表>`；实测 2026-11-09），拒绝的是非只读类型（写操作、`SET`/`CALL`
+  之类的实例配置、`PRAGMA x='y'` 这类解析成 SET 的赋值）；每实例首次连接时
+  `enable_external_access=false` + `lock_configuration=true`，实例 `access_mode=READ_ONLY`。
+  文件读写、网络、`ATTACH`、`COPY TO`、多语句全部被拦；`EXPLAIN ANALYZE` 也拒（它会真正
+  执行内层语句）。SQLite 上的等效形态：只读打开 + `PRAGMA query_only=ON` + 语句白名单
+  `SELECT` / `WITH` / `VALUES` / `EXPLAIN`（`stmt.readonly` 对 `ATTACH`/`PRAGMA` 也返回
+  true，不可作判据；实测 2026-12-02）。`--sql` 执行的是**后端方言**的 SQL：同一条语句
+  不保证在两个后端上都能跑（DuckDB 的 `TRY_CAST`/`SUMMARIZE` 与 SQLite 的
+  `pragma_table_info`/`json_each` 各自是方言差异）；CLI 自己生成的查询（`--table`、
+  `db tables`、`stats fields`）才保证跨后端等价。
 
 ## 当前状态
 

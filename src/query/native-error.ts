@@ -82,6 +82,36 @@ export function duckDbSaysMissingName(msg: string, pattern: RegExp): RegExpExecA
 }
 
 /**
+ * SQLite **自己**说表/列不存在（C2-read，2026-12-02 实测报文形态）。
+ *
+ * 报文实测：`no such table: sessons` / `no such column: paylod`（单行、以类别短语开头）。
+ * 与 DuckDB 的同族判据（`duckDbSaysMissingName`）同一安全要求：**锚在报文开头** ——
+ * 名字是用户输入的，`SELECT 1 AS "no such table: zzz"` 之类的写法不能让「列名/别名」
+ * 长成另一条报文的形状。SQLite 的 `near "<片段>": syntax error` 以 `near` 开头，
+ * 不会与本判据互串。
+ */
+export function sqliteSaysMissingName(msg: string): { kind: 'table' | 'column'; name: string } | null {
+  // 双引号标识符缺失时 SQLite 会在名字后追加建议句（实测：
+  // `no such column: "paylod" - should this be a string literal in single-quotes?`），
+  // 名字本身也带上了引号 —— 两处都要还原成用户写的标识符。
+  const m = /^\s*no such (table|column):\s*(.+?)(?:\s+-\s+.*)?\s*$/.exec(msg)
+  if (m === null) return null
+  let name = m[2]
+  if (name.length >= 2
+      && ((name.startsWith('"') && name.endsWith('"')) || (name.startsWith('`') && name.endsWith('`'))
+          || (name.startsWith('[') && name.endsWith(']')))) {
+    name = name.slice(1, -1)
+  }
+  if (name === '') return null
+  return { kind: m[1] === 'table' ? 'table' : 'column', name }
+}
+
+/** SQLite **自己**说语法错（`near "…": syntax error` / `incomplete input`）。 */
+export function isSqliteSyntaxError(msg: string): boolean {
+  return /^\s*(?:near "[^"]*":\s*)?(?:syntax error|incomplete input)\s*$/.test(msg)
+}
+
+/**
  * DuckDB **自己**说语法错（`Parser Error: syntax error at or near …`）。
  *
  * ⚠️ 同样不能只搜子串（2026-11-01 审查实测，与同族三条同一形态）：`Conversion Error`

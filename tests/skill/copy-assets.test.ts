@@ -51,6 +51,8 @@ function makeMiniRepo(opts: { version?: string; edition?: string } = {}): string
   write(sandbox, 'scripts/copy-assets.mjs', readFileSync(join(repoRoot, 'scripts/copy-assets.mjs'), 'utf8'))
   write(sandbox, 'src/core/registry/params/a.b.json', '{"x":1}\n')
   write(sandbox, 'src/core/registry/validate.json', '{"a.b":{}}\n')
+  // C2-read：SQLite 读子进程入口（纯 JS，tsc 不产出，必须由本脚本带进 dist）。
+  write(sandbox, 'src/query/sqlite-read-child.mjs', '// child\n')
   write(sandbox, 'src/skill/qiyu/SKILL.md', '# qiyu\n')
   write(sandbox, 'src/skill/qiyu/protocols.md', '协议正文\n')
   // 源目录里**故意**误放一份安装清单：脚本必须排除它。
@@ -98,11 +100,12 @@ describe('scripts/copy-assets.mjs', () => {
     expect(r.stderr).toContain('.qiyu-skill.json')
   })
 
-  it('三条拷贝职责都在：params、validate.json、skill 正文', () => {
+  it('四条拷贝职责都在：params、validate.json、SQLite 读子进程、skill 正文', () => {
     const root = makeMiniRepo()
     expect(runScript(root).status).toBe(0)
     expect(existsSync(join(root, 'dist/core/registry/params/a.b.json'))).toBe(true)
     expect(existsSync(join(root, 'dist/core/registry/validate.json'))).toBe(true)
+    expect(existsSync(join(root, 'dist/query/sqlite-read-child.mjs'))).toBe(true)
     expect(existsSync(join(root, 'dist/skill/qiyu/SKILL.md'))).toBe(true)
   })
 

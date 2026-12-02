@@ -36,6 +36,18 @@ export interface SqliteSandboxDeps {
 const ALLOWED_KEYWORDS = new Set(['SELECT', 'WITH', 'VALUES', 'EXPLAIN'])
 
 /**
+ * 已知的**危险语句头**：这些在 prepare 之前就拒绝，并给出 sandbox_blocked。
+ * 其余未知单词交给 prepare 报语法错（`SELEC 1` 应得到「SQL 语法错误」而不是
+ * 「沙箱不接受 SELEC 语句」——后者把拼写错误说成沙箱限制，Agent 会去改写法而不是改拼写）。
+ * 这条分支不承担安全责任：未知语句到了库层也会被只读 + query_only 挡住。
+ */
+const KNOWN_BLOCKED_KEYWORDS = new Set([
+  'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'CREATE', 'DROP', 'ALTER', 'TRUNCATE',
+  'ATTACH', 'DETACH', 'PRAGMA', 'VACUUM', 'ANALYZE', 'REINDEX', 'BEGIN', 'COMMIT',
+  'ROLLBACK', 'SAVEPOINT', 'RELEASE', 'LOAD', 'INSTALL', 'COPY', 'EXPORT',
+])
+
+/**
  * 剥掉前导空白与 SQL 注释后取第一个关键字（**唯一实现点**）。
  * 返回 null 表示「没有有效内容」（空串 / 纯空白 / 纯注释）。
  * 不处理引号里的伪关键字：语句头位置不可能出现字面量，`prepare` 会先报语法错。
@@ -347,7 +359,7 @@ export async function openSqliteSandbox(
           code: 'query_error', hint: '请提供一条 SELECT / WITH / VALUES / EXPLAIN 查询',
         })
       }
-      if (!ALLOWED_KEYWORDS.has(keyword)) {
+      if (!ALLOWED_KEYWORDS.has(keyword) && KNOWN_BLOCKED_KEYWORDS.has(keyword)) {
         throw sandboxError('usage', `只读沙箱不接受 ${keyword} 语句`, {
           code: 'sandbox_blocked',
           hint: '只允许只读查询：SELECT / WITH / VALUES / EXPLAIN；'

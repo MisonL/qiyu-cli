@@ -22,7 +22,7 @@ import type { StoreLocation } from '../output.js'
 import type { TableDef } from '../store/schema.js'
 import {
   isLayer2Blocked, duckDbSaysMissingName, isOutOfMemory, isBinderOrCatalogError,
-  isParserError, withoutSqlEcho, stripOomSolutions,
+  isParserError, withoutSqlEcho, stripOomSolutions, sqliteSaysMissingName, isSqliteSyntaxError,
 } from './native-error.js'
 
 /**
@@ -281,6 +281,16 @@ function missingNameFailure(
   if (byTableName) return tableNotFound(byTableName[1], msg, tables, loc)
   const byColumn = matchMissingName(msg, [COLUMN_NAMED_RE, COLUMN_NAME_RE])
   if (byColumn) return columnNotFound(byColumn[1], msg, tables, loc)
+  // SQLite（C2-read）：`no such table: X` / `no such column: X`，判据自带开头锚定
+  //（`native-error.ts` 的 `sqliteSaysMissingName`）。`main.` 限定名去掉后再算候选，
+  // 消息里保留原文（用户写的就是它）。
+  const sqlite = sqliteSaysMissingName(msg)
+  if (sqlite !== null) {
+    const bare = sqlite.name.startsWith('main.') ? sqlite.name.slice('main.'.length) : sqlite.name
+    return sqlite.kind === 'table'
+      ? tableNotFound(bare, msg, tables, loc)
+      : columnNotFound(bare, msg, tables, loc)
+  }
   return null
 }
 
@@ -318,6 +328,10 @@ export function classifyDuckDbError(e: unknown, tables: readonly TableDef[], loc
         if (refined) {
           f.message = refined.message
           f.hint = refined.hint
+        } else if (isParserError(causeMsg) || isSqliteSyntaxError(causeMsg)) {
+          // cause 是原生语法错时把包装语从「SQL 无法执行」纠正为「SQL 语法错误」——
+          // 与未包装分支同一措辞（两条路径对同一成因说法一致）。DuckDB 与 SQLite 共用。
+          f.message = `SQL 语法错误：${causeMsg}`
         }
       }
       // R11：sandbox 的执行期 catch 把 OOM 包成 internal 且（修复后）挂 cause ——
@@ -352,6 +366,16 @@ export function classifyDuckDbError(e: unknown, tables: readonly TableDef[], loc
   // 判据走唯一实现点（锚开头 + 剥回显）：子串判会被列值里那句 `Parser Error` 伪造，
   // 把类型转换错误说成语法错（修法完全不同：改数据 vs 改 SQL）。
   if (isParserError(msg)) {
+    return {
+      kind: 'usage', code: 'query_error', retryable: false,
+      message: `SQL 语法错误：${msg}`,
+    }
+  }
+
+  // ④b SQLite 语法错（C2-read）：`near "…": syntax error` / `incomplete input`。
+  // 判据锚在报文开头（`native-error.ts` 的 `isSqliteSyntaxError`）——SQLite 的
+  // `near` 片段是用户自己的 SQL 文本，保留但由唯一出口 `sanitizeMessage` 净化。
+  if (isSqliteSyntaxError(msg)) {
     return {
       kind: 'usage', code: 'query_error', retryable: false,
       message: `SQL 语法错误：${msg}`,

@@ -1,10 +1,10 @@
 // src/store/capabilities.ts —— 后端能力闸门（C2-core D8，**唯一实现点**）。
 //
-// 读路径命令（query / db / stats / resolve，以及 ticket 族的名字解析）依赖 DuckDB 的
-// 只读查询沙箱（`query/sandbox.ts`），该沙箱在 C2-core 里**没有** SQLite 实现
-// （C2-read 段）。能力缺口必须在**触库之前**说清楚：不闸住的话，`--backend sqlite`
-// 会走到「按 DuckDB 打开一个 SQLite 文件」，产出底层报文或假能力 —— 两条都违反
-// 契约诚实性。
+// 读路径命令（query / db / stats / resolve，以及 ticket 族的名字解析）依赖只读查询
+// 沙箱。C2-read 交付后 duckdb 与 sqlite 都有实现（`query/sandbox.ts` 分派到
+// `query/sandbox-sqlite.ts`）；仍留在闭集外的后端（未来 C2-pg/mysql）必须在**触库之前**
+// 说清楚：不闸住的话，`--backend postgres` 会走到「按 DuckDB 打开一个 PG 连接串」，
+// 产出底层报文或假能力 —— 两条都违反契约诚实性。
 //
 // ⚠️ 为什么挂在 `openGuardedSession`：它是读路径的**唯一收口**（query/db/stats/
 // resolve/ticket 全经它打开会话）。闸门放在那里，新增读路径时不重走这个函数就不可能读库；
@@ -16,8 +16,8 @@ import type { BackendName, StoreConfig } from './types.js'
 
 export type ReadPathPurpose = 'query' | 'db' | 'stats' | 'resolve' | 'ticket-name-resolution'
 
-/** 有只读沙箱实现的后端。C2-read 交付后在这里加入 'sqlite'。 */
-export const READ_SANDBOX_BACKENDS: ReadonlySet<BackendName> = new Set<BackendName>(['duckdb'])
+/** 有只读沙箱实现的后端（C2-read 起包含 sqlite）。 */
+export const READ_SANDBOX_BACKENDS: ReadonlySet<BackendName> = new Set<BackendName>(['duckdb', 'sqlite'])
 
 const PURPOSE_LABEL: Record<ReadPathPurpose, string> = {
   query: 'qiyu query（只读查询沙箱）',
@@ -34,15 +34,15 @@ const PURPOSE_LABEL: Record<ReadPathPurpose, string> = {
 export function assertReadPathBackend(cfg: StoreConfig, purpose: ReadPathPurpose): void {
   if (READ_SANDBOX_BACKENDS.has(cfg.backend)) return
   const err = new Error(
-    `${PURPOSE_LABEL[purpose]} 目前只支持 duckdb 后端，不支持 ${cfg.backend}：`
-    + '该命令的只读查询沙箱只有 DuckDB 实现（C2-read 未交付）。')
+    `${PURPOSE_LABEL[purpose]} 目前只支持 duckdb / sqlite 后端，不支持 ${cfg.backend}：`
+    + '该后端没有只读查询沙箱实现（C2-pg / C2-mysql 未交付）。')
   ;(err as { kind?: string }).kind = 'usage'
   // ⚠️ 只改 `--backend` 不够（CodeRabbit 2026-12-02）：本次很可能还带着 `--db xxx.sqlite`，
   // 换后端不换路径会让 DuckDB 去打开那个 SQLite 文件。出路必须同时点名**库路径**。
   const alt = purpose === 'ticket-name-resolution'
     ? '，或把名字参数换成数字 id（数字 id 直接使用、不查本地库）'
     : '，或改用支持该后端的 store / sync 命令'
-  ;(err as { hint?: string }).hint = '改用 --backend duckdb 并把 --db 指向 DuckDB 库路径'
+  ;(err as { hint?: string }).hint = '改用 --backend duckdb 或 --backend sqlite，并把 --db 指向对应格式的库路径'
     + `（不能用本次的 ${cfg.backend} 文件）；不给 --db 时按配置解析存储路径${alt}`
   throw err
 }

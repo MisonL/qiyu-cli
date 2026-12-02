@@ -543,8 +543,10 @@ Agent 拿到的是 405/404 或 302+HTML，这正是触发"漫长的自我调试"
 > `store init/status` 与 `sync` 全族在 SQLite 上工作，跨引擎一致性由
 > `tests/store/backend-parity.test.ts` 钉住；**未引入 Kysely**（`Store` 契约是原生 SQL
 > + 位置参数，查询构造器无消费点；PG/MySQL 段重新评估）。**读路径**（`query` / `db` /
-> `stats` / `resolve` 与 ticket 名字解析）的只读沙箱**仍只有 DuckDB 实现**：SQLite 后端上
-> 由 `src/store/capabilities.ts` 的闸门在触库前明确拒绝（C2-read 未交付）。
+> `stats` / `resolve` 与 ticket 名字解析）的只读沙箱在 C2-read（2026-12-02）交付了
+> SQLite 等效实现（`src/query/sandbox-sqlite.ts`：查询在独立子进程执行、只读打开 +
+> `query_only` 加固 + 语句关键字白名单、超时以 `SIGKILL` 终止子进程）——能力闸门只继续
+> 挡住未交付的后端（C2-pg/mysql）。
 > **PG / MySQL 尚未启动**（C2-pg / C2-mysql 两段独立 spec）。
 
 > 一旦纳入会话明细，数据量就变成**行级**（数百万行），这正是 DuckDB 的 OLAP 优势所在。
@@ -1140,7 +1142,10 @@ qiyu sync uninstall
 ## 8. 查询接口与沙箱
 
 > **E 阶段：✅ 已交付（2026-10-17）** —— 落点在 `src/query/`（三层只读沙箱、默认脱敏、错误分派、
-> 表查询构造、指标目录）与 `src/commands/{db,query,stats}.ts`。本节的三层沙箱、脱敏默认开启、
+> 表查询构造、指标目录）与 `src/commands/{db,query,stats}.ts`。
+> **C2-read（2026-12-02）**：SQLite 的等效沙箱与方言层落地（`src/query/sandbox-sqlite.ts`、
+> `sqlite-read-child.mjs`、`src/query/dialect.ts`、`src/store/catalog.ts` 的读路径选择器），
+> 本节的三层防护与语义化在 sqlite 上同样成立，差异见 C2-read spec。本节的三层沙箱、脱敏默认开启、
 > `-1` 哨兵呈现均按下述设计实现；实现期的两处修正记录在
 > `docs/superpowers/specs/2026-10-17-查询接口与沙箱-design.md`：①`EXPLAIN ANALYZE` 会真正执行
 > 内层语句，沙箱额外拒绝带 ANALYZE 的 EXPLAIN；②DuckDB 行注释在 `\r` 也终止、块注释可嵌套，
