@@ -21,7 +21,7 @@ import { resolveStoreConfig, currentStoreEnv } from '../store/config.js'
 import { openSandbox, withTimeoutHint } from '../query/sandbox.js'
 import { assertReadPathBackend, type ReadPathPurpose } from '../store/capabilities.js'
 import type { SandboxSession } from '../query/sandbox.js'
-import { timeShapeClauses } from '../query/time-shape.js'
+import { buildDirtyCountQuery, buildRangeQuery } from '../query/table-query.js'
 import {
   SCHEMA_VERSION_COLUMNS_SQL, statGuard, schemaVersionMissing, storeTablesWarnings,
   OBJECT_KINDS_SQL, nonBaseTables, nonBaseTablesWarning, sameObjectName, catalogRows,
@@ -99,25 +99,6 @@ function piiColumnsOf(t: TableDef): string[] {
   return t.columns.filter((c) => c.sensitive === true).map((c) => c.name)
 }
 
-/**
- * 时间列的**约定形态**（可注入 SQL 片段，`timeRangeOf` 与 `dirtyTimeValues` 共用同一份
- * ——两处口径一旦分叉，就会出现「算极值时排除、计数时不排除」这种自相矛盾的状态）。
- *
- * 实现与 `query/table-query.ts` 共用 `query/time-shape.ts` 的同一函数 —— 口径由构造保证，
- * 不再靠「逐字一致」的注释与字符串相等测试（同一条 README 承诺：「脏值不进 time_range」；
- * 两处分叉的话，同一条脏库会在 `db tables` 被排除、在 `query --table` 被当成覆盖范围）。
- * 具体判据与实测约束（F3/F5/gap 2）见该模块头注释。
- *
- * 两端都锚定（CodeRabbit 终审 minor）：只锚开头会放过 `'2026-10-12garbage'`（它字典序上
- * `g` > `T`，反而赢下 MAX）与只有日期的 `'2026-10-13'`（`msToShanghaiIso` 按 UTC 解析，
- * 输出偏 8 小时）。形态与写路径逐字对应：
- *   · iso-day：`shanghaiDayIso` → `YYYY-MM-DDT16:00:00.000Z`（上海日零点的 UTC 形态）；
- *   · iso-instant：`new Date(ms).toISOString()` → `YYYY-MM-DDTHH:MM:SS.mmmZ`。
- * 兼容旧值：允许省略毫秒（`.000` 之外的零毫秒形态在库里也存在）。
- */
-function shapeSqlOf(kind: TimeColumnKind, col: string): string[] {
-  return timeShapeClauses(kind, col)
-}
 
 /**
  * 单表时间范围（spec §8.1 / §四）。
@@ -136,22 +117,12 @@ async function timeRangeOf(
 ): Promise<{ min: string; max: string } | null> {
   const tc = t.timeColumn
   if (tc === undefined) return null
-  const col = `"${tc.name}"`
   // 形态判据只用于 MIN/MAX 的候选集，不改变列本身的语义（值仍是原样输出的）。
-  // ⚠️ 用 `regexp_matches`，**不要**用 `~` 运算符：实测（DuckDB 1.5.6-r.1）`~` 对
-  // `'2026-10-13T…' ~ '^2026'` 也返回 false —— 它不是正则匹配，会把所有行都滤掉。
-  const shape = shapeSqlOf(tc.kind, col)
-  // ⚠️ **三种形态一律按解析后的时刻取极值**（正确性审查 F1/F2）：iso-day 的无毫秒形态
-  // `…T16:00:00Z` 在字典序上大于同刻的 `…T16:00:00.000Z`，iso-instant 的 `+08:00` 写法
-  // 与 `Z` 写法字典序与时间序相反 —— `MIN/MAX(原始串)` 都会取错那一端。
-  // `arg_min/arg_max(col, 时刻)` 按时刻排序、**返回原始字符串**（`msToShanghaiIso` 能
-  // 解析全部写法）。epoch-ms 用 BIGINT 极值。
-  const agg = tc.kind === 'epoch-ms'
-    ? `MIN(TRY_CAST(${col} AS BIGINT)) AS mn, MAX(TRY_CAST(${col} AS BIGINT)) AS mx`
-    : `arg_min(${col}, TRY_CAST(${col} AS TIMESTAMPTZ)) AS mn, `
-      + `arg_max(${col}, TRY_CAST(${col} AS TIMESTAMPTZ)) AS mx`
-  const where = ` WHERE ${shape.join(' AND ')}`
-  const r = await session.run(`SELECT ${agg} FROM "${t.name}"${where}`)
+  // SQL 由 `query/table-query.ts` 的方言层构造（DuckDB arg_min/arg_max；SQLite
+  // 标量子查询）—— 与 `query --table` 的覆盖统计共用同一份「按时刻取极值」判据。
+  const q = buildRangeQuery(t, session.backend)
+  if (q === null) return null
+  const r = await session.run(q.sql)
   const row = r.rows[0] ?? {}
   if (row.mn === null || row.mn === undefined || row.mx === null || row.mx === undefined) return null
   return {
@@ -170,15 +141,12 @@ async function dirtyTimeValues(
 ): Promise<number> {
   const tc = t.timeColumn
   if (tc === undefined) return 0
-  const col = `"${tc.name}"`
-  const shape = shapeSqlOf(tc.kind, col)
-  // 脏值 = 非空且不满足全部形态条件。
-  // ⚠️ 必须 COALESCE（CodeRabbit 复审 minor，实测）：epoch-ms 的非数字值让 `TRY_CAST`
-  // 为 NULL，`NOT (NULL AND NULL)` 仍是 NULL → WHERE 把该行静默丢掉，脏值计数为 0、
-  // 警告也不出现。COALESCE(…, false) 把「无法判定」归为「不符合」。
-  const bad = `NOT COALESCE((${shape.join(' AND ')}), false)`
-  const r = await session.run(
-    `SELECT COUNT(*) AS n FROM "${t.name}" WHERE ${col} IS NOT NULL AND ${bad}`)
+  // 判据与 `query --table` 的脏值统计同一实现（buildDirtyCountQuery → 方言层）。
+  // ⚠️ COALESCE 的必要性见 `query/table-query.ts` 的 buildDirtyCountQuery 注释
+  // （epoch-ms 脏值让判据为 NULL，NOT(NULL) 仍是 NULL，不加 COALESCE 会静默漏计）。
+  const q = buildDirtyCountQuery(t, session.backend)
+  if (q === null) return 0
+  const r = await session.run(q.sql, { params: q.params })
   return Number((r.rows[0] ?? {}).n)
 }
 

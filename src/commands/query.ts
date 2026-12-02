@@ -630,7 +630,7 @@ async function runTableQuery(session: SandboxSession, input: TableRunInput): Pro
   // 超时预算与主查询同一口径（--timeout 0 = 不限时）。
   let tableMin: number | null | undefined
   if (tc !== undefined && input.since === undefined && input.until !== undefined) {
-    const minRow = (await session.run(buildMinQuery(table).sql, { timeoutMs: input.timeoutMs }))
+    const minRow = (await session.run(buildMinQuery(table, session.backend).sql, { timeoutMs: input.timeoutMs }))
       .rows[0] ?? {}
     tableMin = toEpochMs(minRow.mn, tc.kind)
   }
@@ -638,7 +638,7 @@ async function runTableQuery(session: SandboxSession, input: TableRunInput): Pro
   let plan: BuiltTableQuery
   try {
     plan = buildTableQuery({
-      table, since: input.since, until: input.until, tableMin,
+      table, backend: session.backend, since: input.since, until: input.until, tableMin,
       groupBy: input.groupBy, now: input.now,
     })
   } catch (e) {
@@ -657,7 +657,7 @@ async function runTableQuery(session: SandboxSession, input: TableRunInput): Pro
   let coveredDays: number | null = null
   if (tc !== undefined) {
     const cov = buildCoverageQuery({
-      table, since: input.since, until: input.until, tableMin, now: input.now,
+      table, backend: session.backend, since: input.since, until: input.until, tableMin, now: input.now,
     })
     const row = (await session.run(cov.sql, { params: cov.params, timeoutMs: input.timeoutMs }))
       .rows[0] ?? {}
@@ -676,7 +676,7 @@ async function runTableQuery(session: SandboxSession, input: TableRunInput): Pro
   // 没有时间过滤时不报（脏值行照常返回，没有被丢弃）。
   if (tc !== undefined) {
     const dirtyQuery = buildDirtyTimeQuery({
-      table, since: input.since, until: input.until, tableMin, now: input.now,
+      table, backend: session.backend, since: input.since, until: input.until, tableMin, now: input.now,
     })
     if (dirtyQuery !== null) {
       // ⚠️ 这是**诊断性**计数（全表扫描），不得成为本次查询成功的前置条件（Codex 2026-11-05
@@ -764,7 +764,7 @@ async function runTableQuery(session: SandboxSession, input: TableRunInput): Pro
     if (hi < plan.resolvedRange[0]) {
       daysInWindow = 0
     } else if (hi < plan.resolvedRange[1]) {
-      const clamped = buildCoverageQuery({ ...input, until: hi })
+      const clamped = buildCoverageQuery({ ...input, backend: session.backend, until: hi })
       const row = (await session.run(clamped.sql, {
         params: clamped.params, timeoutMs: input.timeoutMs,
       })).rows[0] ?? {}

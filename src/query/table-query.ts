@@ -18,10 +18,11 @@
 // 上海日零点。这是刻意的 —— Agent 要据此知道过滤实际覆盖了哪个自然日（`--since 9/15 12:00`
 // 实际从 9/15 00:00 起算；`--until 9/20` 实际覆盖到 9/20 全天）。契约 C。
 import { shanghaiDayIso, shanghaiDayStart, shanghaiIso } from '../core/time.js'
-import { timeShapeClauses } from './time-shape.js'
+import { dialectFor, type QueryDialect } from './dialect.js'
 import { suggestNames } from './errors.js'
 import { describeArgs, querySqlCommand, SQL_ARG_REPLACE_NOTE } from '../output.js'
 import type { StoreLocation } from '../output.js'
+import type { BackendName } from '../store/types.js'
 import type { TableDef, TimeColumnKind } from '../store/schema.js'
 
 /** 时间列定义（`TableDef.timeColumn` 的非空形态）。 */
@@ -40,6 +41,8 @@ export class TableQueryUsageError extends Error {
 
 export interface TableQueryInput {
   table: TableDef
+  /** 会话后端（方言选择；调用点传 `opened.session.backend`）。 */
+  backend: BackendName
   /** `--since` 归一后的下界（epoch 毫秒）；undefined = 不加下界谓词。 */
   since?: number
   /** `--until` 归一后的上界（epoch 毫秒）；undefined 且给了 since → 上界取 now（契约 B）。 */
@@ -74,46 +77,22 @@ function quote(name: string): string {
 }
 
 /**
- * 时间列的比较表达式。
- *
- * ⚠️ **一律按解析后的时刻比较，不按原始字符串**（正确性审查 F1/F2/F3，2026-10-20 实测）：
+ * 时间列的比较/排序表达式：一律按**解析后的时刻**比较，不按原始字符串
+ * （正确性审查 F1/F2/F3，2026-10-20 实测）。
  *   · iso-day 无毫秒形态 `'…T16:00:00Z'` 在字典序上**大于** `'…T16:00:00.000Z'`，
  *     `<= 上界` 会把它漏掉 → `db describe` 说有数据、`query` 说 0 行；
  *   · iso-instant 的 `+08:00` 写法与 `Z` 写法字典序与时间序相反 → 错排/错纳/错漏；
- *   · epoch-ms 必须先 TRY_CAST，字符串比较毫秒数会按字典序得出错误结果。
- * `TRY_CAST(... AS TIMESTAMPTZ)` 对非时间值返回 NULL（被谓词排除），与形态谓词同向。
+ *   · epoch-ms 必须先数值解析，字符串比较毫秒数会按字典序得出错误结果。
+ * 具体表达式由方言层决定（DuckDB TRY_CAST / SQLite julianday、qiyu_try_int）。
  */
-function timeExprOf(tc: TimeColumn): string {
-  return tc.kind === 'epoch-ms'
-    ? `TRY_CAST(${quote(tc.name)} AS BIGINT)`
-    : `TRY_CAST(${quote(tc.name)} AS TIMESTAMPTZ)`
-}
-
-/**
- * 极值聚合：**按时刻排序、返回原始字符串**（与 `commands/db.ts` 的 `timeRangeOf` 同口径）。
- *
- * 不能直接 `MIN(col)` —— 那按字典序选，遇到混合偏移/无毫秒形态会取错（见 `timeExprOf`）。
- * 也不能直接 `MIN(TRY_CAST(... AS TIMESTAMPTZ))` —— 那会把返回值变成 TIMESTAMPTZ 文本
- * （`2026-10-14 00:00:00+08`），改变 `data_coverage` 的输出形态。
- * `arg_min(col, 时刻键)` 两者兼得：按时刻排序、返回列内原值。
- * 键为 NULL 的行（非时间值）不参与，与形态谓词同向。
- */
-function aggExprOf(tc: TimeColumn): { mn: string; mx: string } {
-  if (tc.kind === 'epoch-ms') {
-    return {
-      mn: `MIN(TRY_CAST(${quote(tc.name)} AS BIGINT))`,
-      mx: `MAX(TRY_CAST(${quote(tc.name)} AS BIGINT))`,
-    }
-  }
-  const col = quote(tc.name)
-  const key = `TRY_CAST(${col} AS TIMESTAMPTZ)`
-  return { mn: `arg_min(${col}, ${key})`, mx: `arg_max(${col}, ${key})` }
+function timeExprOf(tc: TimeColumn, dialect: QueryDialect): string {
+  return dialect.timeKey(quote(tc.name), tc.kind)
 }
 
 /**
  * 时间列的**可用值谓词**（脏值不进 MIN/MAX、不进覆盖统计、不进主查询的时间过滤）。
  *
- * 实现与 `commands/db.ts` 共用 `query/time-shape.ts` 的同一函数 —— 口径由构造保证，
+ * 判据由 `query/dialect.ts`（唯一事实源）按后端给出 —— 口径由构造保证，
  * 不再靠「逐字一致」的注释与字符串相等测试（同一条 README 承诺：「脏值不进 time_range」；
  * 两处分叉的话，同一条脏库会在 `db tables` 被排除、在 `query --table` 被当成覆盖范围）。
  * 具体判据与实测约束（F3/F5/gap 2）见该模块头注释。
@@ -121,8 +100,8 @@ function aggExprOf(tc: TimeColumn): { mn: string; mx: string } {
  * ⚠️ 主查询的时间谓词也需要它（正确性审查 F8）：否则 `'2026-10-15garbage'` 会出现在
  * rows / group-by 计数里，而 `data_coverage` 把它排除，同一响应内自相矛盾。
  */
-function shapeClause(tc: TimeColumn): string[] {
-  return timeShapeClauses(tc.kind, quote(tc.name))
+function shapeClause(tc: TimeColumn, dialect: QueryDialect): string[] {
+  return dialect.shapePredicates(tc.kind, quote(tc.name))
 }
 
 /**
@@ -133,9 +112,9 @@ export function effectiveBound(kind: TimeColumnKind, ms: number): number {
   return kind === 'iso-day' ? shanghaiDayStart(ms) : ms
 }
 
-/** 时间谓词的参数占位符：ISO 列必须显式 cast，否则 VARCHAR 与 TIMESTAMPTZ 的比较会退化。 */
-function boundPlaceholder(kind: TimeColumnKind): string {
-  return kind === 'epoch-ms' ? '?' : 'TRY_CAST(? AS TIMESTAMPTZ)'
+/** 时间谓词的参数占位符：ISO 列必须显式解析，否则字符串与时刻的比较会退化（方言决定）。 */
+function boundPlaceholder(kind: TimeColumnKind, dialect: QueryDialect): string {
+  return kind === 'epoch-ms' ? '?' : dialect.instantParam('?')
 }
 
 /** 时间谓词的参数值（契约 A）：iso-day → 上海日零点 ISO；iso-instant → ISO；epoch-ms → number。 */
@@ -199,6 +178,7 @@ interface TimeFilter {
  */
 function buildTimeFilter(input: TableQueryInput): TimeFilter {
   const { table, since, until } = input
+  const dialect = dialectFor(input.backend)
   const tc = table.timeColumn
   const empty: TimeFilter = { clauses: [], params: [], resolvedRange: null, warnings: [], timeFiltered: false }
   if (tc === undefined) {
@@ -257,16 +237,16 @@ function buildTimeFilter(input: TableQueryInput): TimeFilter {
     }
   }
 
-  const expr = timeExprOf(tc)
+  const expr = timeExprOf(tc, dialect)
   // 形态+可解析谓词与时间谓词同一 WHERE（正确性审查 F8）：否则脏值会出现在 rows 里，
   // 而 data_coverage 把它们排除 —— 同一响应的两个字段互相矛盾。
-  if (lower !== undefined || upper !== undefined) clauses.push(...shapeClause(tc))
+  if (lower !== undefined || upper !== undefined) clauses.push(...shapeClause(tc, dialect))
   if (lower !== undefined) {
-    clauses.push(`${expr} >= ${boundPlaceholder(tc.kind)}`)
+    clauses.push(`${expr} >= ${boundPlaceholder(tc.kind, dialect)}`)
     params.push(boundParam(tc.kind, lower))
   }
   if (upper !== undefined) {
-    clauses.push(`${expr} <= ${boundPlaceholder(tc.kind)}`)
+    clauses.push(`${expr} <= ${boundPlaceholder(tc.kind, dialect)}`)
     params.push(boundParam(tc.kind, upper))
   }
   return { clauses, params, resolvedRange, warnings, timeFiltered: true }
@@ -293,8 +273,9 @@ export function buildDirtyTimeQuery(input: TableQueryInput): { sql: string; para
   const tc = table.timeColumn
   if (tc === undefined) return null
   if (!buildTimeFilter(input).timeFiltered) return null
+  const dialect = dialectFor(input.backend)
   const col = quote(tc.name)
-  const bad = `NOT COALESCE((${shapeClause(tc).join(' AND ')}), false)`
+  const bad = `NOT COALESCE((${shapeClause(tc, dialect).join(' AND ')}), false)`
   return {
     sql: `SELECT COUNT(*) AS n FROM ${quote(table.name)} WHERE ${col} IS NOT NULL AND ${bad}`,
     params: [],
@@ -326,7 +307,7 @@ export function buildTableQuery(input: TableQueryInput): BuiltTableQuery {
   } else {
     select = '*'
     const orderBy: string[] = []
-    if (tc !== undefined) orderBy.push(`${timeExprOf(tc)} DESC`)
+    if (tc !== undefined) orderBy.push(`${timeExprOf(tc, dialectFor(input.backend))} DESC`)
     // tiebreaker：主键 ASC（时间列已在前面排过的不再重复）。
     const pk = table.primaryKey
       .filter((k) => tc === undefined || k !== tc.name)
@@ -355,34 +336,54 @@ export function buildCoverageQuery(input: TableQueryInput): { sql: string; param
     throw new TableQueryUsageError(`表 ${table.name} 没有时间列，无法计算 data_coverage`)
   }
   const filter = buildTimeFilter(input)
+  const dialect = dialectFor(input.backend)
   // 形态谓词与时间谓词同一 WHERE：buildTimeFilter 在有任一端时已并入 shapeClause；
   // 两端都缺省时（全表覆盖统计）才需要在这里单独补上，避免重复拼接。
-  const clauses = filter.clauses.length > 0 ? [...filter.clauses] : [...shapeClause(tc)]
+  const clauses = filter.clauses.length > 0 ? [...filter.clauses] : [...shapeClause(tc, dialect)]
   const where = clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : ''
-  const agg = aggExprOf(tc)
-  // ⚠️ 自然日数必须按**自然日**去重，不能 COUNT(DISTINCT 原字符串)（正确性审查 F6）：
-  // 同一上海日可能有两种写法（`…16:00:00.000Z` 与 `…16:00:00Z`），按字符串数会把
-  // 一天算成两天，恰好补齐内部缺口、让真缺口零警告。
-  const days = tc.kind === 'iso-day'
-    ? `, COUNT(DISTINCT timezone('Asia/Shanghai', ${timeExprOf(tc)})::DATE) AS days`
-    : ', NULL AS days'
   return {
-    sql: `SELECT ${agg.mn} AS mn, ${agg.mx} AS mx${days} FROM ${quote(table.name)}${where}`,
+    sql: dialect.coverageSql(quote(table.name), quote(tc.name), tc.kind, where),
     params: filter.params,
   }
 }
 
 /** 表时间列的下界查询（只给 `--until` 时解析缺省下界，契约 B）。只带形态谓词。 */
-export function buildMinQuery(table: TableDef): { sql: string } {
+export function buildMinQuery(table: TableDef, backend: BackendName): { sql: string } {
   const tc = table.timeColumn
   if (tc === undefined) {
     throw new TableQueryUsageError(`表 ${table.name} 没有时间列，无法查询下界`)
   }
+  const dialect = dialectFor(backend)
   // ⚠️ 必须过滤形态（CodeRabbit 终审 minor）：空串在字典序上小于一切 ISO，
   // `MIN` 会返回它 → 命令层判成「该列无可用值」而丢掉缺省下界，尽管表里有合法行。
   // ⚠️ 极值必须按**时刻**取（正确性审查 F2）：`MIN(原始字符串)` 在混合偏移写法下会
-  // 选到字典序最小、而不是时刻最早的那一行。`aggExprOf` 用 arg_min 返回原始串。
-  const shape = shapeClause(tc)
+  // 选到字典序最小、而不是时刻最早的那一行。方言层用按时刻排序的极值返回原始串。
+  const shape = shapeClause(tc, dialect)
   const where = shape.length > 0 ? ` WHERE ${shape.join(' AND ')}` : ''
-  return { sql: `SELECT ${aggExprOf(tc).mn} AS mn FROM ${quote(table.name)}${where}` }
+  return { sql: dialect.minSql(quote(table.name), quote(tc.name), tc.kind, where) }
+}
+
+/** 单表时间范围（db tables/describe）：形态过滤后的 `{mn,mx}` 单行。 */
+export function buildRangeQuery(table: TableDef, backend: BackendName): { sql: string } | null {
+  const tc = table.timeColumn
+  if (tc === undefined) return null
+  const dialect = dialectFor(backend)
+  const shape = shapeClause(tc, dialect)
+  const where = shape.length > 0 ? ` WHERE ${shape.join(' AND ')}` : ''
+  return { sql: dialect.rangeSql(quote(table.name), quote(tc.name), tc.kind, where) }
+}
+
+/** 脏时间值计数（db tables/describe，无时间过滤）：与 `buildDirtyTimeQuery` 同一判据。 */
+export function buildDirtyCountQuery(
+  table: TableDef, backend: BackendName,
+): { sql: string; params: unknown[] } | null {
+  const tc = table.timeColumn
+  if (tc === undefined) return null
+  const dialect = dialectFor(backend)
+  const col = quote(tc.name)
+  const bad = `NOT COALESCE((${shapeClause(tc, dialect).join(' AND ')}), false)`
+  return {
+    sql: `SELECT COUNT(*) AS n FROM ${quote(table.name)} WHERE ${col} IS NOT NULL AND ${bad}`,
+    params: [],
+  }
 }
