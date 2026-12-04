@@ -7,7 +7,11 @@
 
 ## [0.5.0] - 2026-12-04
 
-C2-pg（PostgreSQL 写后端与只读沙箱）：`--backend postgres` 在写路径（`store init` /
+> 2026-12-04 发布：tag `v0.5.0`（指向 main `15485e1`，签名验证通过）+ npm publish
+> （shasum `3e376442d36145158b3ac30e0cd9661a06b02771`，latest=0.5.0）+ GitHub Release；
+> registry 沙箱安装实测：`--version` = 0.5.0（契约 7）、`skill check` 退出 0（0 violations）、
+> `store init --backend postgres` 建出 25 张表、`store status` schema_version=10、`db tables`
+> 25 张表，输出中的连接串密码均已脱敏。C2-pg（PostgreSQL 写后端与只读沙箱）：`--backend postgres` 在写路径（`store init` /
 `store status` / `sync` 全族）与读路径（`query` / `db` / `stats` / `resolve` 与 ticket 名字解析）
 上工作，读命令输出与 duckdb 后端逐字段一致（三方 parity 钉住）。
 
