@@ -26,10 +26,10 @@
   `stats` / `resolve` 经 `openGuardedSession` 得到的 `store init` 恢复命令曾丢失显式
   后端（schemaVersion 与 statGuard 两条出口），照 hint 执行会落到配置默认后端。
 - **`'<连接串>'` 占位符统一附替换契约**（独立评审 P2）：错误 hint 与成功输出的诊断
-  文本（`meta.warnings` 数组与 `meta.warning` 单数键，含 `resolve` 的 not_found）
-  都在输出出口（`fail()` / `ok()`）统一追加「整段替换」说明，Agent 不会把占位符当
-  真实参数执行；与 `'<SQL>'` 占位符同一先例，单点实现不依赖调用点。
-  判断「URI 但后端不是 postgres」时先 trim，前导空白不再绕过守卫。
+  文本（`meta.warnings` / `meta.warning` / `meta.mask_warnings`，含 `resolve` 的
+  not_found 与 `query` 的脱敏诊断）以及 `sync verify` 的 `drift.detail`，都统一追加
+  「整段替换」说明，Agent 不会把占位符当真实参数执行；与 `'<SQL>'` 占位符同一先例，
+  单点实现不依赖调用点。判断「URI 但后端不是 postgres」时先 trim，前导空白不再绕过守卫。
 - **前置阶段占位符口径对齐**：`storeLocationFromFlags` 只脱敏、不写 `dbArg`，诊断 hint
   会给出带 `***` 假密码的不可执行命令；现与 `storeLocationOf` 同为 `<连接串>` 占位符。
 - `db tables` 的库漂移 hint 改用 `dbArg`（潜伏的 `***` 假密码出口，评审 P3）。

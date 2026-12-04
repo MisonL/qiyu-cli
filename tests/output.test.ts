@@ -85,6 +85,29 @@ describe('成功输出', () => {
       expect(JSON.parse(out).data, String(v)).toBe(v)
     }
   })
+
+  it('三个诊断载体（warnings / warning / mask_warnings）里的 <连接串> 都附替换契约，且不触碰 data', () => {
+    // 2026-12-04 终审 P2：载体有三个键，只处理 warnings 会让 resolve 的 not_found
+    // （单数）与 query 的脱敏诊断（mask_warnings）漏掉契约。
+    const NOTE = '真实的 PostgreSQL 连接串'
+    const cmd = "qiyu db tables --db '<连接串>'"
+    ok({ rows: [{ hint: cmd }] }, {
+      warnings: [cmd],
+      warning: "qiyu sync run --db '<连接串>'",
+      mask_warnings: ["qiyu db describe sessions --db '<连接串>'"],
+    })
+    const parsed = JSON.parse(out)
+    expect(parsed.meta.warnings[0]).toContain(NOTE)
+    expect(parsed.meta.warning).toContain(NOTE)
+    expect(parsed.meta.mask_warnings[0]).toContain(NOTE)
+    // data 是库内容：同样的字面量出现在 rows 里也绝不能改写
+    expect(parsed.data.rows[0].hint).toBe(cmd)
+    // 幂等：再走一遍 fail() 不会双追加
+    out = ''
+    fail({ code: 'usage', kind: 'usage', retryable: false, message: 'x', hint: cmd })
+    const once = (JSON.parse(out) as { error: { hint: string } }).error.hint
+    expect(once.split(NOTE).length - 1, '契约说明只出现一次').toBe(1)
+  })
 })
 
 describe('失败输出', () => {

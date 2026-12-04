@@ -42,6 +42,7 @@ import { resolveCredentialsUsingFile, currentCredentialEnv } from './credentials
 import {
   ok, fail, usageFail, failFromTagged, setPretty, describeArgs,
   syncRunCommand, storeInitCommand, storeLocationOf, dbTablesCommand,
+  withDbArgContract,
 } from '../output.js'
 import type { ErrorInput } from '../output.js'
 import { runSyncRun, SYNC_RUN_USAGE, msToShanghaiIso, RUN_FLAGS } from './sync-run.js'
@@ -440,29 +441,31 @@ async function syncVerify(argv: string[]): Promise<number> {
       if (isNonBase) {
         drift.push({
           kind: 'not_base_table',
-          detail: `本地 ${t.table} 不是基表（view 等），未做行数核对 —— 执行它的主体会读到`
+          detail: withDbArgContract(`本地 ${t.table} 不是基表（view 等），未做行数核对 —— 执行它的主体会读到`
             + '错误数据或直接失败，所以「无法核对」不等于一致。用 `' + dbTablesCommand(loc)
             + '` 确认该名字实际是什么对象（非基表会在 meta.warnings 点名）；若本 CLI 的表已被'
             + '同名 view 取代：先备份旧库文件，再把 --db 换成新的数据库文件路径跑 '
             + storeInitCommand('<新路径>', resolved.profileFlag, resolved.backendFlag) + ' 建库、'
             + syncRunCommand('<新路径>', resolved.profileFlag, resolved.backendFlag) + ' 重新拉取'
-            + '（把 <新路径> 整段替换成新路径，不要指回出问题的文件）',
+            + '（把 <新路径> 整段替换成新路径，不要指回出问题的文件）'),
         })
       }
       if (st === undefined) {
         drift.push({
           kind: 'not_synced',
-          detail: 'sync_state 无该任务记录（从未同步）。请先运行：'
-            + syncRunCommand(resolved.path, resolved.profileFlag, resolved.backendFlag),
+          // ⚠️ detail 进的是 data（tasks[].drift[]），ok() 的诊断文本处理不扫 data ——
+          // 这里的动态命令必须显式带上占位符契约（2026-12-04 终审 P3）。
+          detail: withDbArgContract('sync_state 无该任务记录（从未同步）。请先运行：'
+            + syncRunCommand(resolved.path, resolved.profileFlag, resolved.backendFlag)),
         })
       } else if (!stateConsistent) {
         drift.push({
           kind: 'state_pending',
-          detail: `sync_state.range_status=${st.rangeStatus ?? 'null'}（最后一次运行未完成或中断）。`
+          detail: withDbArgContract(`sync_state.range_status=${st.rangeStatus ?? 'null'}（最后一次运行未完成或中断）。`
             + (t.kind === 'windowed'
               ? 'windowed 任务不做上游全量重拉（成本高）：核对方式为本地行数与 sync_state 成功状态一致性——重跑 '
                 + syncRunCommand(resolved.path, resolved.profileFlag, resolved.backendFlag) + ' 补全后再 verify。'
-              : '快照任务将以上游取数核对本地行数。'),
+              : '快照任务将以上游取数核对本地行数。')),
         })
       }
       let expectedFromApi: number | null = null

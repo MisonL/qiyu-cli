@@ -265,12 +265,17 @@ export const DB_ARG_REPLACE_NOTE =
   "`'<连接串>'` 要整段替换成你真实的 PostgreSQL 连接串（含密码，按你的 shell 规则引号化），不要逐字执行"
 
 /**
- * 出口统一补契约（唯一实现点）：hint 含占位符就追加说明。
+ * 诊断文本里的占位符统一补契约（唯一实现点）：hint / 各类 warning 共用。
  *
- * ⚠️ 刻意放在 `fail()` 这一唯一错误出口，而不是逐个 hint 调用点补：调用点有
- * 十余处且会继续新增，逐点补必然漏（本项目「同一规则复制到多处」的老病）。
+ * 载体枚举（按实现逐处核对，新增载体时同步这里）：
+ *   · 错误 `error.hint`（fail()）
+ *   · 成功 `meta.warnings`、`meta.warning`、`meta.mask_warnings`（ok()，仅字符串条目）
+ *   · `sync verify` 的 `data.tasks[].drift[].detail`（sync.ts 三个构造点显式调用）
+ *
+ * ⚠️ 不扫 `data.rows`：那里也可能出现同样的字面量（数据库内容），整份替换会篡改
+ * 查询结果。`fail()` 里对 hint 的调用与 ok()/sync 的调用共用本函数，幂等。
  */
-function withDbArgContract(hint: string): string {
+export function withDbArgContract(hint: string): string {
   if (!hint.includes(DB_ARG_PLACEHOLDER) || hint.includes(DB_ARG_REPLACE_NOTE)) return hint
   return hint + '（' + DB_ARG_REPLACE_NOTE + '）'
 }
@@ -388,9 +393,10 @@ export function ok(data: unknown, meta?: unknown): number {
 /**
  * 成功输出的诊断文本里的占位符同样要带替换契约（2026-12-04 复审 P2）。
  *
- * 载体有两个键，**都要处理**：`meta.warnings`（数组，脏值/非基表等）与
- * `meta.warning`（单数，`resolve` 的 not_found —— 三条恢复命令都在里面）。
- * ⚠️ 只作用于这两个键的**字符串条目**：`rows` 里也可能出现同样的字面量（那是
+ * 载体有三个键，**都要处理**：`meta.warnings`（数组，脏值/非基表等）、
+ * `meta.warning`（单数，`resolve` 的 not_found）、`meta.mask_warnings`（数组，
+ * `query` 的脱敏诊断——`mask.ts` 里拼 dbDescribe/queryTable 恢复命令）。
+ * ⚠️ 只作用于这三个键的**字符串条目**：`rows` 里也可能出现同样的字面量（那是
  * 数据库内容），对整份 data 做文本替换会篡改查询结果。
  */
 function withDbArgWarnings(meta: unknown): unknown {
@@ -398,13 +404,17 @@ function withDbArgWarnings(meta: unknown): unknown {
   const m = meta as Record<string, unknown>
   const single = m['warning']
   const warnings = m['warnings']
-  if (!Array.isArray(warnings) && typeof single !== 'string') return meta
+  const maskWarnings = m['mask_warnings']
+  const anySingle = typeof single === 'string'
+  const anyList = Array.isArray(warnings) || Array.isArray(maskWarnings)
+  if (!anyList && !anySingle) return meta
+  const mapList = (v: unknown): unknown =>
+    Array.isArray(v) ? v.map((w) => (typeof w === 'string' ? withDbArgContract(w) : w)) : v
   return {
     ...m,
-    ...(typeof single === 'string' ? { warning: withDbArgContract(single) } : {}),
-    ...(Array.isArray(warnings)
-      ? { warnings: warnings.map((w) => (typeof w === 'string' ? withDbArgContract(w) : w)) }
-      : {}),
+    ...(anySingle ? { warning: withDbArgContract(single as string) } : {}),
+    ...(Array.isArray(warnings) ? { warnings: mapList(warnings) } : {}),
+    ...(Array.isArray(maskWarnings) ? { mask_warnings: mapList(maskWarnings) } : {}),
   }
 }
 
