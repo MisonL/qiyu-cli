@@ -7,6 +7,15 @@
 
 ## [0.5.1] - 2026-12-04
 
+> 2026-12-04 发布：tag `v0.5.1`（指向 main `02fd550`，签名验证通过）+ npm publish
+> （shasum `29829a03af92e8cf96d36cee0fa18d58d3e025ec`，latest=0.5.1）+ GitHub Release；
+> registry 沙箱安装实测：`--version` = 0.5.1（契约 7）、`skill check` 退出 0（0 violations）、
+> `store init --backend postgres` 建出 25 张表、`store status` schema_version=10、`db tables`
+> 25 张表，输出中的连接串密码均已脱敏；`store init --db <连接串>`（漏带后端）退出 2、
+> 未在任何目录建出目录、输出无口令。验证：Linux（CI 同平台）与 macOS 本机全量四片均
+> 4/4、0 FAIL；typecheck / build / check-pack（264 文件）/ skill check 全过；CodeRabbit 与
+> 独立 reviewer 多轮复审，最终 P0–P3 无发现。
+
 ### 修复
 
 - **URI 漏带 `--backend postgres` 时在解析点拒绝**（独立评审 P1，实测复现）：旧行为把
