@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createDuckDbStore } from '../../src/store/duckdb.js'
 import { createSqliteStore } from '../../src/store/sqlite.js'
+import { createPostgresStore } from '../../src/store/postgres.js'
 import { LATEST_VERSION, TABLES } from '../../src/store/schema.js'
 import type { BackendName, Store } from '../../src/store/types.js'
 
@@ -17,20 +18,52 @@ vi.setConfig({ testTimeout: 60_000 })
 // better-sqlite3 13 要求 Node >=22：CI 的 20.12 job 上整个 parity 跳过（后端在 Node 20
 // 上以依赖错误拒绝，不是假能力；DuckDB 单独的一致性由 duckdb.test.ts 全覆盖）。
 const SQLITE_OK = Number(process.versions.node.split('.')[0]) >= 22
+// PG 臂需要真库：设置 QIYU_TEST_PG_URL（PostgreSQL ≥16，用户需 CREATEDB）后运行；缺失时整臂 skip。
+const PG_URL = process.env['QIYU_TEST_PG_URL']
+const describePg = PG_URL === undefined ? describe.skip : describe
 
 let dirs: string[] = []
+let pgDbs: string[] = []
+let pgN = 0
 const tmp = (): string => {
   const d = mkdtempSync(join(tmpdir(), 'qiyu-parity-'))
   dirs.push(d)
   return d
 }
-afterEach(() => {
+
+const PG_PACKAGE = 'pg'
+async function pgAdmin(sql: string): Promise<void> {
+  const mod = await import(PG_PACKAGE) as { default?: { Client: new (cfg: unknown) => never }; Client?: new (cfg: unknown) => never }
+  const Client = (mod.default as { Client: new (cfg: unknown) => never } | undefined)?.Client ?? mod.Client!
+  const c = new Client({ connectionString: PG_URL }) as unknown as {
+    connect(): Promise<void>; query(sql: string): Promise<unknown>; end(): Promise<void>
+  }
+  await c.connect()
+  try { await (c.query as (s: string) => Promise<unknown>)(sql) } finally { await c.end() }
+}
+
+/** 每个用例一个独立数据库：写者咨询锁按数据库名加锁，schema 级隔离在分片并行时会互相 store_locked。 */
+async function newPgDatabase(): Promise<string> {
+  const db = `qiyu_bp_${process.pid}_${++pgN}`.toLowerCase()
+  await pgAdmin(`CREATE DATABASE ${db}`)
+  pgDbs.push(db)
+  const u = new URL(PG_URL!)
+  u.pathname = '/' + db
+  return u.toString()
+}
+
+afterEach(async () => {
   for (const d of dirs) rmSync(d, { recursive: true, force: true })
   dirs = []
+  while (pgDbs.length > 0) {
+    const db = pgDbs.pop()!
+    try { await pgAdmin(`DROP DATABASE IF EXISTS ${db} WITH (FORCE)`) } catch { /* 清理不掩盖断言 */ }
+  }
 })
 
 const open = async (backend: BackendName, path: string): Promise<Store> => {
   const cfg = { backend, path, readOnlyRetryMs: 30000, batchSize: 1000 }
+  if (backend === 'postgres') return createPostgresStore(cfg, 'rw')
   return backend === 'sqlite' ? createSqliteStore(cfg, 'rw') : createDuckDbStore(cfg, 'rw')
 }
 
@@ -41,9 +74,8 @@ const staffRow = (id: string, username: string, realname: string | null = null) 
   synchronized_at: '2026-12-01T00:00:00.000Z',
 })
 
-/** 两引擎同一剧本：返回可比较的快照。 */
-async function scenario(backend: BackendName): Promise<Record<string, unknown>> {
-  const path = join(tmp(), backend === 'sqlite' ? 'q.db' : 'q.duckdb')
+/** 各引擎同一剧本：返回可比较的快照。 */
+async function scenario(backend: BackendName, path: string): Promise<Record<string, unknown>> {
   const s = await open(backend, path)
   await s.init()
   const tables = await s.tables()
@@ -67,8 +99,8 @@ async function scenario(backend: BackendName): Promise<Record<string, unknown>> 
 
 describe.skipIf(!SQLITE_OK)('跨引擎一致性（DuckDB vs SQLite）', () => {
   it('同一剧本两引擎输出逐项一致', async () => {
-    const duck = await scenario('duckdb')
-    const sqlite = await scenario('sqlite')
+    const duck = await scenario('duckdb', join(tmp(), 'q.duckdb'))
+    const sqlite = await scenario('sqlite', join(tmp(), 'q.db'))
     expect(sqlite.tables).toEqual(duck.tables)
     expect(sqlite.svCount).toBe(duck.svCount)
     expect(sqlite.svCount).toBe(LATEST_VERSION)
@@ -97,5 +129,25 @@ describe.skipIf(!SQLITE_OK)('跨引擎一致性（DuckDB vs SQLite）', () => {
     const ro = await createSqliteStore({ backend: 'sqlite', path, readOnlyRetryMs: 1, batchSize: 1000 }, 'ro')
     expect(await ro.count('schema_version')).toBe(LATEST_VERSION)
     await ro.close()
+  })
+})
+
+describePg('跨引擎一致性（DuckDB vs PostgreSQL）', () => {
+  it('同一剧本两引擎输出逐项一致', async () => {
+    const duck = await scenario('duckdb', join(tmp(), 'q.duckdb'))
+    const pg = await scenario('postgres', await newPgDatabase())
+    expect(pg.tables).toEqual(duck.tables)
+    expect(pg.svCount).toBe(duck.svCount)
+    expect(pg.svCount).toBe(LATEST_VERSION)
+    expect(pg.written).toBe(2) // 3 行收敛成 2 行（id=1 后出现获胜）
+    expect(duck.written).toBe(2)
+    expect(pg.rows).toEqual(duck.rows)
+    expect(pg.rows).toEqual([{ id: '1', username: 'a2' }, { id: '2', username: 'b' }])
+    expect(pg.afterRollback).toBe(2)
+    expect(duck.afterRollback).toBe(2)
+    expect(pg.deleted).toBe(1)
+    expect(duck.deleted).toBe(1)
+    expect(pg.finalCount).toBe(1)
+    expect(duck.finalCount).toBe(1)
   })
 })
