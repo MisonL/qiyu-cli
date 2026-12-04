@@ -12,6 +12,7 @@
 // `===` 为 false（`'区域/华东/售后'.split('/')[1] === '华东'`；成因未定位）。
 // `indexOf` 返回**数字**、算术比较可靠。SQL 侧只做 `"name" = ?` 精确匹配（实测可靠）。
 import { fail } from '../output.js'
+import { displayStorePath } from '../core/pg-uri.js'
 import { missingTableCauses } from '../query/errors.js'
 import type { SandboxSession } from '../query/sandbox.js'
 import { catalogObjectKinds, nonBaseTables, sameObjectName } from './store-precheck.js'
@@ -91,7 +92,7 @@ export async function requireBaseTables(
     if (!kinds.some((r) => sameObjectName(String(r.table_name), table))) {
       return fail({
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
-        message: `数据库中缺表：${table}（${opened.dbPath}）`,
+        message: `数据库中缺表：${table}（${displayStorePath(opened.dbPath)}）`,
         hint: missingTableCauses(opened.dbPath, opened.profileFlag, opened.backendFlag),
       })
     }

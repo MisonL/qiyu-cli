@@ -225,7 +225,12 @@ export function storeLocationFromFlags(
 ): StoreLocation | undefined {
   if (flags.db === undefined && flags.profile === undefined && flags.backend === undefined) return undefined
   const loc: StoreLocation = {}
-  if (flags.db !== undefined) loc.db = redactConnString(flags.db)
+  if (flags.db !== undefined) {
+    const red = redactConnString(flags.db)
+    loc.db = red
+    // 与 storeLocationOf 同口径：含密码连接串在命令里用占位符，不写 *** 假密码。
+    if (red !== flags.db) loc.dbArg = DB_ARG_PLACEHOLDER
+  }
   if (flags.profile !== undefined) loc.profile = flags.profile
   // 显式 --backend 同样回显（Codex 2026-12-02 第二轮）：诊断命令不带它会在「配置默认
   // sqlite、本次显式 duckdb」时解析到错误后端。此阶段配置已解析成功，取值已校验。

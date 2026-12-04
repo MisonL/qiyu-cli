@@ -31,6 +31,7 @@ import { DAY_MS, parseTimeArg, msToShanghaiIso, shanghaiIso, shanghaiDayStart, s
 import { ok, fail, usageFail, failFromTagged, describeArgs, setPretty } from '../output.js'
 import { thrownToExit } from './store.js'
 import { classifyOpenFailure, openFailureHint } from '../store/retry.js'
+import { redactConnString } from '../core/pg-uri.js'
 import { storeNotInitializedHint } from './store-precheck.js'
 import { runFieldNotes } from './sync-notes.js'
 import type { Store } from '../store/types.js'
@@ -449,9 +450,11 @@ export async function runSyncRun(argv: string[]): Promise<number> {
       credentials: creds,
       gate: new RateGate(store, clock),
       clock,
-      // gap detail 的恢复动作要复现本次库选择（裸命令会去操作默认库）
+      // gap detail 的恢复动作要复现本次库选择（裸命令会去操作默认库）。
+      // ⚠️ db 只存脱敏形态：该字段当前只读 profileFlag/backendFlag，但原始连接串
+      // 放进「可能被渲染」的结构是下一次泄露的种子（2026-12-04 自查）。
       storeLocation: {
-        db: resolved.config.path,
+        db: redactConnString(resolved.config.path),
         ...(resolved.profileFlag !== undefined ? { profileFlag: resolved.profileFlag } : {}),
         ...(resolved.backendFlag !== undefined ? { backendFlag: resolved.backendFlag } : {}),
       },

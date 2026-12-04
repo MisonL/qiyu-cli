@@ -622,9 +622,9 @@ async function runTableQuery(session: SandboxSession, input: TableRunInput): Pro
   const warnings: string[] = []
   // 本次存储定位：所有诊断 hint（db describe / query --table / sync status）都要指回它，
   // 否则照 hint 执行会读默认库（#45 边界 ②）。
-  const loc: StoreLocation = input.profileFlag === undefined
-    ? { db: input.dbPath }
-    : { db: input.dbPath, profile: input.profileFlag }
+  // ⚠️ 必须走 storeLocationOf（唯一脱敏/占位符构造点）：手写 `{ db: input.dbPath }`
+  // 会让 PG 连接串的真实密码进入脏值 warning 的 hint（2026-12-04 自查实测）。
+  const loc = storeLocationOf(input.dbPath, input.profileFlag, input.backendFlag)
 
   // 只给 --until：先查该表时间列下界（契约 B）。空表 → 不解析，交给纯函数出 warning。
   // 超时预算与主查询同一口径（--timeout 0 = 不限时）。

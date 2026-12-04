@@ -1,0 +1,102 @@
+// tests/commands/store-postgres.test.ts —— PostgreSQL 下 store/status/stats 的文件面与
+// 凭据卫生回归（未设置 QIYU_TEST_PG_URL 时整组 skip）。
+//
+// 2026-12-04 发布后自查发现并修复：
+//   1. `store init --backend postgres` 仍走文件前置检查，`mkdirSync(dirname(URI))` 会在
+//      当前工作目录建出 `postgres:/<user>:<password>@host:port/` 目录（目录名含明文密码）；
+//   2. `store status` / `stats fields` 的缺表 message 直接拼了原始连接串。
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { it as captureIt, captureSinks } from '../helpers/capture.js'
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { storeCommand } from '../../src/commands/store.js'
+import { statsCommand } from '../../src/commands/stats.js'
+
+vi.setConfig({ testTimeout: 60_000 })
+
+const PG_URL = process.env['QIYU_TEST_PG_URL']
+const describePg = PG_URL === undefined ? describe.skip : describe
+const PG_PACKAGE = 'pg'
+
+let n = 0
+const dbs: string[] = []
+let home = ''
+let out = ''
+let cwd = ''
+
+async function adminQuery(url: string, sql: string): Promise<void> {
+  const mod = await import(PG_PACKAGE) as { default?: { Client: new (cfg: unknown) => never }; Client?: new (cfg: unknown) => never }
+  const Client = (mod.default as { Client: new (cfg: unknown) => never } | undefined)?.Client ?? mod.Client!
+  const c = new Client({ connectionString: url }) as unknown as {
+    connect(): Promise<void>; query(sql: string): Promise<unknown>; end(): Promise<void>
+  }
+  await c.connect()
+  try { await (c.query as (s: string) => Promise<unknown>)(sql) } finally { await c.end() }
+}
+
+async function newDb(): Promise<string> {
+  const db = `qiyu_spg_${process.pid}_${++n}`.toLowerCase()
+  await adminQuery(PG_URL!, `CREATE DATABASE ${db}`)
+  dbs.push(db)
+  const u = new URL(PG_URL!)
+  u.pathname = '/' + db
+  return u.toString()
+}
+
+const passwordOf = (url: string): string => decodeURIComponent(new URL(url).password)
+
+beforeEach(() => {
+  out = ''
+  home = mkdtempSync(join(tmpdir(), 'qiyu-spg-home-'))
+  cwd = mkdtempSync(join(tmpdir(), 'qiyu-spg-cwd-'))
+  process.chdir(cwd)
+  vi.stubEnv('HOME', home); vi.stubEnv('USERPROFILE', home); vi.stubEnv('QIYU_PROFILE', '')
+  vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', '')
+  captureSinks((s) => { out += s }, () => {})
+})
+afterEach(async () => {
+  process.chdir(tmpdir())
+  vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals()
+  rmSync(home, { recursive: true, force: true })
+  rmSync(cwd, { recursive: true, force: true })
+  while (dbs.length > 0) {
+    const db = dbs.pop()!
+    try { await adminQuery(PG_URL!, `DROP DATABASE IF EXISTS ${db} WITH (FORCE)`) } catch { /* 清理不掩盖断言 */ }
+  }
+})
+
+describePg('store init/status（postgres）：文件面与凭据卫生', () => {
+  captureIt('store init 不在当前目录创建任何文件/目录，输出无密码', async () => {
+    const url = await newDb()
+    const before = readdirSync(cwd)
+    expect(before).toEqual([])
+    const code = await storeCommand(['init', '--backend', 'postgres', '--db', url])
+    expect(code).toBe(0)
+    // 回归核心：URI 不是文件，文件前置检查（lstat/mkdir 父目录）必须整体跳过
+    expect(readdirSync(cwd)).toEqual([])
+    expect(out).not.toContain(passwordOf(url))
+  })
+
+  captureIt('空库 store status：message/hint 均不回显密码，hint 用占位符', async () => {
+    const url = await newDb()
+    out = ''
+    const code = await storeCommand(['status', '--backend', 'postgres', '--db', url])
+    expect(code).toBe(1)
+    expect(out).toContain('数据库结构不完整')
+    expect(out).toContain('<连接串>')
+    expect(out).not.toContain(passwordOf(url))
+  })
+
+  captureIt('缺表 stats fields：message 里的库位置已脱敏', async () => {
+    const url = await newDb()
+    expect(await storeCommand(['init', '--backend', 'postgres', '--db', url])).toBe(0)
+    await adminQuery(url, 'DROP TABLE "daily_overview"')
+    out = ''
+    const code = await statsCommand(['fields', 'daily_overview', '--backend', 'postgres', '--db', url])
+    expect(code).toBe(1)
+    expect(out).toContain('数据库中缺表')
+    expect(out).toContain('***')
+    expect(out).not.toContain(passwordOf(url))
+  })
+})

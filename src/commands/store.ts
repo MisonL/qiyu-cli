@@ -1,5 +1,5 @@
 // src/commands/store.ts
-import { redactConnString } from '../core/pg-uri.js'
+import { isPostgresUri, redactConnString } from '../core/pg-uri.js'
 import { lstatSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { resolveStoreConfig, currentStoreEnv } from '../store/config.js'
@@ -201,6 +201,11 @@ export async function storeCommand(argv: string[]): Promise<number> {
   const { config, configPath, configExists, profileFlag, backendFlag } = resolved
 
   if (sub === 'init') {
+    // ⚠️ postgres 的 path 是连接串，**不是文件**：文件前置检查必须整体跳过。
+    // 此前未跳过：lstat 对 URI 报 ENOENT 被放行，随后 `mkdirSync(dirname(URI))` 在
+    // 当前工作目录建出 `postgres:/<user>:<password>@host:port/` 目录（2026-12-04
+    // 发布后自查实测，目录名里就是明文密码）。
+    if (!isPostgresUri(config.path)) {
     // 文件前置检查（spec §7.1 步骤 2；验收 41）
     // ⚠️ lstat 异常按 errno 分流（K 组 M3）：只有 ENOENT 才是「不存在 → DuckDB 会创建」；
     // EACCES/ELOOP/ENAMETOOLONG 等是**可访问性问题**，直接归因给 Agent——否则 DuckDB
@@ -255,6 +260,7 @@ export async function storeCommand(argv: string[]): Promise<number> {
     }
     // ⚠️ 魔数在偏移 8（前 8 字节是块校验和）——不自写魔数检查，交给 DuckDB 打开时校验：
     // 非 DuckDB 文件打开即抛 "not a valid DuckDB database"，由 thrownToExit 映射。
+    }
     let store
     try {
       store = await openStore(config, 'rw')

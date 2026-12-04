@@ -6,5 +6,9 @@
     "rootDir": ".",
     "allowJs": true
   },
-  "include": ["src", "tests"]
+  "include": ["src", "tests"],
+  // setup-warm.test.ts 在 tests/ 下写一次性探针文件（__setup-warm-guard-<pid>.test.ts）并
+  // 在 finally 删除；与并发的 `tsc -p tsconfig.test.json` 撞上时会被 include 扫到又已消失，
+  // 报 TS6053（2026-12-04 实测）。临时文件不属于源码，排除在外。
+  "exclude": ["tests/__setup-warm-guard-*.test.ts"]
 }

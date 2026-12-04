@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach } from 'vitest'
 import { resolveStoreConfig } from '../../src/store/config.js'
 import { isPostgresUri, redactConnString } from '../../src/core/pg-uri.js'
-import { storeLocationOf, storeInitCommand, syncRunCommand } from '../../src/output.js'
+import { storeLocationOf, storeLocationFromFlags, storeInitCommand, syncRunCommand, dbTablesCommand } from '../../src/output.js'
 import { statGuard } from '../../src/commands/store-precheck.js'
 
 let home = ''
@@ -54,6 +54,17 @@ describe('pg-uri', () => {
     // 无密码连接串与文件路径原样进入命令
     expect(storeInitCommand('postgres://u@h/d')).toBe('qiyu store init --db postgres://u@h/d')
     expect(syncRunCommand('/tmp/q.db')).toBe('qiyu sync run --db /tmp/q.db')
+  })
+
+  it('前置阶段（storeLocationFromFlags）同样用占位符且不泄露密码', () => {
+    const loc = storeLocationFromFlags({ db: URI, backend: 'postgres' })
+    expect(JSON.stringify(loc)).not.toContain('s3cr3t')
+    expect(loc?.db).toBe('postgres://alice:***@db.example.com:5432/qiyu')
+    expect(loc?.dbArg).toBe('<连接串>')
+    expect(dbTablesCommand(loc)).toBe("qiyu db tables --db '<连接串>' --backend postgres")
+    // 无密码/文件路径不受影响，可直接执行
+    expect(dbTablesCommand(storeLocationFromFlags({ db: 'postgres://u@h/d' })))
+      .toBe('qiyu db tables --db postgres://u@h/d')
   })
 })
 

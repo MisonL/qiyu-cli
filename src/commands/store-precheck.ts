@@ -18,7 +18,7 @@
 // ⚠️ **本模块只服务只读命令**。`store init` 的前置检查是**另一条规则**（用 `lstatSync`
 // 拒绝符号链接 + 建父目录，出口是「写」），结构不并入此处；它只复用本模块的两条
 // **非普通文件**文案，免得同一成因在 init 与只读命令上说两套话。
-import { isPostgresUri } from '../core/pg-uri.js'
+import { isPostgresUri, displayStorePath } from '../core/pg-uri.js'
 import { lstatSync, statSync } from 'node:fs'
 import { fail, storeInitCommand } from '../output.js'
 import type { ErrorInput } from '../output.js'
@@ -401,7 +401,7 @@ export function schemaVersionMissing(
       return {
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
         message: `目标数据库不是本 CLI 创建的（schema_version 表缺少 version 列，`
-          + `实际列：${versionColumns.join('、')}）：${path}`,
+          + `实际列：${versionColumns.join('、')}）：${displayStorePath(path)}`,
         hint: '目标数据库不是本 CLI 创建的，请换 --db 路径',
       }
     }
@@ -409,7 +409,7 @@ export function schemaVersionMissing(
   }
   return {
     code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
-    message: `数据库结构不完整（缺表）：${path}`,
+    message: `数据库结构不完整（缺表）：${displayStorePath(path)}`,
     hint: names.length > 0
       ? '目标数据库不是本 CLI 创建的，请换 --db 路径'
       : '空库（无任何表）。请先运行：' + storeInitCommand(path, undefined, backendFlag),

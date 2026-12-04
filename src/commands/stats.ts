@@ -25,6 +25,7 @@ import {
 import { catalogObjectKinds, nonBaseTables, sameObjectName } from './store-precheck.js'
 import type { BackendName } from '../store/types.js'
 import type { StoreLocation } from '../output.js'
+import { displayStorePath } from '../core/pg-uri.js'
 import { withTimeoutHint } from '../query/sandbox.js'
 import { GLOBAL_FLAGS, helpArgsError, prettyAfterSubcommand, prettyPositionalProblem, REJECTED_FLAGS, STORE_FLAGS } from './spec-types.js'
 import type { CommandSpec } from './spec-types.js'
@@ -444,7 +445,7 @@ async function statsFields(argv: string[]): Promise<number> {
       // **不会**被重建（迁移已跳过，返回 ok 而表仍缺）——那是「成功但无效」的修复。
       return fail({
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
-        message: `数据库中缺表：${table}（${opened.dbPath}）`,
+        message: `数据库中缺表：${table}（${displayStorePath(opened.dbPath)}）`,
         hint: missingTableCauses(opened.dbPath, opened.profileFlag, opened.backendFlag),
       })
     }
