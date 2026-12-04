@@ -1,9 +1,13 @@
-// tests/commands/query-postgres.test.ts —— PostgreSQL 下 query --table 的凭据卫生回归。
+// tests/commands/query-postgres.test.ts —— PostgreSQL 集成批：query 读路径与 sync 覆盖自检。
 //
 // 2026-12-04 自查发现：runTableQuery 手写 `{ db: input.dbPath }` 构造 StoreLocation，
 // 脏值 warning 的 `query --sql … --db <连接串>` hint 会把真实密码回显进 stdout。
 // 本用例在真 PG 上造一条脏时间值、跑 query --table，断言输出不含密码且 hint 用占位符。
 // 未设置 QIYU_TEST_PG_URL 时整组 skip（与其他 PG 集成批同口径）。
+//
+// 月报取数（2026-12-04）：`query --custom-field` 的方言 SQL（pg_input_is_valid /
+// jsonb_array_elements 两层 CASE 守卫）与 `sync coverage` 的时间列取数（PG 的
+// timeKey/shapePredicates + store.query）只能在真 PG 上验证，一并放本批。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { it as captureIt, captureSinks } from '../helpers/capture.js'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -11,6 +15,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { storeCommand } from '../../src/commands/store.js'
 import { queryCommand } from '../../src/commands/query.js'
+import { syncCommand } from '../../src/commands/sync.js'
 
 // PG 集成（init + 查询 + 诊断计数）在负载下会超过默认 5s。
 vi.setConfig({ testTimeout: 60_000 })
@@ -82,5 +87,59 @@ describePg('query --table（postgres）：脏值 warning 的凭据卫生', () =>
     expect(out).toContain('真实的 PostgreSQL 连接串')
     expect(out).not.toContain(pw)
     expect(out).not.toContain(encodeURIComponent(pw))
+  })
+})
+
+describePg('query --custom-field（postgres）：JSON 守卫与聚合', () => {
+  captureIt('展开 payload.customFiled → code/label/sessions；坏 JSON 行不炸查询', async () => {
+    const url = await newDb()
+    expect(await storeCommand(['init', '--backend', 'postgres', '--db', url])).toBe(0)
+    const OCT1 = Date.parse('2026-10-01T00:00:00+08:00')
+    const ins = (id: string, payload: string, startMs: number): string =>
+      `INSERT INTO "sessions" ("session_id","payload","startTime") VALUES `
+      + `('${id}', '${payload.replace(/'/g, "''")}', '${startMs}')`
+    await adminQuery(url, ins('s1', JSON.stringify({ customFiled: [{ name: 'category', value: 'C1', description: [{ text: 'C1-alpha' }, { text: 'C2-beta' }] }] }), OCT1))
+    await adminQuery(url, ins('s2', JSON.stringify({ customFiled: [{ name: 'category', value: 'C1', description: [{ text: 'C1-alpha' }] }] }), OCT1 + 1000))
+    await adminQuery(url, ins('s3', JSON.stringify({ customFiled: [{ name: 'category', value: 'C2', description: [] }] }), OCT1 + 2000))
+    // 坏 JSON：payload::jsonb 守卫（pg_input_is_valid）必须挡住它
+    await adminQuery(url, ins('s4', '{not json', OCT1 + 3000))
+    // 非数组 customFiled：jsonb_typeof 守卫必须挡住它
+    await adminQuery(url, ins('s5', JSON.stringify({ customFiled: 'abc' }), OCT1 + 4000))
+    out = ''
+    expect(await queryCommand(['--custom-field', 'category', '--month', '2026-10',
+      '--backend', 'postgres', '--db', url])).toBe(0)
+    const d = JSON.parse(out) as { data: { rows: unknown[] }; meta: Record<string, unknown> }
+    expect(d.data.rows).toEqual([
+      { code: 'C1', label: 'alpha', sessions: 2 },
+      { code: 'C2', label: null, sessions: 1 },
+    ])
+    expect(d.meta['resolved_range']).toEqual(['2026-10-01T00:00:00+08:00', '2026-10-31T23:59:59.999+08:00'])
+  })
+})
+
+describePg('sync coverage（postgres）：时间列取数与缺口相交', () => {
+  captureIt('缺日 + 相交缺口 → complete=false；覆盖口径与 DuckDB 一致', async () => {
+    const url = await newDb()
+    expect(await storeCommand(['init', '--backend', 'postgres', '--db', url])).toBe(0)
+    const OCT1 = Date.parse('2026-10-01T00:00:00+08:00')
+    const DAY = 86_400_000
+    const ins = (id: string, startMs: number): string =>
+      `INSERT INTO "sessions" ("session_id","payload","startTime") VALUES ('${id}', '{}', '${startMs}')`
+    await adminQuery(url, ins('d1', OCT1 + 1000))
+    await adminQuery(url, ins('d2', OCT1 + DAY + 1000))
+    // 一条相交的失败窗口（区间 10-05）
+    await adminQuery(url, 'INSERT INTO "sync_gaps" ("dataset","range_start","range_end","reason","recorded_at","detail") '
+      + `VALUES ('sessions.export', '${OCT1 + 4 * DAY}', '${OCT1 + 5 * DAY}', 'fetch_failed', '2026-12-04T00:00:00.000Z', 'PG 集成用例')`)
+    out = ''
+    expect(await syncCommand(['coverage', '--table', 'sessions', '--month', '2026-10',
+      '--backend', 'postgres', '--db', url])).toBe(0)
+    const d = JSON.parse(out) as { data: Record<string, unknown> }
+    expect(d.data['days_total']).toBe(31)
+    expect(d.data['days_covered']).toBe(2)
+    expect((d.data['missing_dates'] as string[])).toHaveLength(29)
+    expect(d.data['complete']).toBe(false)
+    expect(d.data['failed_windows']).toEqual([
+      { start: '2026-10-05T00:00:00+08:00', end: '2026-10-06T00:00:00+08:00', reason: 'fetch_failed' },
+    ])
   })
 })
