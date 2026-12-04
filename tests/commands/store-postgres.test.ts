@@ -101,8 +101,8 @@ describePg('store init/status（postgres）：文件面与凭据卫生', () => {
     expect(code).toBe(1)
     expect(out).toContain('数据库结构不完整')
     expect(out).toContain('<连接串>')
-    // 占位符必须带替换契约（出口统一追加，2026-12-04 评审 P2）
-    expect(out).toContain('整段替换')
+    // 占位符必须带替换契约（输出出口统一追加，2026-12-04 评审 P2）
+    expect(out).toContain('真实的 PostgreSQL 连接串')
     expect(out).not.toContain(pw)
     expect(out).not.toContain(encodeURIComponent(pw))
   })

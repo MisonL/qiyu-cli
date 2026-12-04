@@ -22,12 +22,13 @@
 - **message / hint 全链路脱敏**：`query --table` 脏值 warning 的恢复 hint、`stats fields`
   与 `resolve` 的缺表 message、`store status` 的 schemaVersion message 此前会把连接串
   原始形态（含密码）拼进 stdout；统一改走 `storeLocationOf` / `displayStorePath`。
-- **空库恢复 hint 补回显式 `--backend`**（独立评审 P2）：`db tables` / `query` /
-  `stats` / `resolve` 经 `openGuardedSession` 得到的 `store init` 恢复命令曾丢失
-  显式后端，照 hint 执行会落到配置默认后端（并与上一条的 URI 误用叠加）。
-- **hint 里的 `<连接串>` 统一附替换契约**（独立评审 P2）：占位符现在在错误出口
-  （`fail()`）统一追加「整段替换」说明，Agent 不会把 `'<连接串>'` 当真实参数执行；
-  与 `'<SQL>'` 占位符同一先例，单点实现不依赖各调用点自觉。
+- **空库 / 缺库恢复 hint 补回显式 `--backend`**（独立评审 P2）：`db tables` / `query` /
+  `stats` / `resolve` 经 `openGuardedSession` 得到的 `store init` 恢复命令曾丢失显式
+  后端（schemaVersion 与 statGuard 两条出口），照 hint 执行会落到配置默认后端。
+- **`'<连接串>'` 占位符统一附替换契约**（独立评审 P2）：错误 hint 与成功输出的
+  `meta.warnings` 都在输出出口（`fail()` / `ok()`）统一追加「整段替换」说明，Agent
+  不会把占位符当真实参数执行；与 `'<SQL>'` 占位符同一先例，单点实现不依赖调用点。
+  判断「URI 但后端不是 postgres」时先 trim，前导空白不再绕过守卫。
 - **前置阶段占位符口径对齐**：`storeLocationFromFlags` 只脱敏、不写 `dbArg`，诊断 hint
   会给出带 `***` 假密码的不可执行命令；现与 `storeLocationOf` 同为 `<连接串>` 占位符。
 - `db tables` 的库漂移 hint 改用 `dbArg`（潜伏的 `***` 假密码出口，评审 P3）。
@@ -41,8 +42,8 @@
   `query --table` 脏值 hint 用占位符且输出不含口令（原文与 percent-encoded 两种形态）。
   口令夹具要求 ≥8 位的独特口令——空口令会让「输出不含口令」断言恒真而静默失效。
 - 新增无 PG 依赖的命令级回归 `tests/commands/store-uri-guard.test.ts`：URI 漏带后端
-  （默认 / 显式 sqlite / 环境变量三种来源）→ 退出 2、cwd 与 HOME 不产生任何文件、
-  输出不回显口令。
+  （`--db` / 显式 sqlite / 环境变量 / 配置文件 / 前导空白五种来源）→ 退出 2、cwd 与
+  HOME 不产生任何文件、输出不回显口令；另钉住 sqlite 缺库 hint 的 `--backend` 回显。
 
 ## [0.5.0] - 2026-12-04
 

@@ -289,7 +289,10 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
   // （redactConnString）与「非文件」判据（isPostgresUri）全部失配：`store init` 会
   // 建出目录名含明文密码的目录，`path` 与缺库 message 原样回显密码，并在错误后端上
   // 建出一个空库。这里在唯一解析点拒绝，一处修全命令。
-  if (rawBackend !== 'postgres' && isPostgresUri(rawPath)) {
+  // 判据用 trim 后的值：`--db ' postgres://u:p@h/d'` 的前导空白会让 `^postgres://`
+  // 失配、绕过守卫，随后被 join 成 `$HOME/ postgres:/u:p@h/d`（目录名含明文口令）——
+  // 复审 P3-2 实测。路径本身不 trim，语义不改，只是拒绝判据不再被空白绕过。
+  if (rawBackend !== 'postgres' && isPostgresUri(rawPath.trim())) {
     throw new Error(`数据库路径是 PostgreSQL 连接串（来自 ${path.source}），但当前后端是 ${rawBackend}。`
       + '连接串不是文件路径：请加 --backend postgres（或设 QIYU_STORE_BACKEND=postgres）；'
       + '若确实要用文件后端，请换普通文件路径')

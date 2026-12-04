@@ -204,7 +204,7 @@ export async function openGuardedSession(
     return { exit: failFromTagged(e) }
   }
 
-  const guarded = statGuard(config.path)
+  const guarded = statGuard(config.path, backendFlag)
   if (guarded !== null) return { exit: guarded }
 
   let session: SandboxSession

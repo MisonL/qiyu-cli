@@ -378,10 +378,29 @@ export function ok(data: unknown, meta?: unknown): number {
   // 这与本计划在信封层反复强调的「`data` 键缺失是一种有意义的编码」是同一件事 ——
   // 输出层不能自己制造那种歧义。
   const withSkill = mergeSkillWarning(meta)
-  write(withSkill === undefined
+  const shaped = withDbArgWarnings(withSkill)
+  write(shaped === undefined
     ? { ok: true, data: data ?? null }
-    : { ok: true, data: data ?? null, meta: withSkill })
+    : { ok: true, data: data ?? null, meta: shaped })
   return EXIT.OK
+}
+
+/**
+ * 成功输出 `meta.warnings` 里的占位符同样要带替换契约（2026-12-04 复审 P2）。
+ *
+ * ⚠️ 只作用于 `warnings` 的**字符串条目**：脏值/非基表/not_found 这类诊断文本是
+ * Agent 的执行对象；而 `rows` 里也可能出现同样的字面量（那是数据库内容），
+ * 对整份 data 做文本替换会篡改查询结果。
+ */
+function withDbArgWarnings(meta: unknown): unknown {
+  if (meta === null || typeof meta !== 'object') return meta
+  const m = meta as Record<string, unknown>
+  const warnings = m['warnings']
+  if (!Array.isArray(warnings)) return meta
+  return {
+    ...m,
+    warnings: warnings.map((w) => (typeof w === 'string' ? withDbArgContract(w) : w)),
+  }
 }
 
 /**

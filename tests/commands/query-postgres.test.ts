@@ -76,8 +76,10 @@ describePg('query --table（postgres）：脏值 warning 的凭据卫生', () =>
     expect(pw.length).toBeGreaterThanOrEqual(8)
     expect(out).toContain('不符合约定形态')
     expect(out).toContain('<连接串>')
-    // 占位符必须带替换契约（出口统一追加，2026-12-04 评审 P2）
-    expect(out).toContain('整段替换')
+    // 成功路径的 warning 也必须带 DB 占位符契约（输出出口统一追加）。断言用只属于
+    // DB_ARG_REPLACE_NOTE 的串 —— warning 里同时有 SQL_ARG_REPLACE_NOTE（同样含
+    // 「整段替换」），拿那四字断言会让本修复被删掉也照样绿（复审 P2 实测）。
+    expect(out).toContain('真实的 PostgreSQL 连接串')
     expect(out).not.toContain(pw)
     expect(out).not.toContain(encodeURIComponent(pw))
   })

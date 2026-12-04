@@ -128,12 +128,14 @@ function norm(
     .split(JSON.stringify(altPath ?? path).slice(1, -1)).join('<db>')
     .split(altPath ?? path).join('<db>')
     .split(`--backend ${backend}`).join('--backend <backend>')
+    // 2026-12-04 评审 P2：占位符的替换契约在**输出出口**统一追加，只出现在 PG 一侧
+    //（文件后端 hint 没有占位符）。它属于 PG 专属契约文本，同 `--backend` 一样归一掉。
+    // ⚠️ 必须先于下一行的占位符替换：NOTE 文本自身含 `'<连接串>'`，先替换占位符会
+    // 让这一步的模式再也匹配不到（复审 P3-1 实测）。
+    .split('（' + DB_ARG_REPLACE_NOTE + '）').join('')
     // CodeRabbit 2026-12-04：含密码连接串的恢复命令改用 `'<连接串>'` 占位符，
     // 而 duckdb / sqlite 后端仍回显库路径 —— 两侧的命令形态都要归一成 <db>。
     .split("'<连接串>'").join("<db>")
-    // 2026-12-04 评审 P2：占位符的替换契约在**错误出口**统一追加，只出现在 PG 一侧
-    //（文件后端 hint 没有占位符）。它属于 PG 专属契约文本，同 `--backend` 一样归一掉。
-    .split('（' + DB_ARG_REPLACE_NOTE + '）').join('')
   return JSON.parse(text) as Record<string, unknown>
 }
 
