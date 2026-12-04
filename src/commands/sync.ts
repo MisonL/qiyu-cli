@@ -25,6 +25,7 @@
 //     store init → sync 死循环（同步侧的 storeInitFail 保留底层 hint 是同一裁定）。
 // 输出键一律下划线命名（spec §七：range_status / gaps_count / local_rows /
 // expected_from_api / state_windows_consistent）——本仓 Agent 契约的统一形态。
+import { redactConnString } from '../store/pg-uri.js'
 import { homedir } from 'node:os'
 import { mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -231,7 +232,7 @@ function resolveConfig(flags: StoreFlags): {
     env: currentStoreEnv(),
   })
   return {
-    path: resolved.config.path, backend: resolved.config.backend, config: resolved.config,
+    path: redactConnString(resolved.config.path), backend: resolved.config.backend, config: resolved.config,
     ...(resolved.profileFlag !== undefined ? { profileFlag: resolved.profileFlag } : {}),
     // 显式来源的后端（C2-core）：恢复命令 hint 必须回显，否则按配置默认建出错误格式的库。
     ...(resolved.backendFlag !== undefined ? { backendFlag: resolved.backendFlag } : {}),

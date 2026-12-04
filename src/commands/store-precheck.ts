@@ -18,6 +18,7 @@
 // ⚠️ **本模块只服务只读命令**。`store init` 的前置检查是**另一条规则**（用 `lstatSync`
 // 拒绝符号链接 + 建父目录，出口是「写」），结构不并入此处；它只复用本模块的两条
 // **非普通文件**文案，免得同一成因在 init 与只读命令上说两套话。
+import { isPostgresUri } from '../store/pg-uri.js'
 import { lstatSync, statSync } from 'node:fs'
 import { fail, storeInitCommand } from '../output.js'
 import type { ErrorInput } from '../output.js'
@@ -115,6 +116,9 @@ function danglingSymlinkHint(path: string): string | null {
  * 见 `storeNotInitializedHint`。
  */
 export function statGuard(path: string, backendFlag?: string): number | null {
+  // C2-pg（D2）：postgres 的 path 是连接串，没有「文件存在性」可言——stat 只会得到
+  // ENOENT 并误报「数据库文件不存在」。非文件后端在这里直接放行，连接错误由打开阶段交回。
+  if (isPostgresUri(path)) return null
   let st: ReturnType<typeof statSync>
   try { st = statSync(path) } catch (e) {
     if ((e as { code?: string }).code === 'ENOENT') {

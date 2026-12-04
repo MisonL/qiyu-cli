@@ -389,8 +389,9 @@ describe('store 配置 —— C2-core：sqlite 后端与逐层覆盖（补 C1 §
   })
 
   it('未知后端：文案列出全部合法取值并点名来源层', () => {
-    expect(() => resolveStoreConfig({ home, flags: { backend: 'postgres' } }))
-      .toThrow(/未知后端："postgres"（来自 --backend）。合法取值：duckdb、sqlite/)
+    // C2-pg：postgres 已是合法后端；未知值用 mysql（C2-mysql 未交付）。
+    expect(() => resolveStoreConfig({ home, flags: { backend: 'mysql' } }))
+      .toThrow(/未知后端："mysql"（来自 --backend）。合法取值：duckdb、sqlite、postgres/)
     expect(() => resolveStoreConfig({ home, env: { QIYU_STORE_BACKEND: 'mysql' } }))
       .toThrow(/来自 QIYU_STORE_BACKEND/)
   })

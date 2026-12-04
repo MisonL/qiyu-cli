@@ -1,4 +1,5 @@
 // src/commands/store.ts
+import { redactConnString } from '../store/pg-uri.js'
 import { lstatSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { resolveStoreConfig, currentStoreEnv } from '../store/config.js'
@@ -279,7 +280,7 @@ export async function storeCommand(argv: string[]): Promise<number> {
         ...(nonBaseTablesWarning(nonBase) ?? []),
         ...(svOut.warning !== undefined ? [svOut.warning] : []),
       ]
-      return ok({ path: config.path, backend: config.backend, config_path: configPath,
+      return ok({ path: redactConnString(config.path), backend: config.backend, config_path: configPath,
         config_exists: configExists,
         schema_version: svOut.value,
         tables: all.filter((n) => declaredNames.some((d) => sameObjectName(d, n)) && !nonBase.includes(n)) },
@@ -353,7 +354,7 @@ export async function storeCommand(argv: string[]): Promise<number> {
       ...(nonBaseTablesWarning(nonBase) ?? []),
       ...(svOut.warning !== undefined ? [svOut.warning] : []),
     ]
-    return ok({ path: config.path, backend: config.backend, config_path: configPath,
+    return ok({ path: redactConnString(config.path), backend: config.backend, config_path: configPath,
       config_exists: configExists,
       schema_version: svOut.value, tables },
     allWarnings.length === 0

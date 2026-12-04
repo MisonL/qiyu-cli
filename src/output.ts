@@ -164,7 +164,9 @@ export function describeArgs(args: readonly string[]): string {
 export function storeInitCommand(path: string, profileFlag?: string, backendFlag?: string): string {
   // 档名随路径一起带出（口径同 syncRunCommand）：store init 也要落
   // profiles.<name>.robots / store.options，重建出的库才是同一组数据。
-  return `qiyu store init --db ${shellArg(path)}`
+  // C2-pg：postgres 的连接串含密码，hint 里只能出现脱敏形态（`user:***@host/db`）；
+  // 凭据由用户自己的 shell 环境/配置文件提供，逐字执行 hint 不会带出密码。
+  return `qiyu store init --db ${shellArg(redactConnString(path))}`
     + (profileFlag === undefined ? '' : ` --profile ${shellArg(profileFlag)}`)
     // ⚠️ 后端同样必须回显（Codex 2026-12-01 评审 major）：`--backend sqlite` 建的库，
     // 恢复命令省略后端会在配置默认（duckdb）上建出**错误格式**的新库。只接显式来源
@@ -181,7 +183,7 @@ export function storeInitCommand(path: string, profileFlag?: string, backendFlag
  * 反而让恢复命令失败。
  */
 export function syncRunCommand(path: string, profileFlag?: string, backendFlag?: string): string {
-  return `qiyu sync run --db ${shellArg(path)}`
+  return `qiyu sync run --db ${shellArg(redactConnString(path))}`
     + (profileFlag === undefined ? '' : ` --profile ${shellArg(profileFlag)}`)
     // 后端与 storeInitCommand 同一条规则：不回显显式 `--backend` 会落到配置默认后端上。
     + (backendFlag === undefined ? '' : ` --backend ${shellArg(backendFlag)}`)
@@ -216,7 +218,7 @@ export function storeLocationFromFlags(
 ): StoreLocation | undefined {
   if (flags.db === undefined && flags.profile === undefined && flags.backend === undefined) return undefined
   const loc: StoreLocation = {}
-  if (flags.db !== undefined) loc.db = flags.db
+  if (flags.db !== undefined) loc.db = redactConnString(flags.db)
   if (flags.profile !== undefined) loc.profile = flags.profile
   // 显式 --backend 同样回显（Codex 2026-12-02 第二轮）：诊断命令不带它会在「配置默认
   // sqlite、本次显式 duckdb」时解析到错误后端。此阶段配置已解析成功，取值已校验。
@@ -227,7 +229,8 @@ export function storeLocationFromFlags(
 /** 已解析出的库路径/档名 → 定位（命令层 `opened` 的用法）。 */
 export function storeLocationOf(db: string, profile?: string, backend?: string): StoreLocation {
   return {
-    db,
+    // C2-pg：postgres 的「db」是连接串，密码不得出现在任何回显里（含 hint）。
+    db: redactConnString(db),
     ...(profile !== undefined ? { profile } : {}),
     ...(backend !== undefined ? { backend } : {}),
   }
@@ -309,6 +312,7 @@ export function metadataTimeoutHint(loc?: StoreLocation): string {
     + '0 = 不限时；' + SQL_ARG_REPLACE_NOTE + '）'
 }
 
+import { redactConnString } from './store/pg-uri.js'
 import { shellArg } from './core/shell.js'
 export { shellArg }
 

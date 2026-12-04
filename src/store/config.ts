@@ -13,6 +13,7 @@ import { join, isAbsolute } from 'node:path'
 import type { BackendName, StoreConfig } from './types.js'
 import { configPathFor, loadConfigFile, checkPermissions, configHasCredentials, insecureConfigError, nonEmptyValue, resolveProfileName } from '../core/config.js'
 import type { ProfileBlock } from '../core/config.js'
+import { isPostgresUri } from './pg-uri.js'
 
 export interface StoreEnv { QIYU_DB_PATH?: string; QIYU_STORE_BACKEND?: string; QIYU_PROFILE?: string }
 export interface StoreFlags { db?: string; backend?: string; profile?: string }
@@ -28,7 +29,7 @@ export const DEFAULTS = {
 } as const
 
 /** 后端取值闭集（C2-core）。未知值在 resolveStoreConfig 里点名来源层拒绝。 */
-export const BACKEND_NAMES: readonly BackendName[] = ['duckdb', 'sqlite']
+export const BACKEND_NAMES: readonly BackendName[] = ['duckdb', 'sqlite', 'postgres']
 
 /**
  * 按后端取内置默认库路径 —— **唯一渲染点**（C2-core D3）。
@@ -269,6 +270,20 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
     }
   }
 
+  // C2-pg（D2）：非文件后端的 path 是**连接串**，不做 expandHome/join/绝对化
+  //（实测 join(home, 'postgres://…') 会拼成一个不存在的文件路径）。必须显式提供且
+  // 以 postgres:// / postgresql:// 开头；不给 path（落到内置默认）直接拒绝。
+  if (rawBackend === 'postgres') {
+    if (path.source === '内置默认') {
+      throw new Error('postgres 后端必须提供连接串：--db / QIYU_DB_PATH / 配置文件 store.path 三选一'
+        + '（形如 postgres://user:password@host:5432/dbname）')
+    }
+    if (!isPostgresUri(rawPath)) {
+      throw new Error(`postgres 后端的连接串必须以 postgres:// 或 postgresql:// 开头（来自 ${path.source}）；`
+        + '不接受文件路径与 key=value 形态（密码脱敏只覆盖 URI）')
+    }
+  }
+
   // 相对路径（内置默认 relPath）按 home 解析；~ 前缀展开为 home（M-6）
   // ⚠️ 刻意不按 cwd 解析（2026-11-07 审查）：`--db` 的值会被固化进**调度条目**
   //（sync install），而调度任务的 cwd 不一定是安装时的 cwd；相对 HOME 是唯一在
@@ -276,7 +291,9 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
   // 所以各命令的 --help 必须写明这一点（`DB_PATH_FLAG_HELP`），否则 Agent 会以为
   // `--db data/q.db` 指向当前目录，实际建到了 ~/data/q.db。
   const expanded = expandHome(rawPath, home)
-  const finalPath = isAbsolute(expanded) ? expanded : join(home, expanded)
+  const finalPath = rawBackend === 'postgres'
+    ? rawPath
+    : isAbsolute(expanded) ? expanded : join(home, expanded)
 
   return {
     config: {
