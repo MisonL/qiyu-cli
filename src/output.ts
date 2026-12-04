@@ -386,20 +386,25 @@ export function ok(data: unknown, meta?: unknown): number {
 }
 
 /**
- * 成功输出 `meta.warnings` 里的占位符同样要带替换契约（2026-12-04 复审 P2）。
+ * 成功输出的诊断文本里的占位符同样要带替换契约（2026-12-04 复审 P2）。
  *
- * ⚠️ 只作用于 `warnings` 的**字符串条目**：脏值/非基表/not_found 这类诊断文本是
- * Agent 的执行对象；而 `rows` 里也可能出现同样的字面量（那是数据库内容），
- * 对整份 data 做文本替换会篡改查询结果。
+ * 载体有两个键，**都要处理**：`meta.warnings`（数组，脏值/非基表等）与
+ * `meta.warning`（单数，`resolve` 的 not_found —— 三条恢复命令都在里面）。
+ * ⚠️ 只作用于这两个键的**字符串条目**：`rows` 里也可能出现同样的字面量（那是
+ * 数据库内容），对整份 data 做文本替换会篡改查询结果。
  */
 function withDbArgWarnings(meta: unknown): unknown {
   if (meta === null || typeof meta !== 'object') return meta
   const m = meta as Record<string, unknown>
+  const single = m['warning']
   const warnings = m['warnings']
-  if (!Array.isArray(warnings)) return meta
+  if (!Array.isArray(warnings) && typeof single !== 'string') return meta
   return {
     ...m,
-    warnings: warnings.map((w) => (typeof w === 'string' ? withDbArgContract(w) : w)),
+    ...(typeof single === 'string' ? { warning: withDbArgContract(single) } : {}),
+    ...(Array.isArray(warnings)
+      ? { warnings: warnings.map((w) => (typeof w === 'string' ? withDbArgContract(w) : w)) }
+      : {}),
   }
 }
 

@@ -86,6 +86,8 @@ describe('URI 漏带 --backend postgres：解析点拒绝（P1 回归）', () =>
     expect(out).toContain('来自 配置文件 profiles.default.store.path')
     expect(out).not.toContain(PW)
     expect(readdirSync(dir)).toEqual([])
+    // 旧实现把配置里的「路径」join 到 HOME 下 —— 目录会落在 home，这里也要钉住
+    expect(readdirSync(home).filter((n) => n !== '.config')).toEqual([])
   })
 
   captureIt('前导空白的 URI 也不能绕过守卫（复审 P3-2）', async () => {
@@ -108,8 +110,11 @@ describe('恢复 hint 必须复现本次显式后端（复审 P2，statGuard 兄
   captureIt('db tables --backend sqlite --db <不存在的文件>：hint 带 --backend sqlite', async () => {
     const missing = join(dir, 'missing.sqlite')
     const code = await dbCommand(['tables', '--backend', 'sqlite', '--db', missing])
+    // 退出 1 = statGuard 的 store_not_initialized；能力闸门是 usage（退出 2）且 hint 不含
+    // store init 命令 —— 两个判据一起把「用例真的走到 statGuard」钉死。
     expect(code).toBe(1)
     const parsed = JSON.parse(out) as { error: { hint?: string } }
+    expect(parsed.error.hint).toContain('qiyu store init')
     // 照 hint 执行若缺 --backend，会在 sqlite 目标上建出一个 DuckDB 库（恢复动作更糟）
     expect(parsed.error.hint).toContain('--backend sqlite')
     expect(readdirSync(dir)).toEqual([])
