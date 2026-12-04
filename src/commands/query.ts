@@ -433,18 +433,25 @@ function isoDayLiteralHint(loc?: StoreLocation): string {
  * ⚠️ 替代路径**必须在该通道、该表上真的可行**（复审 Minor-2 → PR 前审查 Important）：
  *   · `--sql` 通道：`--since/--until/--group-by` 与 `--sql` 同用会被拒，只能让它改 SQL 的 WHERE；
  *   · `--table` 通道：`--since/--until` 对**无时间列的表**会被拒（25 张表里有 10 张没有
- *     `timeColumn`）——对这些表只能建议 `--group-by`（任何表都支持）与 `db describe`。
+ *     `timeColumn`）——对这些表只能建议 `--group-by`（任何表都支持）与 `db describe`；
+ *   · `--custom-field` 通道：`--group-by` 与该模式同用会被拒（2026-12-04 评审实测：
+ *     原复用 table 通道，警告让 Agent 用 `--group-by`，照做即 usage）——只能建议
+ *     时间过滤（sessions 必有时间列）与 `db describe`。
  */
 function truncationWarning(
-  returned: number, limit: number, channel: 'sql' | 'table', hasTimeColumn = true,
+  returned: number, limit: number, channel: 'sql' | 'table' | 'custom-field', hasTimeColumn = true,
   loc?: StoreLocation,
 ): string {
   const head = `结果被 --limit ${limit} 截断，本次只返回 ${returned} 行（不是全部）；`
     + '聚合与「是否存在数据缺口」的判断都不应基于这批不完整的结果——'
-  const describe = dbDescribeCommand('<表>', loc)
   if (channel === 'sql') {
-    return head + '请在 SQL 里加 WHERE 条件收窄，或用 `' + describe + '` 看总行数与时间范围'
+    return head + '请在 SQL 里加 WHERE 条件收窄，或用 `' + dbDescribeCommand('<表>', loc) + '` 看总行数与时间范围'
   }
+  if (channel === 'custom-field') {
+    return head + '请用 `' + dbDescribeCommand('sessions', loc) + '` 看总行数与时间范围，'
+      + '或加时间过滤（--since/--until/--month）收窄（该模式不支持 --group-by）'
+  }
+  const describe = dbDescribeCommand('<表>', loc)
   return head + (hasTimeColumn
     ? '请用 `' + describe + '` 看总行数与时间范围，或加过滤条件（--since/--until/--group-by）收窄'
     : '请用 `' + describe + '` 看总行数，或用 `--group-by <列>` 聚合成计数收窄'
@@ -892,7 +899,7 @@ async function runCustomFieldQuery(session: SandboxSession, input: CustomFieldRu
       + SQL_ARG_REPLACE_NOTE + '）')
   }
   if (result.truncated) {
-    warnings.push(truncationWarning(rows.length, input.limit, 'table', true, input.loc))
+    warnings.push(truncationWarning(rows.length, input.limit, 'custom-field', true, input.loc))
   }
 
   return ok(

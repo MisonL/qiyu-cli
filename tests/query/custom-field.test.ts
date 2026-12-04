@@ -206,6 +206,19 @@ describe('query --custom-field（DuckDB 端到端）', () => {
     expect(await q('--custom-field', "category' OR 1=1 --", '--month', '2026-10')).toBe(0)
     expect(data()['rows']).toEqual([])
   })
+
+  it('截断警告只建议本模式接受的收窄参数（不提 --group-by —— 用了即 usage）', async () => {
+    await seedDuck()
+    expect(await q('--custom-field', 'category', '--limit', '1')).toBe(0)
+    expect(meta()['truncated']).toBe(true)
+    const w = (meta()['warnings'] as string[]).join('\n')
+    expect(w).toContain('--since/--until/--month')
+    expect(w).toContain('db describe sessions')
+    // 回归钉子：原复用 --table 通道的文案，建议「过滤条件（…--group-by）收窄」——
+    // 该模式对 --group-by 明文拒绝，照做即 usage。否定式披露（不支持）允许出现。
+    expect(w).not.toContain('过滤条件（--since/--until/--group-by）')
+    expect(w).toContain('该模式不支持 --group-by')
+  })
 })
 
 // —— SQLite 端到端 ——
