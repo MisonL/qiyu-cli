@@ -27,7 +27,7 @@
 // expected_from_api / state_windows_consistent）——本仓 Agent 契约的统一形态。
 import { redactConnString } from '../core/pg-uri.js'
 import { homedir } from 'node:os'
-import { mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdirSync, writeFileSync, rmSync, chmodSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { statGuard, schemaVersionMissing, nonBaseTables, sameObjectName } from './store-precheck.js'
 import { queryObjectKinds, querySchemaVersionColumns } from '../store/catalog.js'
@@ -681,7 +681,10 @@ async function syncInstall(argv: string[]): Promise<number> {
   const installed: string[] = []
   for (const e of plan.entries) {
     mkdirSync(dirname(e.path), { recursive: true })
-    writeFileSync(e.path, e.content)
+    // C2-pg：调度条目可能嵌入含密码的连接串（--db postgres://…）。systemd user unit
+    // 的默认 0644 会让同机其他用户读到密码 —— 条目一律 0600（文件路径无密码，收紧无害）。
+    writeFileSync(e.path, e.content, { mode: 0o600 })
+    try { chmodSync(e.path, 0o600) } catch { /* Windows 上 chmod 是尽力而为 */ }
     installed.push(e.path)
   }
   const cmdResults: Array<{ command: string; executed: boolean; ok: boolean; error: string | null }> = []

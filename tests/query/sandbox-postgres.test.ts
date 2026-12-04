@@ -44,9 +44,85 @@ describe('analyzeStatement（纯函数，不依赖 PG）', () => {
     expect(() => analyzeStatement('EXPLAIN (COSTS OFF) SELECT 1')).not.toThrow()
   })
 
+  it('拒绝 ANALYSE 拼写与带引号的选项名（2026-12-04 实测：两者都会真的执行内层）', () => {
+    expect(() => analyzeStatement('EXPLAIN ANALYSE SELECT 1')).toThrowError(/EXPLAIN ANALYZE/)
+    expect(() => analyzeStatement('EXPLAIN (ANALYSE) SELECT 1')).toThrowError(/EXPLAIN ANALYZE/)
+    expect(() => analyzeStatement('EXPLAIN ("analyze") SELECT 1')).toThrowError(/EXPLAIN ANALYZE/)
+    // 引号名出现在语句体里（不是选项位）不算 —— 不得误伤
+    expect(() => analyzeStatement('EXPLAIN SELECT "analyze" FROM t')).not.toThrow()
+    expect(() => analyzeStatement('EXPLAIN (COSTS OFF) SELECT "analyze" FROM t')).not.toThrow()
+  })
+
+  it('行注释在 \r 也终止（PG 的 non_newline = [^\n\r]；2026-12-04 实测服务端会看到第二条语句）', () => {
+    expect(() => analyzeStatement('SELECT 1 --x\r; SELECT 2')).toThrowError(/一次只接受一条语句/)
+    expect(() => analyzeStatement('SELECT 1 --x\r')).not.toThrow()
+  })
+
   it('空串/纯注释 → 查询错误（不是 sandbox_blocked）', () => {
     expect(() => analyzeStatement('')).toThrowError(/SQL 为空或无有效语句/)
     expect(() => analyzeStatement('-- 只有注释')).toThrowError(/SQL 为空或无有效语句/)
+  })
+})
+
+// —— 连接管理（fake 客户端，不依赖真 PG）——
+// 这些用例钉的是「连接失效后的行为」：BEGIN 失败必须丢弃缓存连接、空闲 'error' 后必须重连、
+// 默认超时必须与另两后端同为 30s（2026-12-04 CodeRabbit major 的回归）。
+describe('连接管理（fake 客户端）', () => {
+  const fakeState = { instances: [] as FakeClient[], failBeginOn: new Set<number>() }
+
+  class FakeClient {
+    texts: string[] = []
+    errorHandlers: Array<(e: unknown) => void> = []
+    ended = false
+    constructor() { fakeState.instances.push(this) }
+    on(ev: string, fn: (e: unknown) => void): void { if (ev === 'error') this.errorHandlers.push(fn) }
+    async connect(): Promise<void> {}
+    async end(): Promise<void> { this.ended = true }
+    async query(cfg: { text: string }): Promise<{ rows: unknown[][]; fields: unknown[]; rowCount: number | null; command?: string }> {
+      this.texts.push(cfg.text)
+      if (cfg.text === 'BEGIN READ ONLY' && fakeState.failBeginOn.has(fakeState.instances.indexOf(this))) {
+        const e = new Error('Connection terminated unexpectedly') as Error & { code?: string }
+        e.code = '08006'
+        throw e
+      }
+      return { rows: [], fields: [], rowCount: null, command: cfg.text.split(' ')[0]?.toUpperCase() }
+    }
+  }
+
+  const fakeDeps = () => ({
+    importer: async () => ({ default: { Client: FakeClient, types: { setTypeParser() { /* 忽略 */ } } } }),
+  })
+
+  const fresh = (): void => { fakeState.instances = []; fakeState.failBeginOn = new Set() }
+
+  it('未传 timeoutMs 时默认 30000（与 duckdb / sqlite 同口径，不是 0 = 无超时）', async () => {
+    fresh()
+    const s = await openPostgresSandbox({ backend: 'postgres', path: 'postgres://u:p@h/d', readOnlyRetryMs: 1000, batchSize: 100 }, fakeDeps() as never)
+    await s.run('SELECT 1')
+    const texts = fakeState.instances[0]!.texts
+    expect(texts).toContain('SET LOCAL statement_timeout = 30000')
+    await s.close()
+  })
+
+  it('BEGIN 失败 → 丢弃该连接，下一次 run 自动重连', async () => {
+    fresh()
+    fakeState.failBeginOn.add(0)
+    const s = await openPostgresSandbox({ backend: 'postgres', path: 'postgres://u:p@h/d', readOnlyRetryMs: 1000, batchSize: 100 }, fakeDeps() as never)
+    await expect(s.run('SELECT 1')).rejects.toBeTruthy()
+    expect(fakeState.instances[0]!.ended).toBe(true)
+    await s.run('SELECT 1')
+    expect(fakeState.instances.length).toBe(2)
+    await s.close()
+  })
+
+  it("空闲连接的 'error' 事件 → 标记失效，下一次 run 重连", async () => {
+    fresh()
+    const s = await openPostgresSandbox({ backend: 'postgres', path: 'postgres://u:p@h/d', readOnlyRetryMs: 1000, batchSize: 100 }, fakeDeps() as never)
+    await s.run('SELECT 1')
+    fakeState.instances[0]!.errorHandlers.forEach((fn) => fn(new Error('boom')))
+    await s.run('SELECT 1')
+    expect(fakeState.instances.length).toBe(2)
+    await s.close()
   })
 })
 

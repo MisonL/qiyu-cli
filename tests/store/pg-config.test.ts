@@ -28,6 +28,33 @@ describe('pg-uri', () => {
     expect(redactConnString('postgres://u@h/d')).toBe('postgres://u@h/d')
     expect(redactConnString('/tmp/q.db')).toBe('/tmp/q.db')
   })
+
+  it('查询参数里的密码同样脱敏（node-postgres 接受 ?password= / ?sslpassword=）', () => {
+    expect(redactConnString('postgres://u@h/d?password=sentinel_q1')).toBe('postgres://u@h/d?password=***')
+    expect(redactConnString('postgres://u@h/d?sslmode=require&password=sentinel_q2&x=1'))
+      .toBe('postgres://u@h/d?sslmode=require&password=***&x=1')
+    expect(redactConnString('postgres://u@h/d?sslpassword=sentinel_q3')).toBe('postgres://u@h/d?sslpassword=***')
+    // 键名大小写不敏感、百分号编码的键也按密码处理
+    expect(redactConnString('postgres://u@h/d?PASSWORD=sentinel_q4')).toBe('postgres://u@h/d?PASSWORD=***')
+    expect(redactConnString('postgres://u@h/d?%70assword=sentinel_q5')).toBe('postgres://u@h/d?%70assword=***')
+    // userinfo 与查询参数同时出现：两处都脱敏，其余参数原样
+    expect(redactConnString('postgres://u:p@h/d?password=q&sslmode=require'))
+      .toBe('postgres://u:***@h/d?password=***&sslmode=require')
+  })
+
+  it('恢复命令对含密码的连接串用占位符，不回显 ***', () => {
+    // 展示字段仍是脱敏形态
+    const loc = storeLocationOf(URI, 'alpha', 'postgres')
+    expect(loc.db).toBe('postgres://alice:***@db.example.com:5432/qiyu')
+    // 命令参数是占位符（*** 会覆盖 PGPASSWORD、认证必失败）
+    expect(storeInitCommand(URI, 'alpha', 'postgres'))
+      .toBe("qiyu store init --db '<连接串>' --profile alpha --backend postgres")
+    expect(syncRunCommand(URI, undefined, 'postgres'))
+      .toBe("qiyu sync run --db '<连接串>' --backend postgres")
+    // 无密码连接串与文件路径原样进入命令
+    expect(storeInitCommand('postgres://u@h/d')).toBe('qiyu store init --db postgres://u@h/d')
+    expect(syncRunCommand('/tmp/q.db')).toBe('qiyu sync run --db /tmp/q.db')
+  })
 })
 
 describe('resolveStoreConfig：postgres 连接串', () => {
@@ -68,11 +95,11 @@ describe('位置回显与 statGuard', () => {
     expect(JSON.stringify(loc)).not.toContain('s3cr3t')
   })
 
-  it('恢复命令 hint 里的连接串已脱敏', () => {
-    // shellArg 会对含 `:`/`/` 的值加单引号（与所有路径 hint 同一引号规则）。
-    expect(storeInitCommand(URI)).toBe("qiyu store init --db 'postgres://alice:***@db.example.com:5432/qiyu'")
+  it('恢复命令 hint 对含密码连接串用占位符（*** 会覆盖 PGPASSWORD 且认证必失败）', () => {
+    // shellArg 会对占位符/含特殊字符的值加单引号（与所有路径 hint 同一引号规则）。
+    expect(storeInitCommand(URI)).toBe("qiyu store init --db '<连接串>'")
     expect(syncRunCommand(URI, undefined, 'postgres')).toBe(
-      "qiyu sync run --db 'postgres://alice:***@db.example.com:5432/qiyu' --backend postgres")
+      "qiyu sync run --db '<连接串>' --backend postgres")
   })
 
   it('statGuard 对连接串直接放行（不再 stat 出「文件不存在」）', () => {

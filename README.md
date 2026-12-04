@@ -183,7 +183,8 @@ shell 历史与 `ps` 输出里）。它把配置写到 `~/.config/qiyu/config.js
   `BEGIN READ ONLY` 事务里执行、语句白名单与另两个后端相同、超时由服务端 `statement_timeout`
   取消（连接随后仍可用）。只读命令建议使用**只有 SELECT 权限的角色**，清单见下方
   「PostgreSQL 权限建议」。已知边界：结果集 32 MiB 字节上限（另两个后端为流式读取，未加同款
-  护栏）；`json/jsonb` 列（仅 `--sql` 通道）按对象返回（DuckDB 为字符串形态）。
+  护栏；本护栏在结果缓冲后检查，行数已被 LIMIT 限制，单行极大值仍可能先占内存）；
+  `json/jsonb` 列（仅 `--sql` 通道）按对象返回（DuckDB 为字符串形态）。
 
 - ⚠️ `profiles.<name>.store.options` 的内层键**不做未知键校验**（内容由消费方解释）：在它里面把
   `knowledgeRobotIds` 拼成 `knowledgeRobotId` 不会被拒绝，只会静默不生效。改这一块时请对照
@@ -264,6 +265,11 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO qiyu_ro;
 
 连接串里的密码与 `app secret` 同级敏感；`store status` / `store init` / `sync status` 输出的
 `path` 与错误 hint 一律脱敏（密码显示为 `***`），配置文件权限规则同上。
+
+错误 hint 里的恢复命令对**含密码的连接串**使用 `'<连接串>'` 占位符：`***` 形式的假密码会覆盖
+`PGPASSWORD` 且认证必失败，所以命令不逐字回显 —— 复制执行前把 `'<连接串>'` **整段**替换为本次
+使用的完整连接串。无密码的连接串（密码走 `PGPASSWORD` / `.pgpass`）原样回显，可直接执行。
+`sync install` 写出的调度条目一律 `0600`（条目里可能嵌入连接串密码）。
 
 ### `auth whoami` 能看到什么
 

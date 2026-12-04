@@ -7,7 +7,7 @@
 // 一个 rw Store —— 这正是被验证的契约，所以每个用例在 afterEach 必须 close。
 import { describe, it, expect, afterEach } from 'vitest'
 import { createPostgresStore } from '../../src/store/postgres.js'
-import type { Store, StoreConfig } from '../../src/store/types.js'
+import type { Store, StoreConfig, WriteTx } from '../../src/store/types.js'
 
 const PG_URL = process.env['QIYU_TEST_PG_URL']
 const describePg = PG_URL === undefined ? describe.skip : describe
@@ -104,6 +104,42 @@ describePg('PostgreSQL Store 写路径', () => {
       throw new Error('boom')
     })).rejects.toThrow('boom')
     expect(await s.count('tags')).toBe(0)
+  })
+
+  it('事务回调吞掉语句错误 → COMMIT 实为 ROLLBACK，transaction 必须拒绝', async () => {
+    const { cfg } = await setup()
+    const s = await open(cfg)
+    await s.init()
+    // 回调里 catch 掉一条会失败的 SQL 后继续返回：PG 的事务处于中止态，
+    // COMMIT 返回的完成标记是 ROLLBACK（2026-12-04 实测）——不得静默成功。
+    await expect(s.transaction(async (tx) => {
+      try { await tx.delete('tags', 'no_such_column = ?', [1]) } catch { /* 吞掉 */ }
+      return 'ok'
+    })).rejects.toMatchObject({ kind: 'internal' })
+    expect(await s.count('tags')).toBe(0)
+  })
+
+  it('迟到的事务续体在事务结束后被拒（不得变成自动提交写）', async () => {
+    const { cfg } = await setup()
+    const s = await open(cfg)
+    await s.init()
+    let late: WriteTx | undefined
+    await s.transaction(async (tx) => {
+      late = tx
+      await tx.upsert('tags', [{ id: 'x1', name: 'a', color: '#fff' }])
+    })
+    await expect(late!.delete('tags', 'id = ?', ['x1'])).rejects.toMatchObject({ kind: 'internal' })
+    expect(await s.count('tags')).toBe(1)
+  })
+
+  it('ro Store 的会话默认只读：写语句被服务端拒绝', async () => {
+    const { cfg } = await setup()
+    const rw = await open(cfg)
+    await rw.init()
+    await rw.close()
+    const ro = await open(cfg, 'ro')
+    await expect(ro.query('DELETE FROM tags')).rejects.toBeTruthy()
+    expect(await ro.count('tags')).toBe(0)
   })
 
   it('第二个 rw Store 立即 store_locked；ro Store 可打开', async () => {

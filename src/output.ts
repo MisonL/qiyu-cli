@@ -164,9 +164,9 @@ export function describeArgs(args: readonly string[]): string {
 export function storeInitCommand(path: string, profileFlag?: string, backendFlag?: string): string {
   // 档名随路径一起带出（口径同 syncRunCommand）：store init 也要落
   // profiles.<name>.robots / store.options，重建出的库才是同一组数据。
-  // C2-pg：postgres 的连接串含密码，hint 里只能出现脱敏形态（`user:***@host/db`）；
-  // 凭据由用户自己的 shell 环境/配置文件提供，逐字执行 hint 不会带出密码。
-  return `qiyu store init --db ${shellArg(redactConnString(path))}`
+  // C2-pg：含密码的连接串**不回显任何形态**（`***` 会覆盖 PGPASSWORD 且认证必失败，
+  // 逐字执行 hint 是死路）——命令里用占位符，替换契约见 README「PostgreSQL 权限建议」。
+  return `qiyu store init --db ${shellArg(dbArgFor(path))}`
     + (profileFlag === undefined ? '' : ` --profile ${shellArg(profileFlag)}`)
     // ⚠️ 后端同样必须回显（Codex 2026-12-01 评审 major）：`--backend sqlite` 建的库，
     // 恢复命令省略后端会在配置默认（duckdb）上建出**错误格式**的新库。只接显式来源
@@ -183,7 +183,7 @@ export function storeInitCommand(path: string, profileFlag?: string, backendFlag
  * 反而让恢复命令失败。
  */
 export function syncRunCommand(path: string, profileFlag?: string, backendFlag?: string): string {
-  return `qiyu sync run --db ${shellArg(redactConnString(path))}`
+  return `qiyu sync run --db ${shellArg(dbArgFor(path))}`
     + (profileFlag === undefined ? '' : ` --profile ${shellArg(profileFlag)}`)
     // 后端与 storeInitCommand 同一条规则：不回显显式 `--backend` 会落到配置默认后端上。
     + (backendFlag === undefined ? '' : ` --backend ${shellArg(backendFlag)}`)
@@ -200,6 +200,13 @@ export function syncRunCommand(path: string, profileFlag?: string, backendFlag?:
  */
 export interface StoreLocation {
   db?: string
+  /**
+   * 命令参数里的 `--db` 取值：普通路径/无密码连接串与 `db` 相同；**含密码的连接串**
+   * 用占位符 `<连接串>`（`db` 仍是脱敏后的展示形态）。分离两者是因为展示可以写
+   * `user:***@host/db`，而命令里写 `***` 会覆盖 PGPASSWORD、认证必失败（CodeRabbit
+   * 2026-12-04 major）——密码不能回显，命令就必须是占位符 + 替换契约。
+   */
+  dbArg?: string
   profile?: string
   /**
    * 本次**有显式来源**的后端（`resolveStoreConfig().backendFlag`，配置派生不传）——
@@ -228,19 +235,30 @@ export function storeLocationFromFlags(
 
 /** 已解析出的库路径/档名 → 定位（命令层 `opened` 的用法）。 */
 export function storeLocationOf(db: string, profile?: string, backend?: string): StoreLocation {
+  const red = redactConnString(db)
   return {
     // C2-pg：postgres 的「db」是连接串，密码不得出现在任何回显里（含 hint）。
-    db: redactConnString(db),
+    db: red,
+    ...(red !== db ? { dbArg: DB_ARG_PLACEHOLDER } : {}),
     ...(profile !== undefined ? { profile } : {}),
     ...(backend !== undefined ? { backend } : {}),
   }
+}
+
+/** 命令里含密码连接串的占位符（替换契约见 README「PostgreSQL 权限建议」）。 */
+export const DB_ARG_PLACEHOLDER = '<连接串>'
+
+/** 命令参数用：含密码的连接串 → 占位符；其余原样。 */
+function dbArgFor(path: string): string {
+  return redactConnString(path) === path ? path : DB_ARG_PLACEHOLDER
 }
 
 /** `--db <p> [--profile <q>]`（带前导空格）；两者都没有时返回空串。 */
 export function storeLocationFlags(loc?: StoreLocation): string {
   if (loc === undefined) return ''
   let s = ''
-  if (loc.db !== undefined) s += ` --db ${shellArg(loc.db)}`
+  const dbArg = loc.dbArg ?? loc.db
+  if (dbArg !== undefined) s += ` --db ${shellArg(dbArg)}`
   if (loc.profile !== undefined) s += ` --profile ${shellArg(loc.profile)}`
   if (loc.backend !== undefined) s += ` --backend ${shellArg(loc.backend)}`
   return s

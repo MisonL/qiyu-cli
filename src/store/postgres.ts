@@ -29,7 +29,7 @@ export const PG_DRIVER_SPEC = 'pg@8'
 
 // —— 最小结构化类型（不静态 import pg，未安装时仍可加载本模块）——
 interface PgField { name: string }
-interface PgResult { rows: unknown[][]; fields: PgField[]; rowCount: number | null }
+interface PgResult { rows: unknown[][]; fields: PgField[]; rowCount: number | null; command?: string }
 export interface PgClient {
   connect(): Promise<void>
   query(cfg: { text: string; values?: unknown[]; rowMode?: 'array' }): Promise<PgResult>
@@ -170,6 +170,12 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
     connectionString: cfg.path,
     connectionTimeoutMillis: 15_000,
   })
+  // 空闲连接被服务端断开时 pg.Client 会 emit 'error'；没有监听器 Node 会终止进程
+  //（2026-12-04 CodeRabbit major）。统一标记 broken，后续操作按连接失效交回。
+  ;(client as unknown as { on?: (ev: string, fn: (e: unknown) => void) => void }).on?.('error', () => {
+    broken ??= pgError(`PostgreSQL 连接已断开：${redactConnString(cfg.path)}`, 'internal',
+      '重新运行命令即可（会话会重新连接）')
+  })
   try {
     await client.connect()
   } catch (e) { openFailure(e, cfg.path) }
@@ -220,10 +226,10 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
     }
   }
 
-  const doExec = async (sql: string, txControl = false): Promise<void> => {
+  const doExec = async (sql: string, txControl = false): Promise<PgResult> => {
     if (!txControl && broken !== null) throw broken
     try {
-      await client.query({ text: sql })
+      return await client.query({ text: sql })
     } catch (e) { translate(e, cfg.path) }
   }
 
@@ -320,6 +326,10 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
     const assertProjection = (): void => {
       assertNotClosed()
       if (!als.getStore() || als.getStore() !== token) throw txEndedError()
+      // 只比对 ALS 令牌不够：迟到续体保留着本事务的令牌，但 activeTx 已结束或已换成
+      // 另一个事务（CodeRabbit 2026-12-04 major）。事务视图的每次操作都必须落在
+      // 「本事务仍是当前活动事务」时。
+      if (activeTx !== token) throw txEndedError()
       assertTxAlive()
     }
     return {
@@ -357,7 +367,13 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
             try {
               const r = await fn(makeTx(token))
               assertTxAlive()
-              await doExec('COMMIT', true)
+              const committed = await doExec('COMMIT', true)
+              // 中止状态的事务上 COMMIT 返回的完成标记是 ROLLBACK（2026-12-04 实测）：
+              // 回调吞掉了事务内的语句错误时必须如实报「已回滚」，不能静默成功。
+              if (committed.command !== 'COMMIT') {
+                throw pgError('事务已被 PostgreSQL 回滚：回调吞掉了事务内的语句错误', 'internal',
+                  '不要在事务回调里 catch 掉 SQL 错误后继续返回；让错误冒泡或显式重试')
+              }
               return r
             } catch (e) {
               markBroken(e)
@@ -511,6 +527,12 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
         '升级到 PostgreSQL 16 或更新版本（读路径依赖 pg_input_is_valid）')
     }
     await client.query({ text: "SET TIME ZONE 'UTC'" })
+    if (mode === 'ro') {
+      // 只读会话的第二道防线（CodeRabbit 2026-12-04 major）：不拿咨询锁的 ro Store
+      // 此前仍是可写会话 —— 内部 query() 若执行写语句会绕过写者排他。会话默认只读
+      // 让服务端直接拒绝（25006）；显式 SET 仍可翻转，故它只是纵深防御的一层。
+      await client.query({ text: 'SET default_transaction_read_only = on' })
+    }
     if (mode === 'rw') {
       const got = await client.query({ text: LOCK_SQL, rowMode: 'array' })
       if (got.rows[0]?.[0] !== true) {

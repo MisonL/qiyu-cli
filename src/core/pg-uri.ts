@@ -19,6 +19,11 @@ export function isPostgresUri(p: string): boolean {
  */
 export function redactConnString(p: string): string {
   if (!isPostgresUri(p)) return p
+  return redactQueryPasswords(redactUserinfoPassword(p))
+}
+
+/** userinfo 里的密码：`postgres://user:secret@host/db` → `postgres://user:***@host/db`。 */
+function redactUserinfoPassword(p: string): string {
   const m = /^(postgres(?:ql)?:\/\/)([^/]*)@/i.exec(p)
   if (m === null) return p
   const head = m[1]!
@@ -26,6 +31,28 @@ export function redactConnString(p: string): string {
   const colon = userinfo.indexOf(':')
   if (colon === -1) return p
   return `${head}${userinfo.slice(0, colon)}:***@${p.slice(m[0].length)}`
+}
+
+/**
+ * 查询参数里的密码：node-postgres 会把 `?password=…`（及 `sslpassword`）当连接配置，
+ * 实测能直接连上（2026-12-04）。只替换**值**，其余字节原样保留（键名按解码后比较，
+ * 大小写不敏感 —— `?%70assword=x` 与 `?PASSWORD=x` 同样按密码处理）。
+ */
+function redactQueryPasswords(p: string): string {
+  const q = p.indexOf('?')
+  if (q === -1) return p
+  const hash = p.indexOf('#', q)
+  const end = hash === -1 ? p.length : hash
+  const parts = p.slice(q + 1, end).split('&').map((pair) => {
+    const eq = pair.indexOf('=')
+    if (eq === -1) return pair
+    const rawKey = pair.slice(0, eq)
+    let key = rawKey
+    try { key = decodeURIComponent(rawKey) } catch { /* 保留原样 */ }
+    const k = key.toLowerCase()
+    return k === 'password' || k === 'sslpassword' ? `${rawKey}=***` : pair
+  })
+  return p.slice(0, q + 1) + parts.join('&') + p.slice(end)
 }
 
 /**

@@ -78,10 +78,11 @@ function scanTokens(sql: string): { words: string[]; statements: number } {
   while (i < len) {
     const ch = sql[i]!
     if (/\s/.test(ch)) { i++; continue }
-    // 行注释
+    // 行注释：PostgreSQL 的 non_newline = [^\n\r] —— **\r 也终止注释**
+    // （2026-12-04 实测：`SELECT 1 --x\r; SELECT 2` 在服务端是两条语句）。
     if (ch === '-' && sql[i + 1] === '-') {
-      const nl = sql.indexOf('\n', i)
-      i = nl === -1 ? len : nl + 1
+      const m = /[\r\n]/.exec(sql.slice(i))
+      i = m === null ? len : i + m.index + 1
       continue
     }
     // 块注释（可嵌套）
@@ -123,6 +124,7 @@ function scanTokens(sql: string): { words: string[]; statements: number } {
       continue
     }
     if (ch === '"') {
+      const start = i + 1
       i++
       while (i < len) {
         if (sql[i] === '"') {
@@ -131,7 +133,10 @@ function scanTokens(sql: string): { words: string[]; statements: number } {
         }
         i++
       }
-      pushWord('Q')
+      // 带 Q: 前缀保留内容：语句头判据仍把它当「非关键字」（`"SELECT"` 不会被误放行），
+      // 而 EXPLAIN 选项判据需要看见 `"analyze"` 这类带引号的选项名（2026-12-04 实测
+      // `EXPLAIN ("analyze") SELECT …` 会真的执行内层）。
+      pushWord('Q:' + sql.slice(start, Math.max(start, i - 1)))
       continue
     }
     if (ch === '$') {
@@ -188,16 +193,23 @@ export function analyzeStatement(sql: string): StatementAnalysis {
   let explainAnalyze = false
   if (keyword === 'EXPLAIN') {
     // EXPLAIN [ ( option [, ...] ) ] statement —— 只看括号参数与紧随的关键字。
+    // ⚠️ PostgreSQL 同时接受 **ANALYSE** 拼写与**带引号的选项名**（`EXPLAIN ("analyze") …`），
+    // 两者都会真的执行内层（2026-12-04 实测）；判据必须按规范化后的选项名比较。
+    const isAnalyze = (w: string): boolean => {
+      const name = w.startsWith('Q:') ? w.slice(2) : w
+      const up = name.toUpperCase()
+      return up === 'ANALYZE' || up === 'ANALYSE'
+    }
     let k = 1
     if (words[k] === '(') {
       k++
       while (k < words.length && words[k] !== ')') {
-        if (words[k]!.toUpperCase() === 'ANALYZE') explainAnalyze = true
+        if (isAnalyze(words[k]!)) explainAnalyze = true
         k++
       }
       k++ // 跳过 ')'
     }
-    if (words[k]?.toUpperCase() === 'ANALYZE') explainAnalyze = true
+    if (words[k] !== undefined && isAnalyze(words[k]!)) explainAnalyze = true
     if (explainAnalyze) {
       throw sandboxError('usage', 'EXPLAIN ANALYZE 会执行内层语句，已被只读沙箱拒绝', {
         code: 'sandbox_blocked',
@@ -272,6 +284,13 @@ export async function openPostgresSandbox(cfg: StoreConfig, deps: PgSandboxDeps 
   const connect = async (): Promise<PgClient> => {
     if (client !== null) return client
     const c = new mod.Client({ connectionString: cfg.path, connectionTimeoutMillis: 15_000 })
+    // 服务端在两次查询之间断开时，pg.Client 会 emit 'error'；没有监听器 Node 会直接
+    // 终止进程（2026-12-04 CodeRabbit major）。监听器只把当前 client 标记为失效，
+    // 下一次 run 走 connect() 重连。
+    ;(c as unknown as { on?: (ev: string, fn: (e: unknown) => void) => void }).on?.('error', () => {
+      if (client === c) client = null
+      try { void c.end() } catch { /* 忽略 */ }
+    })
     try {
       await c.connect()
       await c.query({ text: "SET TIME ZONE 'UTC'" })
@@ -298,7 +317,10 @@ export async function openPostgresSandbox(cfg: StoreConfig, deps: PgSandboxDeps 
     if (!Number.isInteger(limit) || limit < 1 || limit > 10000) {
       throw sandboxError('usage', `limit 必须是 1–10000 的整数（收到 ${String(opts.limit)}）`, { code: 'query_error' })
     }
-    const timeoutMs = opts.timeoutMs ?? 0
+    // 与 duckdb / sqlite 沙箱同口径：默认 30s（0 仅由调用方显式传入）。
+    // 元数据命令（db tables / stats fields / resolve）不传 timeoutMs —— 默认 0 会让
+    // statement_timeout=0 完全关掉服务端超时（CodeRabbit 2026-12-04 major）。
+    const timeoutMs = opts.timeoutMs ?? 30_000
     if (!Number.isInteger(timeoutMs) || timeoutMs < 0) {
       throw sandboxError('usage', `timeoutMs 必须是非负数（0 = 无超时，收到 ${String(opts.timeoutMs)}）`, { code: 'query_error' })
     }
@@ -315,7 +337,11 @@ export async function openPostgresSandbox(cfg: StoreConfig, deps: PgSandboxDeps 
       try {
         // ② 事务层：三条消息构成不可分割的临界区（runExclusive 保证不交错）。
         await c.query({ text: 'BEGIN READ ONLY' })
-      } catch (e) { throw openError(e, shown) }
+      } catch (e) {
+        // BEGIN 失败（连接已断）时缓存的 client 不可再用：丢弃，下一次 run 重连。
+        await dropClient()
+        throw openError(e, shown)
+      }
       try {
         await c.query({ text: `SET LOCAL statement_timeout = ${timeoutMs}` })
         let res: PgResult

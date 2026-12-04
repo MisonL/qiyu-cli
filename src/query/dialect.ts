@@ -155,7 +155,9 @@ const SQLITE: QueryDialect = {
 // 同名函数，无前缀调用会被 search_path 解析到它；加前缀后与会话 search_path 无关。
 // `pg_input_is_valid` 等价于 DuckDB 的 TRY_CAST：非法日历日为 false、T24:00 为 true
 //（与 DuckDB 同为接受，属既有未覆盖边界）。
-const pgValid = (x: string, ty: string): string => `pg_catalog.pg_input_is_valid(${x}, '${ty}')`
+// ⚠️ 入参显式 `::text`：pg_input_is_valid 只接受 text（bigint 列直接传会 42883，
+// 2026-12-04 实测）。声明表的时间列都是 VARCHAR，`::text` 对它们是恒等变换。
+const pgValid = (x: string, ty: string): string => `pg_catalog.pg_input_is_valid(${x}::text, '${ty}')`
 /** epoch-ms：按**取整后**的值判 int64 范围（DuckDB TRY_CAST 三段规则的 PG 形态）。 */
 const pgBigIntKey = (col: string): string =>
   `(CASE WHEN ${pgValid(col, 'numeric')} `

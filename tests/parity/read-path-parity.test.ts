@@ -127,6 +127,9 @@ function norm(
     .split(JSON.stringify(altPath ?? path).slice(1, -1)).join('<db>')
     .split(altPath ?? path).join('<db>')
     .split(`--backend ${backend}`).join('--backend <backend>')
+    // CodeRabbit 2026-12-04：含密码连接串的恢复命令改用 `'<连接串>'` 占位符，
+    // 而 duckdb / sqlite 后端仍回显库路径 —— 两侧的命令形态都要归一成 <db>。
+    .split("'<连接串>'").join("<db>")
   return JSON.parse(text) as Record<string, unknown>
 }
 

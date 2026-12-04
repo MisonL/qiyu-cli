@@ -18,7 +18,9 @@ C2-pg（PostgreSQL 写后端与只读沙箱）：`--backend postgres` 在写路�
   `sync` 全族在该后端上工作。写者排他 = 会话级咨询锁（`pg_try_advisory_lock`，键 = 常量 +
   当前库名）：同一数据库的第二个写者**立即** `store_locked`（不排队）；进程退出或被杀时锁随
   连接自动释放，读者不受影响。驱动 `pg` 为 optionalDependency（缺失时给安装指引）；
-  密码在全部输出与 hint 中脱敏（`redactConnString` 唯一实现点）。
+  密码在全部输出与 hint 中脱敏（`redactConnString` 唯一实现点，含 `?password=` / `?sslpassword=`
+  查询参数形态）；含密码连接串的恢复命令用 `'<连接串>'` 占位符（假密码 `***` 会覆盖 PGPASSWORD），
+  `sync install` 写出的调度条目一律 `0600`。
 - **PostgreSQL 只读沙箱**：三层 —— 词法级单语句判据 + 语句头白名单（`SELECT` / `WITH` /
   `VALUES` / `EXPLAIN`）、每次查询 `BEGIN READ ONLY → 语句 → ROLLBACK` 临界区（`set_config`
   翻转会话默认值也翻不动显式只读事务）、权限层（README「PostgreSQL 权限建议」的最小权限角色）。
@@ -36,7 +38,8 @@ C2-pg（PostgreSQL 写后端与只读沙箱）：`--backend postgres` 在写路�
 
 ### 已知边界
 
-- 结果集 32 MiB 字节护栏目前只在 postgres 沙箱（duckdb / sqlite 为流式读取，未加同款护栏）。
+- 结果集 32 MiB 字节护栏目前只在 postgres 沙箱（duckdb / sqlite 为流式读取，未加同款护栏），
+  且在结果缓冲后检查：行数已被 LIMIT 限制，单行极大值仍可能先占内存。
 - `json/jsonb` 列（仅 `--sql` 通道）按对象返回；duckdb 为字符串形态。
 - `T24:00` 时间写法 PG 与 DuckDB 同样接受（既有未覆盖边界，未纳入 parity 夹具）。
 - superuser / 高权限连接可读服务器文件、执行 `COPY TO PROGRAM` —— 只读命令请用最小权限角色，
