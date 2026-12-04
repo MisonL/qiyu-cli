@@ -5,6 +5,29 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.5.1] - 2026-12-04
+
+### 修复
+
+- **`store init --backend postgres` 不再在当前工作目录建目录**（0.5.0 已发布缺陷）：
+  postgres 的 `--db` 是连接串而非文件，但文件前置检查未跳过 —— `lstat` 对 URI 报
+  ENOENT 被当成「文件不存在」，随后 `mkdirSync(dirname(URI))` 建出
+  `postgres:/<user>:<password>@host:port/` 目录，目录名里就是明文密码。现按
+  `isPostgresUri` 整体跳过文件前置检查。
+- **message / hint 全链路脱敏**：`query --table` 脏值 warning 的恢复 hint、`stats fields`
+  与 `resolve` 的缺表 message、`store status` 的 schemaVersion message 此前会把连接串
+  原始形态（含密码）拼进 stdout；统一改走 `storeLocationOf` / `displayStorePath`。
+- **前置阶段占位符口径对齐**：`storeLocationFromFlags` 只脱敏、不写 `dbArg`，诊断 hint
+  会给出带 `***` 假密码的不可执行命令；现与 `storeLocationOf` 同为 `<连接串>` 占位符。
+- **`sync run` 的 `storeLocation` 只存脱敏形态**（当前只渲染 profile/backend，属纵深防御）。
+- `tsconfig.test.json` 排除 setup-warm 测试的一次性探针文件，修并发 `tsc` 的 TS6053 竞态。
+
+### 测试
+
+- 新增真 PG 回归：`store init` 不产生任何文件、`store status` 与缺表 message 脱敏、
+  `query --table` 脏值 hint 用占位符且输出不含口令（原文与 percent-encoded 两种形态）。
+  口令夹具要求 ≥8 位的独特口令——空口令会让「输出不含口令」断言恒真而静默失效。
+
 ## [0.5.0] - 2026-12-04
 
 > 2026-12-04 发布：tag `v0.5.0`（指向 main `15485e1`，签名验证通过）+ npm publish
