@@ -97,6 +97,16 @@ describe('resolveStoreConfig：postgres 连接串', () => {
     })
     expect(config.path).toBe(join(home, 'data/q.sqlite'))
   })
+
+  it('URI 但后端不是 postgres → 解析点拒绝，点名来源与后端（2026-12-04 评审 P1）', () => {
+    // 旧行为把 URI 当相对路径拼到 home 下，随后 store init 建出目录名含明文密码的目录
+    expect(() => resolveStoreConfig({ home, flags: { db: URI } }))
+      .toThrow(/PostgreSQL 连接串（来自 --db），但当前后端是 duckdb/)
+    expect(() => resolveStoreConfig({ home, flags: { db: URI, backend: 'sqlite' } }))
+      .toThrow(/当前后端是 sqlite/)
+    expect(() => resolveStoreConfig({ home, env: { QIYU_DB_PATH: URI } }))
+      .toThrow(/来自 QIYU_DB_PATH/)
+  })
 })
 
 describe('位置回显与 statGuard', () => {

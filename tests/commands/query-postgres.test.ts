@@ -76,6 +76,8 @@ describePg('query --table（postgres）：脏值 warning 的凭据卫生', () =>
     expect(pw.length).toBeGreaterThanOrEqual(8)
     expect(out).toContain('不符合约定形态')
     expect(out).toContain('<连接串>')
+    // 占位符必须带替换契约（出口统一追加，2026-12-04 评审 P2）
+    expect(out).toContain('整段替换')
     expect(out).not.toContain(pw)
     expect(out).not.toContain(encodeURIComponent(pw))
   })

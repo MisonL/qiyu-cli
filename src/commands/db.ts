@@ -235,7 +235,7 @@ export async function openGuardedSession(
     const versionColumns = names.some((n) => sameObjectName('schema_version', n))
       ? (await catalogSchemaVersionColumns(metaHint))
       : undefined
-    const missing = schemaVersionMissing(config.path, names, versionColumns)
+    const missing = schemaVersionMissing(config.path, names, versionColumns, backendFlag)
     if (missing !== null) {
       await session.close()
       return { exit: fail(missing) }

@@ -253,6 +253,28 @@ export function storeLocationOf(db: string, profile?: string, backend?: string):
 /** 命令里含密码连接串的占位符（替换契约见 README「PostgreSQL 权限建议」）。 */
 export const DB_ARG_PLACEHOLDER = '<连接串>'
 
+/**
+ * hint 里出现 `<连接串>` 时必须附带的替换契约（2026-12-04 独立评审 P2）。
+ *
+ * hint 是给 Agent **逐字执行**的动作：占位符不说明，Agent 可能真的执行
+ * `--db '<连接串>'` —— 不带 backend 时会在 HOME 下建出一个垃圾库，带 backend 时
+ * 得到「连接串必须以 postgres:// 开头」的用法错误。与 `SQL_ARG_REPLACE_NOTE`
+ * 同一先例：凡是 hint 里放占位符，就必须把「整段替换」说出来。
+ */
+export const DB_ARG_REPLACE_NOTE =
+  "`'<连接串>'` 要整段替换成你真实的 PostgreSQL 连接串（含密码，按你的 shell 规则引号化），不要逐字执行"
+
+/**
+ * 出口统一补契约（唯一实现点）：hint 含占位符就追加说明。
+ *
+ * ⚠️ 刻意放在 `fail()` 这一唯一错误出口，而不是逐个 hint 调用点补：调用点有
+ * 十余处且会继续新增，逐点补必然漏（本项目「同一规则复制到多处」的老病）。
+ */
+function withDbArgContract(hint: string): string {
+  if (!hint.includes(DB_ARG_PLACEHOLDER) || hint.includes(DB_ARG_REPLACE_NOTE)) return hint
+  return hint + '（' + DB_ARG_REPLACE_NOTE + '）'
+}
+
 /** 命令参数用：含密码的连接串 → 占位符；其余原样。 */
 function dbArgFor(path: string): string {
   return redactConnString(path) === path ? path : DB_ARG_PLACEHOLDER
@@ -493,7 +515,7 @@ export function fail(error: ErrorInput): number {
     code: sanitizeMessage(error.code), kind: error.kind, retryable: error.retryable,
     message: sanitizeMessage(error.message),
   }
-  if (error.hint) e.hint = sanitizeMessage(error.hint)
+  if (error.hint) e.hint = sanitizeMessage(withDbArgContract(error.hint))
   if (error.candidates) e.candidates = sanitizeDeep(error.candidates) as unknown[]
   if (error.preview) e.preview = sanitizeDeep(error.preview)
   if (error.retryAfter) e.retry_after = error.retryAfter

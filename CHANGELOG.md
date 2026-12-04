@@ -9,24 +9,40 @@
 
 ### 修复
 
+- **URI 漏带 `--backend postgres` 时在解析点拒绝**（独立评审 P1，实测复现）：旧行为把
+  `postgres://…` 当相对文件路径拼到 HOME 下（前缀不再是 `postgres://`），随后
+  `store init` 建出目录名含明文密码的目录、`path` 与缺库 message 原样回显密码，并在
+  duckdb/sqlite 后端上建出一个垃圾库。现在 `resolveStoreConfig`（唯一解析点）直接
+  拒绝并点名来源（`--db` / `QIYU_DB_PATH` / 配置文件）与当前后端。
 - **`store init --backend postgres` 不再在当前工作目录建目录**（0.5.0 已发布缺陷）：
   postgres 的 `--db` 是连接串而非文件，但文件前置检查未跳过 —— `lstat` 对 URI 报
   ENOENT 被当成「文件不存在」，随后 `mkdirSync(dirname(URI))` 建出
   `postgres:/<user>:<password>@host:port/` 目录，目录名里就是明文密码。现按
-  `isPostgresUri` 整体跳过文件前置检查。
+  `isPostgresUri` 整体跳过文件前置检查（并抽成具名函数，消除大段不缩进语句）。
 - **message / hint 全链路脱敏**：`query --table` 脏值 warning 的恢复 hint、`stats fields`
   与 `resolve` 的缺表 message、`store status` 的 schemaVersion message 此前会把连接串
   原始形态（含密码）拼进 stdout；统一改走 `storeLocationOf` / `displayStorePath`。
+- **空库恢复 hint 补回显式 `--backend`**（独立评审 P2）：`db tables` / `query` /
+  `stats` / `resolve` 经 `openGuardedSession` 得到的 `store init` 恢复命令曾丢失
+  显式后端，照 hint 执行会落到配置默认后端（并与上一条的 URI 误用叠加）。
+- **hint 里的 `<连接串>` 统一附替换契约**（独立评审 P2）：占位符现在在错误出口
+  （`fail()`）统一追加「整段替换」说明，Agent 不会把 `'<连接串>'` 当真实参数执行；
+  与 `'<SQL>'` 占位符同一先例，单点实现不依赖各调用点自觉。
 - **前置阶段占位符口径对齐**：`storeLocationFromFlags` 只脱敏、不写 `dbArg`，诊断 hint
   会给出带 `***` 假密码的不可执行命令；现与 `storeLocationOf` 同为 `<连接串>` 占位符。
+- `db tables` 的库漂移 hint 改用 `dbArg`（潜伏的 `***` 假密码出口，评审 P3）。
 - **`sync run` 的 `storeLocation` 只存脱敏形态**（当前只渲染 profile/backend，属纵深防御）。
 - `tsconfig.test.json` 排除 setup-warm 测试的一次性探针文件，修并发 `tsc` 的 TS6053 竞态。
 
 ### 测试
 
-- 新增真 PG 回归：`store init` 不产生任何文件、`store status` 与缺表 message 脱敏、
+- 新增真 PG 回归：`store init` 不产生任何文件、`store status` / `db tables` 与缺表
+  message 脱敏（`db tables` 同时断言 hint 带 `--backend postgres` 与替换契约）、
   `query --table` 脏值 hint 用占位符且输出不含口令（原文与 percent-encoded 两种形态）。
   口令夹具要求 ≥8 位的独特口令——空口令会让「输出不含口令」断言恒真而静默失效。
+- 新增无 PG 依赖的命令级回归 `tests/commands/store-uri-guard.test.ts`：URI 漏带后端
+  （默认 / 显式 sqlite / 环境变量三种来源）→ 退出 2、cwd 与 HOME 不产生任何文件、
+  输出不回显口令。
 
 ## [0.5.0] - 2026-12-04
 

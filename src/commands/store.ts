@@ -134,6 +134,70 @@ function schemaVersionNumber(raw: unknown): { value: number; warning?: string } 
   }
 }
 
+/**
+ * `store init` 的文件前置检查（spec §7.1 步骤 2；验收 41）——**只对文件后端调用**。
+ *
+ * postgres 的 path 是连接串、不是文件，调用方必须先用 `isPostgresUri` 跳过本函数
+ * （2026-12-04 发布后自查：漏跳过时 `mkdirSync(dirname(URI))` 会建出目录名含明文
+ * 密码的目录）。返回 null = 通过；否则返回已经渲染好错误信封的退出码。
+ */
+function fileStoreInitPrecheck(path: string): number | null {
+  // ⚠️ lstat 异常按 errno 分流（K 组 M3）：只有 ENOENT 才是「不存在 → DuckDB 会创建」；
+  // EACCES/ELOOP/ENAMETOOLONG 等是**可访问性问题**，直接归因给 Agent——否则 DuckDB
+  // 的英文底层错误经 internal 兜底透出，Agent 拿不到「检查权限」这个可操作归因。
+  let st: ReturnType<typeof lstatSync> | undefined
+  try { st = lstatSync(path) } catch (e) {
+    const code = (e as { code?: string }).code
+    // ⚠️ ENOTDIR 与 ENOENT 同样放行（测试为权威的偏离声明：brief 原文只放行 ENOENT，
+    // 但 `--db blocker/sub/q.db`（blocker 是普通文件）lstat 抛 ENOTDIR，会被这里的
+    // 「无法访问」拦截，永远到不了「无法创建父目录」分支 —— 父路径是普通文件正是
+    // 验收 41 的注入场景）。两者都交给下方 mkdirSync 真正失败时归因。
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      return fail({ code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
+        message: `无法访问 ${path}：${e instanceof Error ? e.message : String(e)}`,
+        hint: '请检查路径权限（父目录无执行权限/链接循环/路径过长都会导致无法访问）' })
+    }
+  }
+  if (st !== undefined && st.isFile() === false && st.isDirectory() === true) {
+    // ⚠️ 两处「非普通文件」文案走 `store-precheck.ts` 的 `nonRegularFileHint`（2026-10-31
+    // 单一实现点）——此前 init/status 与 db/sync 各写各的，`!isFile()` 这个判据
+    // 覆盖了目录 / FIFO / 设备 / 套接字 四种成因，而 status 只按「目录」写死文案，
+    // 对 FIFO 说出「你传了个目录」（假话）。init 的结构不并入共享实现（它的
+    // lstat/符号链接拒绝/建父目录是写路径特有），但这段文案与 status/db/sync 同源。
+    return fail({ code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
+      message: `不是普通文件：${path}`, hint: nonRegularFileHint(true) })
+  }
+  if (st !== undefined && st.isFile() === false && st.isSymbolicLink() === false && st.isDirectory() === false) {
+    // 其它特殊文件（设备/套接字等）同样拒绝
+    return fail({ code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
+      message: `不是普通文件：${path}`, hint: nonRegularFileHint(false) })
+  }
+  if (st !== undefined && st.isSymbolicLink() === true) {
+    // ⚠️ 这条检查**不是安全边界**（历史审查 PR#4「Symlink checks can be bypassed」复核）：
+    // `lstat` 与随后 DuckDB 的 `create` 之间仍有 TOCTOU 窗口，能把路径换成链接的进程
+    // 同样能直接改写库里内容 —— 那已经是"同一用户权限下的任意文件写"，不是本 CLI 能靠
+    // 一次 lstat 拦住的威胁。DuckDB 的打开接口没有 `O_NOFOLLOW` 之类的入口，所以这里
+    // 只做**防误用**（用户/脚本把 --db 指到链接上时立刻说清楚），并在测试里钉住拒绝行为
+    // （tests/commands/store.test.ts 的「--db 是符号链接」用例）。不要把它当成安全承诺写进
+    // 文档；真要防篡改，正确做法是给库文件与父目录设权限（0600/0700）。
+    return fail({ code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
+      message: `目标是符号链接：${path}`, hint: '--db 目标是符号链接，请给出真实路径' })
+  }
+  // 父目录不存在 → mkdirSync(recursive)；失败 → 退出码 1、message 含路径与底层原因
+  const parent = dirname(path)
+  try { mkdirSync(parent, { recursive: true }) } catch (e) {
+    // ⚠️ message 同时含父目录与目标库完整路径（测试为权威的偏离声明：brief 原文
+    // 只含 parent，但验收 41 断言 message 含完整 --db 路径 —— Agent 拿到错误要能
+    // 对回自己传的参数）。
+    return fail({ code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
+      message: `无法创建父目录 ${parent}（目标文件 ${path}）：${e instanceof Error ? e.message : String(e)}`,
+      hint: '请检查父目录权限，或用 --db 换一个可写的路径' })
+  }
+  // ⚠️ 魔数在偏移 8（前 8 字节是块校验和）——不自写魔数检查，交给 DuckDB 打开时校验：
+  // 非 DuckDB 文件打开即抛 "not a valid DuckDB database"，由 thrownToExit 映射。
+  return null
+}
+
 export async function storeCommand(argv: string[]): Promise<number> {
   setPretty(false) // G1：每条命令入口重置输出格式 —— 同一进程内多次 run（测试）不残留上一条命令的开关。
   const [sub, ...rest] = argv
@@ -206,60 +270,8 @@ export async function storeCommand(argv: string[]): Promise<number> {
     // 当前工作目录建出 `postgres:/<user>:<password>@host:port/` 目录（2026-12-04
     // 发布后自查实测，目录名里就是明文密码）。
     if (!isPostgresUri(config.path)) {
-    // 文件前置检查（spec §7.1 步骤 2；验收 41）
-    // ⚠️ lstat 异常按 errno 分流（K 组 M3）：只有 ENOENT 才是「不存在 → DuckDB 会创建」；
-    // EACCES/ELOOP/ENAMETOOLONG 等是**可访问性问题**，直接归因给 Agent——否则 DuckDB
-    // 的英文底层错误经 internal 兜底透出，Agent 拿不到「检查权限」这个可操作归因。
-    let st: ReturnType<typeof lstatSync> | undefined
-    try { st = lstatSync(config.path) } catch (e) {
-      const code = (e as { code?: string }).code
-      // ⚠️ ENOTDIR 与 ENOENT 同样放行（测试为权威的偏离声明：brief 原文只放行 ENOENT，
-      // 但 `--db blocker/sub/q.db`（blocker 是普通文件）lstat 抛 ENOTDIR，会被这里的
-      // 「无法访问」拦截，永远到不了「无法创建父目录」分支 —— 父路径是普通文件正是
-      // 验收 41 的注入场景）。两者都交给下方 mkdirSync 真正失败时归因。
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-        return fail({ code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
-          message: `无法访问 ${config.path}：${e instanceof Error ? e.message : String(e)}`,
-          hint: '请检查路径权限（父目录无执行权限/链接循环/路径过长都会导致无法访问）' })
-      }
-    }
-    if (st !== undefined && st.isFile() === false && st.isDirectory() === true) {
-      // ⚠️ 两处「非普通文件」文案走 `store-precheck.ts` 的 `nonRegularFileHint`（2026-10-31
-      // 单一实现点）——此前 init/status 与 db/sync 各写各的，`!isFile()` 这个判据
-      // 覆盖了目录 / FIFO / 设备 / 套接字 四种成因，而 status 只按「目录」写死文案，
-      // 对 FIFO 说出「你传了个目录」（假话）。init 的结构不并入共享实现（它的
-      // lstat/符号链接拒绝/建父目录是写路径特有），但这段文案与 status/db/sync 同源。
-      return fail({ code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
-        message: `不是普通文件：${config.path}`, hint: nonRegularFileHint(true) })
-    }
-    if (st !== undefined && st.isFile() === false && st.isSymbolicLink() === false && st.isDirectory() === false) {
-      // 其它特殊文件（设备/套接字等）同样拒绝
-      return fail({ code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
-        message: `不是普通文件：${config.path}`, hint: nonRegularFileHint(false) })
-    }
-    if (st !== undefined && st.isSymbolicLink() === true) {
-      // ⚠️ 这条检查**不是安全边界**（历史审查 PR#4「Symlink checks can be bypassed」复核）：
-      // `lstat` 与随后 DuckDB 的 `create` 之间仍有 TOCTOU 窗口，能把路径换成链接的进程
-      // 同样能直接改写库里内容 —— 那已经是"同一用户权限下的任意文件写"，不是本 CLI 能靠
-      // 一次 lstat 拦住的威胁。DuckDB 的打开接口没有 `O_NOFOLLOW` 之类的入口，所以这里
-      // 只做**防误用**（用户/脚本把 --db 指到链接上时立刻说清楚），并在测试里钉住拒绝行为
-      // （tests/commands/store.test.ts 的「--db 是符号链接」用例）。不要把它当成安全承诺写进
-      // 文档；真要防篡改，正确做法是给库文件与父目录设权限（0600/0700）。
-      return fail({ code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
-        message: `目标是符号链接：${config.path}`, hint: '--db 目标是符号链接，请给出真实路径' })
-    }
-    // 父目录不存在 → mkdirSync(recursive)；失败 → 退出码 1、message 含路径与底层原因
-    const parent = dirname(config.path)
-    try { mkdirSync(parent, { recursive: true }) } catch (e) {
-      // ⚠️ message 同时含父目录与目标库完整路径（测试为权威的偏离声明：brief 原文
-      // 只含 parent，但验收 41 断言 message 含完整 --db 路径 —— Agent 拿到错误要能
-      // 对回自己传的参数）。
-      return fail({ code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
-        message: `无法创建父目录 ${parent}（目标文件 ${config.path}）：${e instanceof Error ? e.message : String(e)}`,
-        hint: '请检查父目录权限，或用 --db 换一个可写的路径' })
-    }
-    // ⚠️ 魔数在偏移 8（前 8 字节是块校验和）——不自写魔数检查，交给 DuckDB 打开时校验：
-    // 非 DuckDB 文件打开即抛 "not a valid DuckDB database"，由 thrownToExit 映射。
+      const blocked = fileStoreInitPrecheck(config.path)
+      if (blocked !== null) return blocked
     }
     let store
     try {

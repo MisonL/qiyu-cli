@@ -283,6 +283,17 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
         + '不接受文件路径与 key=value 形态（密码脱敏只覆盖 URI）')
     }
   }
+  // ⚠️ 逆守卫（2026-12-04 独立评审 P1，实测复现）：URI 只有在 postgres 后端下才是
+  // 连接串。漏带 `--backend postgres`（或配置默认 duckdb）时，旧行为把 URI 当相对
+  // 路径拼到 home 下（expandHome/join），前缀不再是 `postgres://` —— 后续所有脱敏
+  // （redactConnString）与「非文件」判据（isPostgresUri）全部失配：`store init` 会
+  // 建出目录名含明文密码的目录，`path` 与缺库 message 原样回显密码，并在错误后端上
+  // 建出一个空库。这里在唯一解析点拒绝，一处修全命令。
+  if (rawBackend !== 'postgres' && isPostgresUri(rawPath)) {
+    throw new Error(`数据库路径是 PostgreSQL 连接串（来自 ${path.source}），但当前后端是 ${rawBackend}。`
+      + '连接串不是文件路径：请加 --backend postgres（或设 QIYU_STORE_BACKEND=postgres）；'
+      + '若确实要用文件后端，请换普通文件路径')
+  }
 
   // 相对路径（内置默认 relPath）按 home 解析；~ 前缀展开为 home（M-6）
   // ⚠️ 刻意不按 cwd 解析（2026-11-07 审查）：`--db` 的值会被固化进**调度条目**

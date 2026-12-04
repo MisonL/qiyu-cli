@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { storeCommand } from '../../src/commands/store.js'
 import { statsCommand } from '../../src/commands/stats.js'
+import { dbCommand } from '../../src/commands/db.js'
 
 vi.setConfig({ testTimeout: 60_000 })
 
@@ -24,6 +25,9 @@ const dbs: string[] = []
 let home = ''
 let out = ''
 let cwd = ''
+// 恢复**原始** cwd 而不是切到 tmpdir()：同进程后续用例/文件不该继承本文件的临时目录
+//（CodeRabbit/独立评审 P3，2026-12-04）。
+const origCwd = process.cwd()
 
 async function adminQuery(url: string, sql: string): Promise<void> {
   const mod = await import(PG_PACKAGE) as { default?: { Client: new (cfg: unknown) => never }; Client?: new (cfg: unknown) => never }
@@ -65,7 +69,7 @@ beforeEach(() => {
   captureSinks((s) => { out += s }, () => {})
 })
 afterEach(async () => {
-  process.chdir(tmpdir())
+  process.chdir(origCwd)
   vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals()
   rmSync(home, { recursive: true, force: true })
   rmSync(cwd, { recursive: true, force: true })
@@ -89,7 +93,7 @@ describePg('store init/status（postgres）：文件面与凭据卫生', () => {
     expect(out).not.toContain(encodeURIComponent(pw))
   })
 
-  captureIt('空库 store status：message/hint 均不回显密码，hint 用占位符', async () => {
+  captureIt('空库 store status：message/hint 均不回显密码，hint 用占位符并附替换契约', async () => {
     const url = await newDb()
     const pw = distinctivePassword(url)
     out = ''
@@ -97,8 +101,24 @@ describePg('store init/status（postgres）：文件面与凭据卫生', () => {
     expect(code).toBe(1)
     expect(out).toContain('数据库结构不完整')
     expect(out).toContain('<连接串>')
+    // 占位符必须带替换契约（出口统一追加，2026-12-04 评审 P2）
+    expect(out).toContain('整段替换')
     expect(out).not.toContain(pw)
     expect(out).not.toContain(encodeURIComponent(pw))
+  })
+
+  captureIt('空库 db tables：恢复 hint 带显式 --backend（否则照 hint 执行会落到文件后端）', async () => {
+    const url = await newDb()
+    const pw = distinctivePassword(url)
+    out = ''
+    const code = await dbCommand(['tables', '--backend', 'postgres', '--db', url])
+    expect(code).toBe(1)
+    const parsed = JSON.parse(out) as { error: { message: string; hint?: string } }
+    expect(parsed.error.message).toContain('数据库结构不完整')
+    // 2026-12-04 评审 P2：openGuardedSession 曾漏传 backendFlag，空库 hint 不带 --backend
+    expect(parsed.error.hint).toContain('--backend postgres')
+    expect(parsed.error.hint).toContain('<连接串>')
+    expect(out).not.toContain(pw)
   })
 
   captureIt('缺表 stats fields：message 里的库位置已脱敏', async () => {

@@ -556,7 +556,7 @@ export function driftFailureFor(table: TableDef, e: unknown, loc?: StoreLocation
       message: `表 ${table.name} 在库中不存在——与 TABLES 声明漂移（表被删或建库不完整）`,
       hint: '这不是你的查询写错了：本命令的 SQL 由 CLI 生成。用 `' + dbDescribeCommand(table.name, loc) + '` 核对，'
         + '并考虑重新同步或重建库（`'
-        + (loc?.db !== undefined ? storeInitCommand(loc.db, undefined, loc.backend) : 'qiyu store init')
+        + (loc?.db !== undefined ? storeInitCommand(loc.dbArg ?? loc.db, undefined, loc.backend) : 'qiyu store init')
         + '` 只补未执行的迁移，不重建已删的表）',
     }
   }

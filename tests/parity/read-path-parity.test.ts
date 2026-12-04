@@ -14,6 +14,7 @@ import { dbCommand } from '../../src/commands/db.js'
 import { queryCommand } from '../../src/commands/query.js'
 import { statsCommand } from '../../src/commands/stats.js'
 import { resolveCommand } from '../../src/commands/resolve.js'
+import { DB_ARG_REPLACE_NOTE } from '../../src/output.js'
 import type { BackendName } from '../../src/store/types.js'
 import { redactConnString } from '../../src/core/pg-uri.js'
 
@@ -130,6 +131,9 @@ function norm(
     // CodeRabbit 2026-12-04：含密码连接串的恢复命令改用 `'<连接串>'` 占位符，
     // 而 duckdb / sqlite 后端仍回显库路径 —— 两侧的命令形态都要归一成 <db>。
     .split("'<连接串>'").join("<db>")
+    // 2026-12-04 评审 P2：占位符的替换契约在**错误出口**统一追加，只出现在 PG 一侧
+    //（文件后端 hint 没有占位符）。它属于 PG 专属契约文本，同 `--backend` 一样归一掉。
+    .split('（' + DB_ARG_REPLACE_NOTE + '）').join('')
   return JSON.parse(text) as Record<string, unknown>
 }
 
