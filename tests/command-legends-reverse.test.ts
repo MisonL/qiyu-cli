@@ -274,6 +274,33 @@ describe.each([
   ['store status', async (): Promise<void> => { await fresh(); await ok(() => run(['store', 'status', '--db', dbPath()])) }],
   ['sync tasks', async (): Promise<void> => { await ok(() => syncCommand(['tasks'])) }],
   ['sync status', async (): Promise<void> => { await fresh(); await ok(() => syncCommand(['status', '--db', dbPath()])) }],
+  // coverage 的 failed_windows[] 需要一条真实缺口元素才被反向检查（元素键 start/end/reason）。
+  ['sync coverage', async (): Promise<void> => {
+    await fresh()
+    const s = await createDuckDbStore(
+      { backend: 'duckdb', path: dbPath(), readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    await s.transaction(async (tx) => {
+      const st = await import('../src/sync/state.js')
+      await st.recordGap(tx, 'sessions.export', '1000', '2000', 'fetch_failed', '网络抖动', { now: () => 0 })
+    })
+    await s.close()
+    await ok(() => syncCommand(['coverage', '--table', 'sessions', '--month', '2026-10', '--db', dbPath()]))
+  }],
+  // custom-field 的 rows[] 需要一条真有 customFiled 的会话（元素键才被检查）。
+  ['query --custom-field', async (): Promise<void> => {
+    await fresh()
+    const s = await createDuckDbStore(
+      { backend: 'duckdb', path: dbPath(), readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    await s.upsert('sessions', [{
+      session_id: 's1',
+      payload: JSON.stringify({ customFiled: [{ name: 'category', value: 'C1', description: [{ text: 'C1-alpha' }] }] }),
+      staffId: null, startTime: '1791907200000', endTime: null, session_type: null, categoryDetail: null,
+      userPhone: null, userName: null, userEmail: null, userAddress: null, fromIp: null,
+      userIpCity: null, userCrmInfo: null, synchronized_at: null,
+    }])
+    await s.close()
+    await ok(() => queryCommand(['--custom-field', 'category', '--db', dbPath()]))
+  }],
   // verify 在「有漂移」时**正确**退出 1（未同步任务不是通过）—— 本用例只查图例覆盖面。
   // ⚠️ 必须打桩 fetch（2026-11-14，CI test (22) 连续两次红）：本文件的 `beforeEach` 把凭证
   // 存根成 `k-test`/`s-test`，`sync verify` 选中**全部**任务时 `needsUpstream` 为真

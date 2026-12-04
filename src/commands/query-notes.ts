@@ -16,6 +16,29 @@
 // 正文里再出现会让反向解析多出幽灵取值（PR #26 踩过两次）。本文件没有枚举字段，
 // 但保持同一约定，将来加枚举时不必回头改。
 
+/**
+ * `query --custom-field` 的 `meta.field_notes`（导出供测试核对真实渲染路径）。
+ * 该模式的输出**不含** masked / masked_columns / mask_warnings —— 聚合结果只有
+ * code/label/计数，PII 到不了输出，解释不存在的键就是「声明了但没人读」的反向形态。
+ */
+export function customFieldFieldNotes(): Record<string, string> {
+  return {
+    field: '展开的字段名（--custom-field 的原样回显）。比较是精确相等（大小写敏感）：'
+      + '与 payload.customFiled[].name 不完全一致时结果 0 行并附 warning —— 用 `query --sql` 抽查一行 payload 确认字段名',
+    rows: '本次返回的分组行数（= data.rows.length，聚合之后）。它不是会话数 —— 会话数在每行的 sessions',
+    truncated: 'true = 分组数超过 limit_applied，本次只返回前 limit_applied 行（聚合后通常远小于上限）',
+    limit_applied: '本次生效的行数上限（没给 --limit 时是默认 1000）',
+    resolved_range: '实际生效的时间过滤边界（按 sessions.startTime，+08:00 ISO）。'
+      + 'null = 没给 --since/--until/--month（全表聚合）',
+    'rows[].code': '该字段选中项的 value 原值（code，字符串化）。null = 选中项没有 value 键'
+      + '（原样呈现；没有 code 的计数行单独成一组，排在最后）',
+    'rows[].label': '由该项 description 的 [{"text":"CODE-LABEL"}] 按「CODE- 前缀」解析出的后缀；'
+      + '匹配不到为 null（不猜、不回退成整串）。同一 code 出现多条 description 时取字典序最小的非 null label',
+    'rows[].sessions': '该 code 的会话数（COUNT(DISTINCT session_id) —— 同一会话重复出现同 code 只计一次）',
+    columns: '固定为 code / label / sessions 三列',
+  }
+}
+
 /** `query` 的 `meta.field_notes`（导出供测试核对真实渲染路径）。 */
 export function queryFieldNotes(): Record<string, string> {
   return {

@@ -49,6 +49,20 @@ export interface QueryDialect {
   coverageSql(table: string, col: string, kind: TimeColumnKind, where: string): string
   /** 下界查询（只给 --until 时解析缺省下界）：`{mn}` 单行。 */
   minSql(table: string, col: string, kind: TimeColumnKind, where: string): string
+  /**
+   * `query --custom-field` 的聚合 SELECT（唯一实现点，spec D3）：
+   *   · 展开 `sessions.payload.customFiled` 数组，只保留 `name` 精确等于参数位的项；
+   *   · 按 (code, description 原文) 分组计数（会话去重），`sessions` 是会话数；
+   *   · `code`/`description`/`name` 三处都做「元素本身是合法 JSON」守卫 ——
+   *     SQLite 实测（3.54.1）：`json_each` 的元素若是 JSON 标量，`value` 列是**裸文本**
+   *     （`abc` 不是合法 JSON），对它的 json_extract 会抛 malformed JSON 而不是 NULL
+   *     （2026-12-04 探针）；malformed payload 行则会让整条查询失败（DuckDB 同实测）——
+   *     一条脏行不该炸掉整月统计。
+   *   · `extraClauses` 是时间谓词（来自 `buildTimeFilter`，与 --table 主查询同一份实现），
+   *     拼在字段名谓词之后；参数顺序 = [字段名, ...时间参数]。
+   * 返回的 SQL 用 `?` 占位（PG 由 translatePlaceholders 转 `$n`）。
+   */
+  customFieldAggSql(extraClauses: readonly string[]): string
 }
 
 const ISO_SHAPES: Record<'iso-day' | 'iso-instant', string> = {
@@ -100,6 +114,19 @@ const DUCKDB: QueryDialect = {
       : `arg_min(${col}, ${duckdbRepr(col, kind)})`
     return `SELECT ${mn} AS mn FROM ${table}${where}`
   },
+  customFieldAggSql(extra) {
+    // 元素守卫三件套 + 展开守卫（见接口注释；2026-12-04 实测定型）。
+    const itemName = `CASE WHEN json_valid(j.value) THEN json_extract_string(j.value, '$.name') END`
+    const code = `CASE WHEN json_valid(j.value) THEN json_extract_string(j.value, '$.value') END`
+    const desc = `CASE WHEN json_valid(j.value) THEN CAST(json_extract(j.value, '$.description') AS VARCHAR) END`
+    const expand = 'json_each(CASE WHEN json_valid(s."payload") THEN CASE '
+      + `WHEN json_type(json_extract(s."payload", '$.customFiled')) = 'ARRAY' `
+      + `THEN json_extract(s."payload", '$.customFiled') END END)`
+    const where = [itemName + ' = ?', ...extra].join(' AND ')
+    return `SELECT ${code} AS code, ${desc} AS description, COUNT(DISTINCT s."session_id") AS sessions `
+      + `FROM "sessions" AS s, ${expand} AS j WHERE ${where} `
+      + 'GROUP BY 1, 2 ORDER BY code, description'
+  },
 }
 
 const SQLITE: QueryDialect = {
@@ -147,6 +174,20 @@ const SQLITE: QueryDialect = {
     }
     return `WITH qiyu_rows AS (SELECT ${col} AS qiyu_col FROM ${table}${where}) `
       + 'SELECT (SELECT qiyu_col FROM qiyu_rows ORDER BY qiyu_julianday(qiyu_col) ASC LIMIT 1) AS mn'
+  },
+  customFieldAggSql(extra) {
+    // 两参数 json_each(payload, path)（SQLite ≥3.38）：路径在函数内部取，**不要**把
+    // json_extract(payload) 作为参数 —— 实测（3.54.1）FROM 子句里的表函数实参不保证
+    // CASE 惰性，malformed payload 会直接抛 malformed JSON（2026-12-04 探针）。
+    // 元素守卫三件套同 DuckDB：JSON 标量元素的 value 是裸文本，json_extract 会抛。
+    const itemName = `CASE WHEN json_valid(j.value) THEN json_extract(j.value, '$.name') END`
+    const code = `CASE WHEN json_valid(j.value) THEN json_extract(j.value, '$.value') END`
+    const desc = `CASE WHEN json_valid(j.value) THEN json_extract(j.value, '$.description') END`
+    const expand = `json_each(CASE WHEN json_valid(s."payload") THEN s."payload" END, '$.customFiled')`
+    const where = [itemName + ' = ?', ...extra].join(' AND ')
+    return `SELECT ${code} AS code, ${desc} AS description, COUNT(DISTINCT s."session_id") AS sessions `
+      + `FROM "sessions" AS s, ${expand} AS j WHERE ${where} `
+      + 'GROUP BY 1, 2 ORDER BY code, description'
   },
 }
 
@@ -214,6 +255,25 @@ const POSTGRES: QueryDialect = {
     const k = `(CASE WHEN ${pgValid(col, 'timestamptz')} THEN ${col}::timestamptz END)`
     return `WITH qiyu_rows AS (SELECT ${col} AS qiyu_col, ${k} AS qiyu_key FROM ${table}${where}) `
       + 'SELECT (SELECT qiyu_col FROM qiyu_rows WHERE qiyu_key IS NOT NULL ORDER BY qiyu_key ASC LIMIT 1) AS mn'
+  },
+  customFieldAggSql(extra) {
+    // PG 没有 TRY_CAST：用 pg_input_is_valid 守 payload 的 jsonb 转换（PG16，与既有
+    // 时间谓词同款），jsonb_typeof 守数组形态，jsonb_array_elements 只在两层守卫都
+    // 通过时展开（CASE 惰性求值；若某行 payload 非法，未选中的 THEN 分支不求值）。
+    // 元素守卫三件套：数组元素本身按定义是合法 JSON，但 `j::text` 再验一次与另两个
+    // 后端同构（防元素形态随数据漂移）。
+    const valid = `pg_catalog.pg_input_is_valid(j::text, 'jsonb')`
+    const itemName = `CASE WHEN ${valid} THEN j->>'name' END`
+    const code = `CASE WHEN ${valid} THEN j->>'value' END`
+    const desc = `CASE WHEN ${valid} THEN (j->'description')::text END`
+    const expand = 'pg_catalog.jsonb_array_elements(CASE '
+      + `WHEN pg_catalog.pg_input_is_valid(s."payload"::text, 'jsonb') THEN CASE `
+      + `WHEN pg_catalog.jsonb_typeof((s."payload"::jsonb)->'customFiled') = 'array' `
+      + `THEN (s."payload"::jsonb)->'customFiled' END END)`
+    const where = [itemName + ' = ?', ...extra].join(' AND ')
+    return `SELECT ${code} AS code, ${desc} AS description, COUNT(DISTINCT s."session_id") AS sessions `
+      + `FROM "sessions" AS s, ${expand} AS j WHERE ${where} `
+      + 'GROUP BY 1, 2 ORDER BY code, description'
   },
 }
 

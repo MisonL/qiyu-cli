@@ -27,11 +27,14 @@ import { resolveMonthFlags } from '../core/month.js'
 import { TABLES, tableByName } from '../store/schema.js'
 import type { TableDef, TimeColumnKind } from '../store/schema.js'
 import {
-  buildCoverageQuery, buildDirtyTimeQuery, buildMinQuery, buildTableQuery, effectiveBound, validateGroupBy,
+  buildCoverageQuery, buildDirtyTimeQuery, buildMinQuery, buildTableQuery, customFieldTimeFilter,
+  effectiveBound, validateGroupBy,
 } from '../query/table-query.js'
 import type { BuiltTableQuery } from '../query/table-query.js'
+import { dialectFor } from '../query/dialect.js'
+import { mergeCustomFieldRows } from '../query/custom-field.js'
 import { openGuardedSession } from './db.js'
-import { queryFieldNotes } from './query-notes.js'
+import { customFieldFieldNotes, queryFieldNotes } from './query-notes.js'
 import { DB_PATH_HELP } from './store-flags.js'
 import {
   ok, fail, usageFail, sanitizeControlChars, describeArgs, setPretty, syncRunCommand,
@@ -58,6 +61,8 @@ const QUERY_FLAGS: FlagSpec[] = [
   { name: '--until', kind: 'value' },
   // 月报取数（2026-12-04）：`--month YYYY-MM` 等价于 --since/--until 两端（左闭右开）。
   { name: '--month', kind: 'value' },
+  // 月报取数（2026-12-04）：把 payload.customFiled 的指定字段展开成 code/label/计数。
+  { name: '--custom-field', kind: 'value' },
   { name: '--group-by', kind: 'repeatable' },
   { name: '--limit', kind: 'value' },
   { name: '--timeout', kind: 'value' },
@@ -82,17 +87,23 @@ export const QUERY_SPECS: CommandSpec[] = [
 
 const USAGE = `用法：qiyu query <查询方式> [参数]
 
-查询方式（二选一）：
+查询方式（三选一）：
   query --sql <SQL>        任意只读 SQL（三层只读沙箱 + 默认脱敏 + 行数上限 + 超时）
   query --table <表>       受约束查询通道（TABLES 闭集校验 + 时间过滤 + 分组计数 + 默认脱敏）
+  query --custom-field <字段名>
+                           展开 sessions 的 payload.customFiled，按指定字段的取值
+                           （code）聚合会话数，并解析字段自带的选项表得到 label
+                           （输出 code / label / sessions 三列，不含 PII）
 
 参数：
-  --since <时间>           起始时间（仅 --table）：Nd / yesterday / YYYY-MM-DD / ISO 8601，按 Asia/Shanghai 解析
-  --until <时间>           结束时间（仅 --table）：同上；日期型时间列含 --until 所在自然日全天
+  --since <时间>           起始时间（仅 --table / --custom-field）：Nd / yesterday / YYYY-MM-DD / ISO 8601，按 Asia/Shanghai 解析
+  --until <时间>           结束时间（仅 --table / --custom-field）：同上；日期型时间列含 --until 所在自然日全天
+  --month <YYYY-MM>        按月给区间（仅 --table / --custom-field）：上海自然月，左闭右开；
+                           与 --since/--until 互斥，例如 --month 2026-10
   --group-by <列>          按列分组计数（仅 --table，可重复给多列；不接受敏感列）
   --limit <n>              最多返回行数，1–10000 的整数（默认 1000）
   --timeout <秒>           超时秒数，非负数，0 = 无超时（默认 30）
-  --no-mask                关闭默认脱敏，输出原始 PII（不要写入日志或对外报表）
+  --no-mask                关闭默认脱敏，输出原始 PII（不要写入日志或对外报表；--custom-field 不适用）
   --db <path> / --profile <name> / --backend <name>
                            存储定位（与 store / sync 命令同族）
 ${DB_PATH_HELP}
@@ -446,6 +457,7 @@ interface QueryFlags {
   since?: string
   until?: string
   month?: string
+  customField?: string
   groupBy: string[]
   limit?: string
   timeout?: string
@@ -483,6 +495,7 @@ function parseFlags(argv: string[]): QueryFlags & { rest: string[] } {
       else if (a === '--since') out.since = v
       else if (a === '--until') out.until = v
       else if (a === '--month') out.month = v
+      else if (a === '--custom-field') out.customField = v
       else if (a === '--group-by') out.groupBy.push(v)   // 可重复（spec §六）
       else if (a === '--limit') out.limit = v
       else if (a === '--timeout') out.timeout = v
@@ -815,6 +828,89 @@ async function runTableQuery(session: SandboxSession, input: TableRunInput): Pro
   )
 }
 
+interface CustomFieldRunInput {
+  table: TableDef
+  fieldName: string
+  since?: number
+  until?: number
+  limit: number
+  timeoutMs: number
+  now: number
+  loc: StoreLocation
+}
+
+/**
+ * `--custom-field` 的执行路径（spec D3）：展开 payload.customFiled → 按 code 聚合 →
+ * label 本地解析 → 信封。SQL 由 `query/dialect.ts` 的 `customFieldAggSql` 生成
+ * （三后端各一条 SELECT，唯一实现点）；时间谓词与 `--table` 主查询共用
+ * `buildTimeFilter`（同一份比较/形态判据，`resolved_range` 形态也相同）。
+ *
+ * 输出不经过脱敏管线：聚合结果只有 code/label/计数，payload 不落输出 ——
+ * 图例（customFieldFieldNotes）因此不含 masked / mask_warnings 键。
+ */
+async function runCustomFieldQuery(session: SandboxSession, input: CustomFieldRunInput): Promise<number> {
+  const { table } = input
+  const tc = table.timeColumn
+  if (tc === undefined) {
+    // 不可达：sessions 恒声明 startTime。防御性返回，不编造输出。
+    return fail({
+      code: 'internal', kind: 'internal', retryable: false,
+      message: `表 ${table.name} 缺少时间列声明（--custom-field 依赖它做时间过滤）`,
+    })
+  }
+  const warnings: string[] = []
+  // 只给 --until：与 --table 同款先解析该表时间列下界（契约 B），否则缺省下界无法确定。
+  let tableMin: number | null | undefined
+  if (input.since === undefined && input.until !== undefined) {
+    const minRow = (await session.run(buildMinQuery(table, session.backend).sql, { timeoutMs: input.timeoutMs }))
+      .rows[0] ?? {}
+    tableMin = toEpochMs(minRow.mn, tc.kind)
+  }
+
+  let filter: ReturnType<typeof customFieldTimeFilter>
+  try {
+    filter = customFieldTimeFilter({
+      table, backend: session.backend, since: input.since, until: input.until,
+      tableMin, now: input.now,
+    })
+  } catch (e) {
+    return usageFail(sanitizeControlChars((e as Error).message))
+  }
+  warnings.push(...filter.warnings)
+
+  const sql = dialectFor(session.backend).customFieldAggSql(filter.clauses)
+  const result = await session.run(sql, {
+    params: [input.fieldName, ...filter.params], limit: input.limit, timeoutMs: input.timeoutMs,
+  })
+  const rows = mergeCustomFieldRows(result.rows)
+
+  // 0 行 ≠ 没有数据（spec §十）：0 行的最常见成因是字段名不精确相等，必须说清楚。
+  if (rows.length === 0) {
+    warnings.push(`字段 ${describeArgs([input.fieldName])} 在本次范围内没有任何计数行 —— `
+      + '可能是字段名与 payload.customFiled[].name 不完全相等（大小写敏感），或范围内没有数据。'
+      + '用 `' + querySqlCommand(input.loc) + '` 抽查一行 payload 确认字段名（'
+      + SQL_ARG_REPLACE_NOTE + '）')
+  }
+  if (result.truncated) {
+    warnings.push(truncationWarning(rows.length, input.limit, 'table', true, input.loc))
+  }
+
+  return ok(
+    { columns: ['code', 'label', 'sessions'], rows },
+    {
+      field: input.fieldName,
+      rows: rows.length,
+      truncated: result.truncated,
+      limit_applied: input.limit,
+      warnings,
+      resolved_range: filter.resolvedRange === null
+        ? null
+        : [shanghaiIso(filter.resolvedRange[0]), shanghaiIso(filter.resolvedRange[1])],
+      field_notes: customFieldFieldNotes(),
+    },
+  )
+}
+
 export interface QueryDeps {
   /** 时钟注入点（缺省 Date.now）：--since/--until 的相对时间与缺省上界都取它。 */
   now?: () => number
@@ -845,33 +941,58 @@ export async function queryCommand(argv: string[], deps: QueryDeps = {}): Promis
   // describeArgs：空串/纯空白参数渲染成 `''`/`' '`，不让消息变成「未知参数：」冒号后空白。
   if (flags.rest.length > 0) return usageFail(`未知参数：${describeArgs(flags.rest)}`)
 
-  // `--month`：只在 --table 通道有意义；与 --since/--until 互斥（转换后走既有解析）。
+  // `--month`：只在 --table / --custom-field 通道有意义（两者都按表时间列过滤）；
+  // 与 --since/--until 互斥（转换后走既有解析）。
   if (flags.month !== undefined) {
     if (flags.sql !== undefined) {
-      return usageFail('--month 只适用于 --table，不能与 --sql 同用；--sql 请把时间条件写进 SQL')
+      return usageFail('--month 只适用于 --table / --custom-field，不能与 --sql 同用；--sql 请把时间条件写进 SQL')
     }
     try {
+      // query 族的时间谓词是闭区间：右端取本月最后一刻（'closed'），
+      // 否则次月 1 日的行会被算进本月（见 core/month.ts 的 rightEnd 契约）。
       const r = resolveMonthFlags(
-        { month: flags.month, since: flags.since, until: flags.until }, shanghaiIso)
+        { month: flags.month, since: flags.since, until: flags.until }, shanghaiIso, 'closed')
       flags.since = r.since
       flags.until = r.until
     } catch (e) { return usageFail(sanitizeControlChars((e as Error).message)) }
   }
 
-  // —— 查询方式：互斥且至少给一个（spec §六）——
-  const { sql, table } = flags
-  if (sql !== undefined && table !== undefined) {
-    return usageFail('--sql 与 --table 互斥，只能给一个')
+  // —— 查询方式：三选一、互斥且至少给一个（spec §六 + D3）——
+  const { sql, table, customField } = flags
+  const modeCount = [sql, table, customField].filter((v) => v !== undefined).length
+  if (modeCount > 1) {
+    if (sql !== undefined && table !== undefined) return usageFail('--sql 与 --table 互斥，只能给一个')
+    if (sql !== undefined) return usageFail('--sql 与 --custom-field 互斥，只能给一个')
+    return usageFail('--table 与 --custom-field 互斥，只能给一个')
   }
-  // 时间/分组参数只属于 --table：与 --sql 同用时不能静默忽略（用户会以为过滤生效了）。
+  // 时间/分组参数只属于有表的通道：与 --sql 同用时不能静默忽略（用户会以为过滤生效了）。
   if (sql !== undefined
     && (flags.since !== undefined || flags.until !== undefined || flags.groupBy.length > 0)) {
     return usageFail(
-      '--since / --until / --group-by 只适用于 --table，不能与 --sql 同用；' +
+      '--since / --until / --group-by 只适用于 --table / --custom-field，不能与 --sql 同用；' +
       '--sql 请把时间条件直接写进 SQL')
   }
-  if (sql === undefined && table === undefined) {
-    return usageFail('缺少查询方式：请给 --sql <SQL> 或 --table <表>')
+  if (modeCount === 0) {
+    return usageFail('缺少查询方式：请给 --sql <SQL>、--table <表> 或 --custom-field <字段名>')
+  }
+  // --custom-field 的取值是 payload 里的字段名（参数位绑定，注入面为零）；空串/纯空白
+  // 会让 `name = ?` 恒不命中、静默 0 行 —— 按空白参数一律 usage 的既有口径拒绝。
+  // --group-by 不适用：聚合维度由字段本身决定（code），按别的列分组会与展开后的行
+  // 语义混淆；--no-mask 不适用：输出只有 code/label/计数，PII 到不了这里 ——
+  // 收下这两个参数而不生效就是「声明了但没人读」的同一族缺陷。
+  let customFieldName: string | undefined
+  if (customField !== undefined) {
+    const name = sanitizeControlChars(customField)
+    if (name.trim() === '') {
+      return usageFail(`--custom-field 的取值不能是空串或纯空白（收到 ${describeArgs([customField])}）`)
+    }
+    if (flags.groupBy.length > 0) {
+      return usageFail('--group-by 只适用于 --table，不能与 --custom-field 同用（聚合维度就是该字段的取值）')
+    }
+    if (flags.noMask) {
+      return usageFail('--no-mask 不适用于 --custom-field：输出只有 code / label / 会话数，不含任何 PII 列')
+    }
+    customFieldName = name
   }
 
   // 时钟只取一次：同一条命令里 Nd 的 end、缺省上界、区间校验必须站在同一时刻。
@@ -902,6 +1023,21 @@ export async function queryCommand(argv: string[], deps: QueryDeps = {}): Promis
         `表 ${tableDef.name} 没有时间列，不支持 --since/--until`,
         `支持时间过滤的表：${usable.join('、')}`)
     }
+  }
+  // --custom-field 永远读 sessions（payload.customFiled 只在那张表）：表定义按闭集取，
+  // 时间过滤复用与 --table 完全相同的解析（同一表、同一时间列、同一套经期语义）。
+  if (customFieldName !== undefined) {
+    tableDef = tableByName('sessions')
+    if (tableDef === undefined) {
+      return fail({
+        code: 'internal', kind: 'internal', retryable: false,
+        message: 'sessions 表未在 TABLES 声明（代码缺陷）',
+      })
+    }
+    try {
+      sinceMs = resolveTimeFlag(flags.since, '--since', () => nowMs)
+      untilMs = resolveTimeFlag(flags.until, '--until', () => nowMs)
+    } catch (e) { return usageFail(sanitizeControlChars((e as Error).message)) }
   }
 
   let limit: number
@@ -962,6 +1098,13 @@ export async function queryCommand(argv: string[], deps: QueryDeps = {}): Promis
               + dbTablesCommand(openedLoc) + '` 查看库中实际有数据的表',
         })
       }
+    }
+
+    if (customFieldName !== undefined) {
+      return await runCustomFieldQuery(session, {
+        table: tableDef as TableDef, fieldName: customFieldName,
+        since: sinceMs, until: untilMs, limit, timeoutMs, now: nowMs, loc: openedLoc,
+      })
     }
 
     if (tableDef !== undefined) {
