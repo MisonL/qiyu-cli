@@ -232,3 +232,26 @@ export function isExtensionAutoloadBlocked(msg: string): boolean {
   return /^Extension Autoloading Error:/i.test(head)
     && / - file system operations are disabled by configuration\s*$/i.test(head)
 }
+
+/**
+ * PostgreSQL **自己**说表/列不存在（C2-pg，2026-12-03 实测报文形态）。
+ * 报文：`relation "sessons" does not exist` / `column "paylod" does not exist`。
+ * 同一纪律：锚报文开头（名字是用户输入的，可整段伪装成别的报文）。
+ */
+export function pgSaysMissingName(msg: string): { kind: 'table' | 'column'; name: string } | null {
+  const t = /^\s*relation "([^"]+)" does not exist\b/.exec(msg)
+  if (t !== null) return { kind: 'table', name: t[1]! }
+  const c = /^\s*column "([^"]+)" does not exist\b/.exec(msg)
+  if (c !== null) return { kind: 'column', name: c[1]! }
+  return null
+}
+
+/** PostgreSQL **自己**说语法错（`syntax error at or near "…"` 等）。锚报文开头。 */
+export function isPgSyntaxError(msg: string): boolean {
+  return /^\s*(?:syntax error at or near\b|unterminated quoted string|unexpected end of input)/.test(msg)
+}
+
+/** PostgreSQL：函数不存在（`function no_such_fn(integer) does not exist`）。锚报文开头。 */
+export function isPgMissingFunction(msg: string): boolean {
+  return /^\s*function .+ does not exist\b/.test(msg)
+}

@@ -1,9 +1,9 @@
 // src/store/capabilities.ts —— 后端能力闸门（C2-core D8，**唯一实现点**）。
 //
 // 读路径命令（query / db / stats / resolve，以及 ticket 族的名字解析）依赖只读查询
-// 沙箱。C2-read 交付后 duckdb 与 sqlite 都有实现（`query/sandbox.ts` 分派到
-// `query/sandbox-sqlite.ts`）；仍留在闭集外的后端（未来 C2-pg/mysql）必须在**触库之前**
-// 说清楚：不闸住的话，`--backend postgres` 会走到「按 DuckDB 打开一个 PG 连接串」，
+// 沙箱。C2-read 交付后 duckdb 与 sqlite 都有实现；C2-pg 交付后 postgres 也有实现（`query/sandbox.ts` 分派到
+// `query/sandbox-sqlite.ts`；postgres 见 `query/sandbox-postgres.ts`）；仍留在闭集外的后端（C2-mysql）必须在**触库之前**
+// 说清楚：不闸住的话，`--backend mysql` 会走到「按 DuckDB 打开一个不存在的路径」，
 // 产出底层报文或假能力 —— 两条都违反契约诚实性。
 //
 // ⚠️ 为什么挂在 `openGuardedSession`：它是读路径的**唯一收口**（query/db/stats/
@@ -16,8 +16,8 @@ import type { BackendName, StoreConfig } from './types.js'
 
 export type ReadPathPurpose = 'query' | 'db' | 'stats' | 'resolve' | 'ticket-name-resolution'
 
-/** 有只读沙箱实现的后端（C2-read 起包含 sqlite）。 */
-export const READ_SANDBOX_BACKENDS: ReadonlySet<BackendName> = new Set<BackendName>(['duckdb', 'sqlite'])
+/** 有只读沙箱实现的后端（C2-read 起含 sqlite；C2-pg 起含 postgres）。 */
+export const READ_SANDBOX_BACKENDS: ReadonlySet<BackendName> = new Set<BackendName>(['duckdb', 'sqlite', 'postgres'])
 
 const PURPOSE_LABEL: Record<ReadPathPurpose, string> = {
   query: 'qiyu query（只读查询沙箱）',
@@ -34,8 +34,8 @@ const PURPOSE_LABEL: Record<ReadPathPurpose, string> = {
 export function assertReadPathBackend(cfg: StoreConfig, purpose: ReadPathPurpose): void {
   if (READ_SANDBOX_BACKENDS.has(cfg.backend)) return
   const err = new Error(
-    `${PURPOSE_LABEL[purpose]} 目前只支持 duckdb / sqlite 后端，不支持 ${cfg.backend}：`
-    + '该后端没有只读查询沙箱实现（C2-pg / C2-mysql 未交付）。')
+    `${PURPOSE_LABEL[purpose]} 目前只支持 duckdb / sqlite / postgres 后端，不支持 ${cfg.backend}：`
+    + '该后端没有只读查询沙箱实现（C2-mysql 未交付）。')
   ;(err as { kind?: string }).kind = 'usage'
   // ⚠️ 只改 `--backend` 不够（CodeRabbit 2026-12-02）：本次很可能还带着 `--db xxx.sqlite`，
   // 换后端不换路径会让 DuckDB 去打开那个 SQLite 文件。出路必须同时点名**库路径**。

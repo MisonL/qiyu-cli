@@ -23,6 +23,7 @@ import type { TableDef } from '../store/schema.js'
 import {
   isLayer2Blocked, duckDbSaysMissingName, isOutOfMemory, isBinderOrCatalogError,
   isParserError, withoutSqlEcho, stripOomSolutions, sqliteSaysMissingName, isSqliteSyntaxError,
+  pgSaysMissingName, isPgSyntaxError, isPgMissingFunction,
 } from './native-error.js'
 
 /**
@@ -291,6 +292,13 @@ function missingNameFailure(
       ? tableNotFound(bare, msg, tables, loc)
       : columnNotFound(bare, msg, tables, loc)
   }
+  // PostgreSQL（C2-pg）：`relation "X" does not exist` / `column "X" does not exist`。
+  const pg = pgSaysMissingName(msg)
+  if (pg !== null) {
+    return pg.kind === 'table'
+      ? tableNotFound(pg.name, msg, tables, loc)
+      : columnNotFound(pg.name, msg, tables, loc)
+  }
   return null
 }
 
@@ -379,6 +387,23 @@ export function classifyDuckDbError(e: unknown, tables: readonly TableDef[], loc
     return {
       kind: 'usage', code: 'query_error', retryable: false,
       message: `SQL 语法错误：${msg}`,
+    }
+  }
+
+  // ④c PostgreSQL 语法错（C2-pg）：`syntax error at or near "…"`。
+  if (isPgSyntaxError(msg)) {
+    return {
+      kind: 'usage', code: 'query_error', retryable: false,
+      message: `SQL 语法错误：${msg}`,
+    }
+  }
+
+  // ④d PostgreSQL 函数不存在（C2-pg）：只读通道只保证内建函数。
+  if (isPgMissingFunction(msg)) {
+    return {
+      kind: 'usage', code: 'query_error', retryable: false,
+      message: `SQL 引用了不存在的函数：${msg}`,
+      hint: '检查函数名与参数类型；只读沙箱只保证 PostgreSQL 内建函数可用',
     }
   }
 
