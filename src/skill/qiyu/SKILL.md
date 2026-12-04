@@ -33,6 +33,8 @@ qiyu sync status
 - 报表指标的单位、本地观测分布、哨兵值：`qiyu stats fields <报表表>`
 - 接口清单与参数表：`qiyu api list`、`qiyu api schema <接口id>`
 - 同步任务清单：`qiyu sync tasks`
+- 覆盖自检（出月报前）：`qiyu sync coverage --table <表> --month <YYYY-MM>`
+  （只读零外呼；覆盖不完整**不改退出码**，按 `data.complete` 分支，详见 protocols.md §6）
 - 凭证是否已配置：`qiyu auth whoami`
 - 库状态与各表行数：`qiyu store status`
 
@@ -82,6 +84,7 @@ qiyu sync status
 | 任务特征 | 通道 | 起点命令 |
 |---|---|---|
 | 历史趋势、聚合、跨天/跨窗口统计 | 本地同步库（受约束查询） | `qiyu query --table <表>` |
+| 月报：按月同步 + 自定义字段分布 + 覆盖自检 | 本地同步库（按月便捷入口） | `qiyu query --custom-field <字段名> --month <YYYY-MM>`（覆盖自检用 `qiyu sync coverage --table <表> --month <YYYY-MM>`） |
 | 需要 JOIN、跨表聚合，受约束查询表达不了 | 本地同步库（只读 SQL） | `qiyu query --sql <SQL>` |
 | 刚刚发生的事、单条记录明细 | 实时 API | `qiyu api list` 找接口 → `qiyu api call <接口id>` |
 | 知识库检索/看一条知识/看分类树（实时） | 实时 API（知识库语义命令） | `qiyu kb search`（三条子命令，见 `qiyu kb detail --help`） |

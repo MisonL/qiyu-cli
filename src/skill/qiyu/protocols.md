@@ -109,3 +109,26 @@
 - 每个数字都能指回一条命令与一个窗口；指不回来的数字不要写进结论。
 - 推断与观测分开写：推断要标注「推断」，不要包装成观测结果。
 - 不确定就说不确定。对数据任务，一个带不确定性的诚实结论远好过一个干净的错误结论。
+
+## 6. 按月取数（月报）与覆盖自检
+
+月报（按上海自然月统计）有专门的三个入口，不需要手工拼窗口：
+
+1. **同步**：`qiyu sync run <任务> --month <YYYY-MM>`。`--month` 与 `--since`/`--until`
+   互斥；窗口拆分、14403 重试、断点续跑、幂等写入由同步引擎负责。
+2. **覆盖自检（只读、零外呼）**：`qiyu sync coverage --table <表> --month <YYYY-MM>`。
+   输出 `data.complete` 与 `days_total` / `days_covered` / `missing_dates` /
+   `failed_windows`（sync_gaps 表里与该区间相交的记录）。⚠️ 覆盖不完整**不改退出码**
+   —— 按 `data.complete` 分支，不要只看退出码。`missing_dates` 里的某天可能是
+   「那天真的没有会话」；用 `failed_windows` 区分是否没同步到，`complete: false` 时
+   对同一区间重跑 `qiyu sync run` 补齐再复查。只有同时有同步任务与时间列的表可统计
+   （其余表是 usage 错误）。
+3. **自定义字段分布**：`qiyu query --custom-field <字段名> --month <YYYY-MM>`。
+   把会话 payload 里该字段的取值（code）聚合成会话数，label 由字段自带选项表本地解析
+   （匹配不到为 `null`，不猜）；输出只有 code / label / 会话数，不含 PII，`--no-mask`
+   与 `--group-by` 不适用于它。字段名必须与 `payload.customFiled[].name` **完全相等**
+   （大小写敏感）——0 行时看 `warnings`，别当成「没有数据」。
+
+时间口径：`--month` 是上海自然月，取数区间左闭右开；query 族的时间谓词是闭区间，
+右端取本月最后一刻（`resolved_range` 回显 `…-31T23:59:59.999+08:00`）——次月 1 日 0 点
+的会话/日行**不计入**本月。

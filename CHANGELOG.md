@@ -5,6 +5,52 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.6.0] - 2026-12-04
+
+### 新增
+
+- **`--month YYYY-MM` 便捷入口**（`sync run` / `sync coverage` / `query --table` /
+  `query --custom-field`）：上海自然月，等价于显式两端；与 `--since`/`--until` 及
+  `sync run --full` 互斥。query 族的时间谓词是闭区间，右端回退 1ms 到本月最后一刻
+  （详见「修复」第二条）。skill 契约版本 7 → 8。
+- **`qiyu sync coverage --table <表> (--month | --since+--until)`**：本地覆盖自检
+  （只读、零外呼）。期望的上海自然日 vs 表时间列实际覆盖 → `complete` /
+  `days_total` / `days_covered` / `missing_dates`；`failed_windows` 是 `sync_gaps`
+  与该区间相交的缺口（同区间同原因去重）。覆盖不完整**不改退出码**（按 `complete`
+  分支）。只接受同时有 windowed 同步任务与时间列的表；区间必须完整给出。
+- **`qiyu query --custom-field <字段名>`**：展开会话 `payload.customFiled` 里
+  `name` 精确相等的项，按取值聚合会话数（`COUNT(DISTINCT session_id)`），label 由
+  字段自带选项表（`description` 的 `[{"text":"CODE-LABEL"}]`）本地解析，输出
+  `code` / `label` / `sessions` 三列，不含 PII。三后端方言 SQL（DuckDB/SQLite
+  `json_each`、PG `jsonb_array_elements`）带 JSON 形态守卫：坏 payload 行不炸整条
+  查询。与 `--sql` / `--table` 三选一互斥；`--group-by` / `--no-mask` 不适用即 usage。
+- README 新增「月报取数」配方（同步 / 覆盖自检 / 问题类型分布三件套与判读要点，
+  含工单总量以 ITSM 为唯一口径的边界说明）。
+
+### 修复
+
+- **`query --table --month` 把次月 1 日的行算进本月**（`--month` 引入时自查发现）：
+  `--month` 的右端是次月 1 日 0 点（半开），而 query 族的时间谓词是闭区间 `<=`，
+  iso-day 列还会把边界取整为该自然日全天——10 月报表会包含 11-01 的日行，或
+  `startTime` 恰在 11-01T00:00:00.000 的会话。`resolveMonthFlags` 增加
+  `rightEnd: 'open' | 'closed'`：sync 族维持半开，query 族取本月最后一刻；
+  `resolved_range` 回显 `…-31T23:59:59.999+08:00`。
+- `sync run` 未知 flag 文案的逐字钉子同步纳入 `--month`。
+
+### 测试
+
+- `tests/core/month.test.ts`、`tests/commands/month-flags.test.ts`：解析边界
+  （跨年/闰年/非法形态/年份越界/互斥）与命令面接线；新增次月 1 日行不计入本月的
+  回归（iso-day 与 epoch-ms 两种时间列）。
+- `tests/commands/sync-coverage.test.ts`：日分桶/半开区间/缺口相交与去重的纯函数
+  用例 + DuckDB 端到端（缺失日期、complete、watermark 原样透传、参数错误先于 I/O）。
+- `tests/query/custom-field.test.ts`：label 前缀解析与合并的纯函数用例 +
+  DuckDB/SQLite 端到端（坏 JSON 行、字段名大小写、注入形态、互斥参数）。
+- `tests/commands/query-postgres.test.ts`：真 PG 上 `query --custom-field`
+  （JSON 守卫）与 `sync coverage`（PG 时间键取数）两个集成用例。
+- `tests/command-legends-reverse.test.ts`：coverage / custom-field 两条输出纳入
+  反向图例全覆盖守卫。
+
 ## [0.5.1] - 2026-12-04
 
 > 2026-12-04 发布：tag `v0.5.1`（指向 main `02fd550`，签名验证通过）+ npm publish

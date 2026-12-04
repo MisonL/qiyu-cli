@@ -129,6 +129,12 @@ describe('skill 文档', () => {
         file: 'protocols.md',
         pattern: /postgres 后端上读者同样不被写者挡住/,
       },
+      {
+        since: 8,
+        name: '月报取数：sync coverage / --month / query --custom-field 三入口',
+        file: 'protocols.md',
+        pattern: /## 6\. 按月取数（月报）与覆盖自检/,
+      },
     ]
 
     it('标记条数 == 契约号 - 1（版本 1 为初版，无标记）', () => {

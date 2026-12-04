@@ -321,9 +321,12 @@ qiyu store init [--db <path>] [--profile <name>] [--backend <name>]
 qiyu store status [--db <path>] [--profile <name>] [--backend <name>]
                                      查看数据库状态与各表行数
 qiyu sync tasks                      列出全部同步任务（含敏感列清单）与不支持的数据集
-qiyu sync run [任务...] [--full] [--since T] [--until T] [--quiet]
+qiyu sync run [任务...] [--full] [--since T] [--until T] [--month YYYY-MM] [--quiet]
                                      同步数据进本地库（缺省全部任务；进度走 stderr）
 qiyu sync status [任务...]           水位、区间状态（resolved_range）、缺口（gaps）、锁
+qiyu sync coverage --table <表> (--month YYYY-MM | --since T --until T)
+                                     本地覆盖自检（只读、零外呼）：期望的自然日 vs 实际覆盖，
+                                     报告 missing_dates 与 failed_windows（见「sync 命令的输出」）
 qiyu sync verify [任务...]           核对本地与远端一致性（drift 非空退出码 1）
 qiyu sync install --schedule CRON [--yes]
                                      安装系统调度条目（默认 dry-run）
@@ -331,8 +334,11 @@ qiyu sync uninstall [--yes]          移除系统调度条目（默认 dry-run�
 qiyu db tables                       本地表清单 + 粒度 + 行数 + 数据时间范围 + PII 列
 qiyu db describe <表>                列名/类型/可空/敏感标记/观测枚举/时间列/单位
 qiyu query --sql <SQL>               任意只读 SQL（三层沙箱 + 默认脱敏 + 行数上限 + 超时）
-qiyu query --table <表> [--since T] [--until T] [--group-by <列>]
+qiyu query --table <表> [--since T] [--until T] [--month YYYY-MM] [--group-by <列>]
                                      受约束查询通道（列白名单、时间列语义化、精确脱敏）
+qiyu query --custom-field <字段名> [--month YYYY-MM | --since T --until T]
+                                     展开会话 payload 的自定义字段，按取值聚合会话数并解析
+                                     选项 label（输出 code / label / sessions，不含 PII）
 qiyu stats fields <报表>              指标自描述（声明 + 本地观测分布 + -1 哨兵）
 qiyu kb search --robot-id <id> [--keyword <词>] [--category-id <id>] [--page-size <n>] [--page <n>]
                                      知识库检索（实时通道；只返回标准问，响应无 total/isEnd）
@@ -373,6 +379,38 @@ qiyu skill where [--dir <path>]      报告实体目录与各 Agent 链接状态
                                      并报已安装正文的契约号与 compatible 判定
 qiyu --version                       包版本 + skill_contract_version
 ```
+
+### 月报取数（按月同步 + 问题类型分布 + 覆盖自检）
+
+以 2026-10 为例，三件套（全程只读七鱼、不写任何服务端数据）：
+
+```bash
+# 1. 按月同步会话（窗口自动拆分/重试/断点续跑/幂等由同步引擎负责；
+#    --month 等价于 --since <月初> --until <次月初>，与显式两端互斥）
+qiyu sync run sessions.export --month 2026-10
+
+# 2. 覆盖自检：期望的上海自然日 vs 库内实际覆盖（只读、零外呼）
+qiyu sync coverage --table sessions --month 2026-10
+
+# 3. 问题类型分布：把会话自定义字段的取值（code）聚合成会话数，label 由选项表本地解析
+#    （字段名以你企业 payload.customFiled[].name 的实际取值为准，大小写敏感）
+qiyu query --custom-field '<问题类型字段名>' --month 2026-10
+```
+
+判读要点：
+
+- `sync coverage` 覆盖不完整**不改变退出码**（覆盖不完整是查询结果、不是命令错误）——
+  按 `data.complete` 分支。`missing_dates` 里某天可能是「那天真的没有会话」，
+  用 `failed_windows`（`sync_gaps` 里与该区间相交的记录）区分是否没同步到；
+  `false` 时对同一区间重跑 `sync run` 补齐再复查。
+- `query --custom-field` 只输出 code / label / 会话数，payload 不落输出；
+  label 匹配不到为 `null`（不猜）；字段与选项表的关系以真实返回为准
+  （用 `qiyu query --sql` 抽查一行 payload 可确认字段名）。
+- **工单口径**：本 CLI 不为工单域臆造 QIYU 前缀专用列（无真实样例）；工单总量以 ITSM
+  的 QIYU 前缀为唯一口径，本地用 `qiyu query --sql` 读工单 payload 做交叉核对
+  （字段名以 `qiyu db describe tickets` 与真实返回为准）。
+- 时间口径：`--month` 是上海自然月；对 query 族（闭区间谓词）右端取本月最后一刻
+  （`resolved_range` 回显 `…-31T23:59:59.999+08:00`），次月 1 日 0 点的会话/日行不计入本月。
 
 ## 输出契约
 
@@ -617,6 +655,18 @@ SQLite 后端上读者不被写者挡住，本命令可以在一次写入进行�
 两处：`sync status` 的 `gaps` 与 `resolved_range`（能否确认新鲜度见该段说明），以及
 `sync run` 的 `windows.skipped`（本命令与 `sync status` 都不输出它）。
 
+`sync coverage --table <表>` 的 `data` 是平铺对象
+`{table, task, range, complete, days_total, days_covered, missing_dates, failed_windows,
+watermark, last_synced_at}`：给定区间（`--month` 或 `--since`+`--until`，**必须完整**），
+把区间按上海自然日展开成「期望日期」，再取该表时间列落在区间内的值按天分桶，求差得到
+`missing_dates`；`failed_windows` 是 `sync_gaps` 里与该区间**相交**的缺口
+（`{start, end, reason}`，同区间同原因去重，`end` 为 null = 未知终点按延伸到无穷保守计入）。
+覆盖不完整**不改变退出码**：`complete` 为 `false` 时按数组补跑，命令本身仍退 0（覆盖
+不完整是查询结果，不是命令错误——与 `resolve` 的 `not_found` 同口径）。只接受同时有
+windowed 同步任务与时间列的表（其余表没有「同步来源」，回答不了覆盖了没有）；区间里
+只给一端是 usage 错误（「应覆盖多少天」无定义）。`watermark` / `last_synced_at` 形态与
+`sync run` 相同（UTC `Z` 原样字符串），⚠️ 与 `range` 的 `+08:00` 形态写法不同。
+
 **聚合报表按天切片（窗口 1 天）**：九个报表接口返回的是**窗口聚合值**（`overview` 一行
 全局汇总、`staffworklod` 每客服一行、`transferHuman` 恒 1 行），响应里的 `date` 原文是
 "this date has no specific meaning, it only indicates the start time of the current query"
@@ -730,6 +780,17 @@ shell rc 变量。存储定位走环境变量（`QIYU_DB_PATH` 等）时，insta
   `row_count` 与 `time_range` 则是**实测**（真去库里查）。`db tables` 的 `tables` 数组同理
   **只含库中真实存在的表**——声明有而库中无的表不在这里，只在 `warnings` 里点名。
   逐键释义见输出的 `meta.field_notes`。
+
+`query --custom-field <字段名>` 是第三种查询方式（与 `--sql` / `--table` 三选一互斥）：
+把会话 `payload.customFiled` 里 `name` **精确等于**该字段名的项展开，按取值（code）聚合
+`COUNT(DISTINCT session_id)`，并用字段自带的选项表（项内 `description` 的
+`[{"text":"CODE-LABEL"}]`）本地解析 label。输出 `data.columns = ["code","label","sessions"]`
+与 `data.rows`（code 升序、没有 code 的项单独成组排最后），`meta` 含 `field` /
+`resolved_range` / `warnings` 等（**没有** masked 系列——聚合结果不含任何 PII 列，
+`--no-mask` 对它不适用，同用是 usage 错误；`--group-by` 同理）。
+label 匹配不到为 `null`（不猜、不回退成整串）；时间过滤走会话开始时间、与 `--table`
+同一套解析（支持 `--month`）；字段名大小写敏感，0 行时 `warnings` 会点名这一点。
+坏 JSON 的 payload 行不会炸掉整条查询（方言 SQL 里有形态守卫），也不计入结果。
 
 `stats fields <报表>` 的输出把**声明**与**观测**分开：`table`（回显本次统计的报表表名，
 不是「库里有哪张表」的依据）、`declared`（每条带 `source`：

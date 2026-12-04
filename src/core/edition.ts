@@ -40,8 +40,13 @@
  *     `store_not_initialized` 增补 postgres 语义（咨询锁立即失败、连接失败成因），
  *     `protocols.md` 的 `locked` 章增补 postgres 读法。**必须递增**：旧 CLI 不认
  *     `--backend postgres`，新正文引用的后端取值与错误成因它都没有。
+ *   · 8 —— 2026-12-04：月报取数入口。`protocols.md` 新增 §6「按月取数（月报）与覆盖
+ *     自检」（同期/覆盖自检/自定义字段分布三入口与 complete 判读）；`SKILL.md` 路由表
+ *     与开场自描述新增 `--month` / `query --custom-field` / `sync coverage`。**必须递增**：
+ *     旧 CLI 没有 `sync coverage`、`query --custom-field` 与任何 `--month`，新正文会把
+ *     Agent 引向不存在的入口。
  */
-export const SKILL_CONTRACT_VERSION = 7
+export const SKILL_CONTRACT_VERSION = 8
 
 /** 包版本占位值；构建期被 copy-assets.mjs 替换为 package.json 的 version。 */
 export const PACKAGE_VERSION = '0.0.0-dev'
