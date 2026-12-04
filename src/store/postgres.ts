@@ -1,0 +1,529 @@
+// src/store/postgres.ts —— PostgreSQL 写后端（C2-pg）。
+//
+// 设计约束（spec 2026-12-03-C2-pg）：
+//   · `Store` 契约与 DuckDB/SQLite 逐条一致；schema/迁移/upsert 规划复用共享实现。
+//   · `pg` 是 optionalDependency，惰性加载（与 @duckdb/node-api / better-sqlite3 同模式）。
+//   · 写者排他：会话级咨询锁 `pg_try_advisory_lock(1904251765, hashtext(current_database()))`
+//     —— 原子获取、进程死亡由服务端释放；拿不到立即 `store_locked`（单写者契约，不等锁）。
+//   · 占位符：`Store` 的 SQL 用 `?`，经 `translatePlaceholders` 转 `$n`（唯一实现点）。
+//   · 值归一：BIGINT/NUMERIC 保持字符串、DATE/TIMESTAMP 原始文本、BYTEA→`0x<hex>`、
+//     NaN/±Infinity→字符串 —— 与读沙箱（sandbox-postgres.ts）同一套规则。
+//   · 连接串密码属于凭证：日志/错误/hint 一律经 redactConnString。
+//
+// 并发契约与 sqlite.ts 相同：同一 Store 实例上的操作必须串行 await；事务回调内的
+// tx 投影不受队列约束（AsyncLocalStorage 令牌），迟到续体与并发链一律拒绝。
+
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { MIGRATIONS, tableByName, type MigrationExec, type TableDef } from './schema.js'
+import { objectKinds, isBaseTable, sameObjectName, type ObjectKind } from './object-kinds.js'
+import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
+import { planUpsert, upsertSql, upsertParams, assertUpsertRows } from './upsert.js'
+import { isModuleNotFound } from './retry.js'
+import { translatePlaceholders } from '../query/placeholders.js'
+import { redactConnString } from './pg-uri.js'
+import { storeInitCommand } from '../output.js'
+import type { QueryResult, Store, StoreConfig, StoreMode, WriteTx } from './types.js'
+
+/** `pg` 包版本：读路径（sandbox-postgres.ts）复用同一文案。 */
+export const PG_DRIVER_SPEC = 'pg@8'
+
+// —— 最小结构化类型（不静态 import pg，未安装时仍可加载本模块）——
+interface PgField { name: string }
+interface PgResult { rows: unknown[][]; fields: PgField[]; rowCount: number | null }
+export interface PgClient {
+  connect(): Promise<void>
+  query(cfg: { text: string; values?: unknown[]; rowMode?: 'array' }): Promise<PgResult>
+  end(): Promise<void>
+}
+export type PgImporter = () => Promise<unknown>
+// ⚠️ 用变量做 specifier：pg 是可选依赖且不带类型声明，字面量 `import('pg')` 会让 tsc
+// 在未装 @types/pg 的机器上直接报 TS2307（与 duckdb.ts / sqlite.ts 的惰性载入同理由）。
+const PG_PACKAGE = 'pg'
+const defaultImporter: PgImporter = () => import(PG_PACKAGE)
+
+export interface PgDeps { importer?: PgImporter }
+
+interface PgModule {
+  Client: new (cfg: Record<string, unknown>) => PgClient
+  types?: { setTypeParser(oid: number, fn: (v: string) => unknown): void }
+}
+
+const MIN_SERVER_VERSION_NUM = 160000
+
+function usage(msg: string): Error {
+  const e = new Error(msg)
+  ;(e as { kind?: string }).kind = 'usage'
+  return e
+}
+
+function pgError(message: string, kind: string, hint?: string): Error {
+  const e = new Error(message)
+  ;(e as { kind?: string }).kind = kind
+  if (hint !== undefined) (e as { hint?: string }).hint = hint
+  return e
+}
+
+function depError(e: unknown): Error {
+  if (isModuleNotFound(e)) {
+    return pgError('PostgreSQL 驱动未安装（可选依赖 pg）', 'store_not_initialized',
+      `安装后重试：npm install ${PG_DRIVER_SPEC}（或全局安装对应版本）`)
+  }
+  return e instanceof Error ? e : new Error(String(e))
+}
+
+/** 连接/打开阶段的错误：按 SQLSTATE / errno 分形，文案里只出现脱敏后的连接串。 */
+function openFailure(e: unknown, path: string): never {
+  const code = typeof (e as { code?: unknown })?.code === 'string' ? (e as { code: string }).code : undefined
+  const shown = redactConnString(path)
+  const msg = e instanceof Error ? e.message : String(e)
+  if (code === '28P01') {
+    throw pgError(`PostgreSQL 认证失败：${shown}`, 'store_not_initialized',
+      '检查连接串里的用户名/密码（可用环境变量 PGPASSWORD 或 ~/.pgpass 代替明文密码）')
+  }
+  if (code === '3D000') {
+    throw pgError(`PostgreSQL 数据库不存在：${shown}`, 'store_not_initialized',
+      '先把连接串指向已创建的数据库；本 CLI 不负责创建数据库')
+  }
+  if (code === 'ECONNREFUSED' || code === 'ENOTFOUND' || code === 'EAI_AGAIN' || code === 'ETIMEDOUT' || code === 'EHOSTUNREACH') {
+    throw pgError(`无法连接 PostgreSQL（${code}）：${shown}`, 'store_not_initialized',
+      '检查主机/端口/网络与数据库是否在运行；连接串里的 sslmode 按服务端要求设置')
+  }
+  throw pgError(`无法打开 PostgreSQL 连接（${code ?? '未知'}）：${shown}：${msg}`, 'store_not_initialized',
+    '确认连接串可用（psql 能连上），再重试')
+}
+
+/** 运行期错误：只把锁/权限类翻成契约错误，其余交回命令层按 internal 归类。 */
+function translate(e: unknown, path: string): never {
+  const code = typeof (e as { code?: unknown })?.code === 'string' ? (e as { code: string }).code : undefined
+  if (code === '42501') {
+    // 权限不足是「部署/账号配置」问题，不是锁竞争：retry 无意义，按 store_not_initialized 交回。
+    throw pgError(`PostgreSQL 权限不足：${redactConnString(path)}`,
+      'store_not_initialized',
+      '当前连接用户缺少所需权限；写路径需要目标 schema 的建表/读写权限（见 README「PostgreSQL 权限建议」）')
+  }
+  throw e
+}
+
+/** JSON 安全值（与 sandbox-postgres 的归一规则一致）。 */
+export function toJsonSafe(v: unknown): unknown {
+  if (typeof v === 'number') {
+    if (Number.isFinite(v)) return v
+    return Number.isNaN(v) ? 'NaN' : v > 0 ? 'Infinity' : '-Infinity'
+  }
+  if (typeof v === 'bigint') {
+    const MAX = BigInt(Number.MAX_SAFE_INTEGER)
+    return v <= MAX && v >= -MAX ? Number(v) : v.toString()
+  }
+  if (v instanceof Uint8Array) return '0x' + Buffer.from(v).toString('hex')
+  return v
+}
+
+/** 绑定参数归一：bigint → 十进制串、undefined → null（pg 不接受 undefined）。 */
+export function pgParams(values: readonly unknown[]): unknown[] {
+  return values.map((v) => v === undefined ? null : typeof v === 'bigint' ? v.toString() : v)
+}
+
+/** 列名去重（与 sqlite.ts / DuckDB 同规则：`x`、`x_1`、`x_2`…，生成名避开原名）。 */
+function dedupeColumns(names: string[]): string[] {
+  const reserved = new Set(names)
+  const seen = new Map<string, number>()
+  const used: string[] = []
+  return names.map((n) => {
+    const k = seen.get(n) ?? 0
+    seen.set(n, k + 1)
+    if (k === 0) { used.push(n); return n }
+    let i = k
+    let cand = `${n}_${i}`
+    while (reserved.has(cand) || used.includes(cand)) { i++; cand = `${n}_${i}` }
+    used.push(cand)
+    return cand
+  })
+}
+
+const ADVISORY_LOCK_KEY = 1904251765 // `'qiyu'` 的 ASCII；第二键 = hashtext(database)
+const LOCK_SQL = `SELECT pg_try_advisory_lock(${ADVISORY_LOCK_KEY}, hashtext(current_database())) AS got`
+const UNLOCK_SQL = `SELECT pg_advisory_unlock(${ADVISORY_LOCK_KEY}, hashtext(current_database())) AS freed`
+
+const OBJECT_KINDS_SQL =
+  "SELECT table_name, table_type FROM information_schema.tables "
+  + "WHERE table_schema = current_schema() AND table_type IN ('BASE TABLE', 'VIEW')"
+const SV_COLUMNS_SQL =
+  "SELECT column_name FROM information_schema.columns "
+  + "WHERE table_schema = current_schema() AND table_name = 'schema_version' ORDER BY ordinal_position"
+const SV_STAT_SQL = 'SELECT COUNT(*) AS n, MAX(version) AS v FROM schema_version'
+
+export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, deps: PgDeps = {}): Promise<Store> {
+  let mod: PgModule
+  try {
+    mod = (await (deps.importer ?? defaultImporter)()) as PgModule
+    mod = (mod as unknown as { default?: PgModule }).default ?? mod
+  } catch (e) { throw depError(e) }
+
+  // 类型解析：BIGINT/NUMERIC 保持文本（驱动默认）；日期时间给原始文本（避免 JS Date 的
+  // 毫秒截断）；BYTEA → `0x<hex>`（与 SQLite 读路径同形）。
+  mod.types?.setTypeParser(1082, (v) => v) // date
+  mod.types?.setTypeParser(1114, (v) => v) // timestamp
+  mod.types?.setTypeParser(1184, (v) => v) // timestamptz
+  mod.types?.setTypeParser(17, (v) => '0x' + Buffer.from(v.replace(/^\\x/, ''), 'hex').toString('hex'))
+
+  const client = new mod.Client({
+    connectionString: cfg.path,
+    connectionTimeoutMillis: 15_000,
+  })
+  try {
+    await client.connect()
+  } catch (e) { openFailure(e, cfg.path) }
+
+  let queue: Promise<void> = Promise.resolve()
+  const runExclusive = <T>(fn: () => Promise<T> | T): Promise<T> => {
+    const p = queue.then(fn, fn)
+    // 队列自身吞掉拒绝，避免一次失败让后续所有操作都被同一条拒绝击中。
+    queue = p.then(() => undefined, () => undefined)
+    return p
+  }
+  let closed = false
+  let broken: Error | null = null
+  let activeTx: symbol | undefined
+  let txPending: symbol | undefined
+  let lockHeld = false
+  const als = new AsyncLocalStorage<symbol>()
+
+  const displayPath = redactConnString(cfg.path)
+  const assertNotClosed = (): void => {
+    if (broken !== null) throw broken
+    if (closed) throw usage('数据库连接已关闭')
+  }
+  const txEndedError = (): Error => pgError(
+    '事务已结束，但仍有异步续体在使用事务视图（tx）—— 已拒绝',
+    'internal',
+    '事务回调里的异步操作必须在回调返回前完成；不要在事务结束后继续使用 tx')
+  const concurrentError = (): Error => pgError(
+    '同一个 Store 实例上有事务未提交时，另一条异步链又发起了操作 —— 已拒绝。'
+      + 'Store 的并发契约是"同一实例上的操作必须串行 await"（见 src/store/postgres.ts 文件头）',
+    'internal',
+    '让同一个 Store 实例上的操作串行执行：不要用 Promise.all 并行调用 upsert/delete/transaction/query/count')
+
+  const doQuery = async (sql: string, params: readonly unknown[]): Promise<QueryResult> => {
+    if (broken !== null) throw broken
+    let res: PgResult
+    try {
+      res = await client.query({
+        text: translatePlaceholders(sql),
+        values: pgParams(params),
+        rowMode: 'array',
+      })
+    } catch (e) { translate(e, cfg.path) }
+    const cols = dedupeColumns(res.fields.map((f) => f.name))
+    return {
+      columns: cols,
+      rows: res.rows.map((vals) => Object.fromEntries(cols.map((c, i) => [c, toJsonSafe(vals[i])]))),
+    }
+  }
+
+  const doExec = async (sql: string, txControl = false): Promise<void> => {
+    if (!txControl && broken !== null) throw broken
+    try {
+      await client.query({ text: sql })
+    } catch (e) { translate(e, cfg.path) }
+  }
+
+  /** 连接级致命错误（57P01 等）：标记 broken，后续操作统一交回。 */
+  const markBroken = (e: unknown): void => {
+    const code = typeof (e as { code?: unknown })?.code === 'string' ? (e as { code: string }).code : undefined
+    if (code === '57P01' || code === '08006' || code === '08003') {
+      broken = pgError(`PostgreSQL 连接已失效（${code}）：${displayPath}`, 'internal',
+        '重新运行命令即可（会话会重新连接）')
+    }
+  }
+
+  const releaseLock = async (): Promise<void> => {
+    if (!lockHeld) return
+    lockHeld = false
+    try { await client.query({ text: UNLOCK_SQL }) } catch { /* 断连时服务端自动释放 */ }
+  }
+
+  /** 事务存活判据：事务已结束但令牌仍在 → 迟到续体。 */
+  const assertTxAlive = (): void => {
+    if (activeTx !== undefined && broken !== null) throw broken
+  }
+
+  const withDb = <T>(fn: () => Promise<T> | T): Promise<T> => {
+    assertNotClosed()
+    if (activeTx === undefined && als.getStore() !== undefined) throw txEndedError()
+    if (activeTx !== undefined) {
+      if (als.getStore() !== activeTx) throw concurrentError()
+      return Promise.resolve(fn())
+    }
+    if (txPending !== undefined) throw concurrentError()
+    return runExclusive(async () => {
+      assertNotClosed()
+      return fn()
+    })
+  }
+
+  const assertTable = (name: string): TableDef => {
+    const t = tableByName(name)
+    if (!t) throw usage(`未知表：${name}`)
+    return t
+  }
+
+  const doCount = async (table: string): Promise<number> => {
+    assertTable(table)
+    const r = await doQuery(`SELECT COUNT(*) AS n FROM "${table}"`, [])
+    return Number(r.rows[0]?.['n'] ?? 0)
+  }
+
+  const doTables = async (): Promise<string[]> => {
+    const rows = await doQuery(
+      "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() "
+      + "AND table_type = 'BASE TABLE'", [])
+    return rows.rows
+      .map((x) => String(x['table_name']))
+      .map((n) => tableByName(n)?.name ?? n)
+      .sort()
+  }
+
+  const doUpsert = async (t: TableDef, rows: Record<string, unknown>[]): Promise<number> => {
+    if (rows.length === 0) return 0
+    assertTxAlive()
+    const plan = planUpsert(t, rows)
+    // PG 单条语句参数上限 65535；按列数折算每批行数（cfg.batchSize 再夹一次）。
+    const hardCap = Math.max(1, Math.floor(65_535 / plan.cols.length))
+    const rowsPerStmt = Math.max(1, Math.min(cfg.batchSize, hardCap))
+    const countDelta = plan.nonKey.length === 0
+    const before = countDelta ? await doCount(t.name) : 0
+    let written = 0
+    for (let i = 0; i < plan.uniq.length; i += rowsPerStmt) {
+      const batch = plan.uniq.slice(i, i + rowsPerStmt)
+      assertTxAlive()
+      try {
+        await client.query({ text: translatePlaceholders(upsertSql(t, plan, batch.length)), values: pgParams(upsertParams(plan, batch)) })
+      } catch (e) { translate(e, cfg.path) }
+      written += batch.length
+    }
+    return countDelta ? Math.max(0, (await doCount(t.name)) - before) : written
+  }
+
+  const doDelete = async (table: string, where: string, params: readonly unknown[]): Promise<number> => {
+    const t = assertTable(table)
+    assertTxAlive()
+    try {
+      const res = await client.query({
+        text: translatePlaceholders(`DELETE FROM "${t.name}" WHERE ${where}`),
+        values: pgParams(params),
+      })
+      return res.rowCount ?? 0
+    } catch (e) { translate(e, cfg.path) }
+  }
+
+  const makeTx = (token: symbol): WriteTx => {
+    const assertProjection = (): void => {
+      assertNotClosed()
+      if (!als.getStore() || als.getStore() !== token) throw txEndedError()
+      assertTxAlive()
+    }
+    return {
+      tables: async () => { assertProjection(); return doTables() },
+      count: async (name: string) => { assertProjection(); return doCount(name) },
+      upsert: async (name: string, rows: Record<string, unknown>[]) => {
+        assertProjection()
+        const t = assertTable(name)
+        assertUpsertRows(t, rows)
+        return doUpsert(t, rows)
+      },
+      delete: async (name: string, where: string, params?: unknown[]) => {
+        assertProjection(); return doDelete(name, where, params ?? [])
+      },
+      transaction: async () => { assertProjection(); throw usage('不得嵌套事务') },
+    }
+  }
+
+  const transaction = async <T>(fn: (tx: WriteTx) => Promise<T>): Promise<T> => {
+    assertNotClosed()
+    if (activeTx === undefined && als.getStore() !== undefined) throw txEndedError()
+    if (activeTx !== undefined) {
+      if (als.getStore() === activeTx) throw usage('不得嵌套事务')
+      throw concurrentError()
+    }
+    if (txPending !== undefined) throw concurrentError()
+    const token = Symbol('tx')
+    txPending = token
+    try {
+      return await runExclusive(async () => {
+        activeTx = token
+        try {
+          return await als.run(token, async () => {
+            await doExec('BEGIN', true)
+            try {
+              const r = await fn(makeTx(token))
+              assertTxAlive()
+              await doExec('COMMIT', true)
+              return r
+            } catch (e) {
+              markBroken(e)
+              try { await doExec('ROLLBACK', true) } catch (rollbackErr) {
+                markBroken(rollbackErr)
+                // ROLLBACK 都失败：连接状态不可信，关闭它，后续操作统一报 broken。
+                broken ??= pgError('事务回滚失败，连接状态不可信；请重新运行命令', 'internal')
+                throw broken
+              }
+              throw e
+            }
+          })
+        } finally {
+          activeTx = undefined
+        }
+      })
+    } finally {
+      txPending = undefined
+    }
+  }
+
+  // —— 他人库指纹（与 duckdb/sqlite 同判据，foreign.ts 唯一实现点）——
+  const readKinds = async (): Promise<ObjectKind[]> =>
+    objectKinds((await doQuery(OBJECT_KINDS_SQL, [])).rows)
+  const readSvColumns = async (): Promise<string[]> =>
+    (await doQuery(SV_COLUMNS_SQL, [])).rows.map((r) => String(r['column_name']))
+  const readSchemaVersion = async (): Promise<{ count: number; value: string | number | null }> => {
+    const r = (await doQuery(SV_STAT_SQL, [])).rows[0]
+    return { count: Number(r?.['n'] ?? 0), value: (r?.['v'] ?? null) as string | number | null }
+  }
+  const readIdentity = async (kinds: ObjectKind[]): Promise<StoreIdentity> => {
+    const svKind = kinds.find((k) => sameObjectName(k.name, 'schema_version'))
+    if (svKind === undefined || !isBaseTable(svKind)) return { kinds }
+    const svColumns = await readSvColumns()
+    if (!svColumns.some((c) => sameObjectName(c, 'version'))) return { kinds, svColumns }
+    const sv = await readSchemaVersion()
+    return { kinds, svColumns, svRowCount: sv.count, svMaxVersion: sv.value ?? undefined }
+  }
+  const foreignStore = async (): Promise<string | null> => {
+    const kinds = await readKinds()
+    const latest = MIGRATIONS.reduce((m, x) => Math.max(m, x.version), 0)
+    return foreignStoreMessage(await readIdentity(kinds), displayPath, latest)
+  }
+
+  const migrationExec = (): MigrationExec => Object.assign(
+    async (sql: string) => { await doExec(sql) },
+    {
+      addColumnIfMissing: async (table: string, column: string, type: 'VARCHAR' | 'INTEGER') => {
+        // PostgreSQL 原生支持 IF NOT EXISTS（与 DuckDB 同款）。
+        await doExec(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${type}`)
+      },
+    },
+  )
+
+  const store: Store = {
+    async init(): Promise<void> {
+      if (mode === 'ro') throw usage('只读模式下不能初始化（需 rw 模式）')
+      const v = await withDb(async () => {
+        const foreign = await foreignStore()
+        if (foreign !== null) {
+          const err = new Error(foreign)
+          ;(err as { kind?: string }).kind = 'store_not_initialized'
+          ;(err as { hint?: string }).hint = NOT_CLI_CREATED_HINT
+          throw err
+        }
+        const hasSv = (await readKinds()).some((k) => sameObjectName(k.name, 'schema_version'))
+        if (!hasSv) return 0
+        const sv = await readSchemaVersion()
+        return Number(sv.value ?? 0)
+      })
+      for (const m of MIGRATIONS.filter((x) => x.version > v).sort((a, b) => a.version - b.version)) {
+        await store.transaction(async () => {
+          const hasSv = (await readKinds()).some((k) => sameObjectName(k.name, 'schema_version'))
+          if (hasSv) {
+            const cur = await readSchemaVersion()
+            const curV = Number(cur.value ?? 0)
+            if (Number.isFinite(curV) && curV >= m.version) return
+          }
+          await m.up(migrationExec())
+          await doExec(`INSERT INTO schema_version (version) VALUES (${m.version})`)
+        })
+      }
+    },
+    async tables(): Promise<string[]> {
+      return withDb(() => doTables())
+    },
+    async count(table: string): Promise<number> {
+      return withDb(() => doCount(table))
+    },
+    async upsert(table: string, rows: Record<string, unknown>[]): Promise<number> {
+      const t = assertTable(table)
+      assertUpsertRows(t, rows)
+      return withDb(async () => {
+        if (activeTx !== undefined) return doUpsert(t, rows)
+        await doExec('BEGIN', true)
+        try {
+          const n = await doUpsert(t, rows)
+          await doExec('COMMIT', true)
+          return n
+        } catch (e) {
+          markBroken(e)
+          try { await doExec('ROLLBACK', true) } catch (rollbackErr) {
+            markBroken(rollbackErr)
+            broken ??= pgError('事务回滚失败，连接状态不可信；请重新运行命令', 'internal')
+            throw broken
+          }
+          throw e
+        }
+      })
+    },
+    async delete(table: string, where: string, params?: unknown[]): Promise<number> {
+      assertTable(table)
+      return withDb(async () => {
+        if (activeTx !== undefined) return doDelete(table, where, params ?? [])
+        await doExec('BEGIN', true)
+        try {
+          const n = await doDelete(table, where, params ?? [])
+          await doExec('COMMIT', true)
+          return n
+        } catch (e) {
+          markBroken(e)
+          try { await doExec('ROLLBACK', true) } catch (rollbackErr) {
+            markBroken(rollbackErr)
+            broken ??= pgError('事务回滚失败，连接状态不可信；请重新运行命令', 'internal')
+            throw broken
+          }
+          throw e
+        }
+      })
+    },
+    transaction,
+    async query(sql: string, params?: unknown[]): Promise<QueryResult> {
+      return withDb(() => doQuery(sql, params ?? []))
+    },
+    async close(): Promise<void> {
+      if (closed) return
+      closed = true
+      try { await releaseLock() } catch { /* 清理期错误不掩盖 */ }
+      try { await client.end() } catch { /* 清理期错误不掩盖 */ }
+      try { als.disable() } catch { /* 老运行时无 disable：忽略 */ }
+    },
+  }
+
+  // 打开期探测 + 加固（写者）：版本 ≥16、会话 UTC、咨询锁（仅 rw）。
+  try {
+    const ver = await client.query({ text: 'SHOW server_version_num', rowMode: 'array' })
+    const num = Number(ver.rows[0]?.[0] ?? 0)
+    if (!Number.isFinite(num) || num < MIN_SERVER_VERSION_NUM) {
+      throw pgError(`PostgreSQL 版本过低：${String(ver.rows[0]?.[0])}（需要 ≥16）：${displayPath}`,
+        'store_not_initialized',
+        '升级到 PostgreSQL 16 或更新版本（读路径依赖 pg_input_is_valid）')
+    }
+    await client.query({ text: "SET TIME ZONE 'UTC'" })
+    if (mode === 'rw') {
+      const got = await client.query({ text: LOCK_SQL, rowMode: 'array' })
+      if (got.rows[0]?.[0] !== true) {
+        throw pgError(`PostgreSQL 数据库正被另一个进程持有写锁：${displayPath}`, 'store_locked',
+          '另一个 qiyu 进程（同步/写入）正在使用这个数据库；等它结束后重试。'
+          + '进程崩溃时锁由服务端自动释放')
+      }
+      lockHeld = true
+    }
+  } catch (e) {
+    try { await client.end() } catch { /* 忽略 */ }
+    throw e instanceof Error && (e as { kind?: string }).kind !== undefined ? e : openFailure(e, cfg.path)
+  }
+
+  return store
+}

@@ -51,7 +51,8 @@
   },
   "optionalDependencies": {
     "@duckdb/node-api": "1.5.6-r.1",
-    "better-sqlite3": "13.2.0"
+    "better-sqlite3": "13.2.0",
+    "pg": "^8.16.3"
   },
   "allowScripts": {
     "better-sqlite3@13.2.0": true

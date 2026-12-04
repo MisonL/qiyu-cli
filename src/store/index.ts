@@ -1,6 +1,7 @@
 // src/store/index.ts
 import { createDuckDbStore } from './duckdb.js'
 import { createSqliteStore } from './sqlite.js'
+import { createPostgresStore } from './postgres.js'
 import type { BackendName, Store, StoreConfig, StoreMode } from './types.js'
 
 /**
@@ -11,12 +12,7 @@ import type { BackendName, Store, StoreConfig, StoreMode } from './types.js'
 export const BACKENDS: Record<BackendName, (cfg: StoreConfig, mode: StoreMode) => Promise<Store>> = {
   duckdb: (cfg, mode) => createDuckDbStore(cfg, mode),
   sqlite: (cfg, mode) => createSqliteStore(cfg, mode),
-  // C2-pg（本段 Task 2 接入 createPostgresStore）：骨架先显式拒绝，避免静默回落到其他后端。
-  postgres: async () => {
-    const e = new Error('postgres 后端尚未注册（C2-pg 实施中）')
-    ;(e as { kind?: string }).kind = 'usage'
-    throw e
-  },
+  postgres: (cfg, mode) => createPostgresStore(cfg, mode),
 }
 
 export async function openStore(cfg: StoreConfig, mode: StoreMode): Promise<Store> {
