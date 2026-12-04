@@ -1514,6 +1514,9 @@ describe('query --table · 参数与错误分派（spec §六/§十一）', () =
       expect(await qAt('--sql', 'SELECT 1', ...extra), extra.join(' ')).toBe(2)
       expect(errorOf().kind).toBe('usage')
       expect(err).toMatch(/只适用于 --table/)
+      // 2026-12-04 评审：原文案说「--group-by 只适用于 --table / --custom-field」，
+      // 与 --custom-field 同用 --group-by 的明文拒绝自相矛盾 —— 两者不得同时出现。
+      expect(err).not.toMatch(/--group-by 只适用于 --table \/ --custom-field/)
     }
   })
 

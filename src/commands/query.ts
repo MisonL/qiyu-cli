@@ -976,8 +976,8 @@ export async function queryCommand(argv: string[], deps: QueryDeps = {}): Promis
   if (sql !== undefined
     && (flags.since !== undefined || flags.until !== undefined || flags.groupBy.length > 0)) {
     return usageFail(
-      '--since / --until / --group-by 只适用于 --table / --custom-field，不能与 --sql 同用；' +
-      '--sql 请把时间条件直接写进 SQL')
+      '--since / --until 只适用于 --table / --custom-field，--group-by 只适用于 --table，'
+      + '都不能与 --sql 同用；--sql 请把时间条件直接写进 SQL')
   }
   if (modeCount === 0) {
     return usageFail('缺少查询方式：请给 --sql <SQL>、--table <表> 或 --custom-field <字段名>')
