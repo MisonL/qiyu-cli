@@ -46,6 +46,15 @@ async function newDb(): Promise<string> {
 
 const passwordOf = (url: string): string => decodeURIComponent(new URL(url).password)
 
+/** 夹具契约：口令必须足够独特，「输出不含口令」断言才有判别力。
+ * 空口令会让 `not.toContain('')` 恒真（断言静默失效），过短口令会撞上输出里的
+ * 正常数字/片段而假红 —— 两种情况都要求测试环境换一个真实口令（CodeRabbit 2026-12-04）。 */
+function distinctivePassword(url: string): string {
+  const pw = passwordOf(url)
+  expect(pw.length).toBeGreaterThanOrEqual(8)
+  return pw
+}
+
 beforeEach(() => {
   out = ''
   home = mkdtempSync(join(tmpdir(), 'qiyu-spg-home-'))
@@ -69,27 +78,32 @@ afterEach(async () => {
 describePg('store init/status（postgres）：文件面与凭据卫生', () => {
   captureIt('store init 不在当前目录创建任何文件/目录，输出无密码', async () => {
     const url = await newDb()
+    const pw = distinctivePassword(url)
     const before = readdirSync(cwd)
     expect(before).toEqual([])
     const code = await storeCommand(['init', '--backend', 'postgres', '--db', url])
     expect(code).toBe(0)
     // 回归核心：URI 不是文件，文件前置检查（lstat/mkdir 父目录）必须整体跳过
     expect(readdirSync(cwd)).toEqual([])
-    expect(out).not.toContain(passwordOf(url))
+    expect(out).not.toContain(pw)
+    expect(out).not.toContain(encodeURIComponent(pw))
   })
 
   captureIt('空库 store status：message/hint 均不回显密码，hint 用占位符', async () => {
     const url = await newDb()
+    const pw = distinctivePassword(url)
     out = ''
     const code = await storeCommand(['status', '--backend', 'postgres', '--db', url])
     expect(code).toBe(1)
     expect(out).toContain('数据库结构不完整')
     expect(out).toContain('<连接串>')
-    expect(out).not.toContain(passwordOf(url))
+    expect(out).not.toContain(pw)
+    expect(out).not.toContain(encodeURIComponent(pw))
   })
 
   captureIt('缺表 stats fields：message 里的库位置已脱敏', async () => {
     const url = await newDb()
+    const pw = distinctivePassword(url)
     expect(await storeCommand(['init', '--backend', 'postgres', '--db', url])).toBe(0)
     await adminQuery(url, 'DROP TABLE "daily_overview"')
     out = ''
@@ -97,6 +111,7 @@ describePg('store init/status（postgres）：文件面与凭据卫生', () => {
     expect(code).toBe(1)
     expect(out).toContain('数据库中缺表')
     expect(out).toContain('***')
-    expect(out).not.toContain(passwordOf(url))
+    expect(out).not.toContain(pw)
+    expect(out).not.toContain(encodeURIComponent(pw))
   })
 })

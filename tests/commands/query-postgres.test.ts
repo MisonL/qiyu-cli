@@ -71,10 +71,12 @@ describePg('query --table（postgres）：脏值 warning 的凭据卫生', () =>
       '--backend', 'postgres', '--db', url,
     ])
     expect(code).toBe(0)
+    // 夹具契约：口令必须足够独特，否则「不含口令」断言没有判别力（空串恒真、短串假红）。
     const pw = decodeURIComponent(new URL(url).password)
-    expect(pw.length).toBeGreaterThan(0)
+    expect(pw.length).toBeGreaterThanOrEqual(8)
     expect(out).toContain('不符合约定形态')
     expect(out).toContain('<连接串>')
     expect(out).not.toContain(pw)
+    expect(out).not.toContain(encodeURIComponent(pw))
   })
 })
