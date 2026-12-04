@@ -32,15 +32,20 @@ import { dirname } from 'node:path'
 import { statGuard, schemaVersionMissing, nonBaseTables, sameObjectName } from './store-precheck.js'
 import { queryObjectKinds, querySchemaVersionColumns } from '../store/catalog.js'
 import { SYNC_TASKS, taskById, UNSUPPORTED_DATASETS } from '../sync/registry.js'
-import { listGaps, listWatermarks } from '../sync/state.js'
+import { listGaps, listWatermarks, readWatermark } from '../sync/state.js'
 import type { SyncTask } from '../sync/types.js'
-import { statusFieldNotes, syncInstallFieldNotes, tasksFieldNotes, verifyFieldNotes } from './sync-notes.js'
+import { coverageFieldNotes, statusFieldNotes, syncInstallFieldNotes, tasksFieldNotes, verifyFieldNotes } from './sync-notes.js'
+import { bucketDayKeys, expectedDayKeys, failedWindowsInRange, MAX_COVERAGE_DAYS } from './sync-coverage.js'
+import { buildTimeValuesQuery } from '../query/table-query.js'
+import { suggestNames } from '../query/errors.js'
+import { parseTimeArg, shanghaiIso } from '../core/time.js'
+import { resolveMonthFlags } from '../core/month.js'
 import { resolveStoreConfig, currentStoreEnv } from '../store/config.js'
 import { openStore } from '../store/index.js'
 import { tableByName } from '../store/schema.js'
 import { resolveCredentialsUsingFile, currentCredentialEnv } from './credentials-source.js'
 import {
-  ok, fail, usageFail, failFromTagged, setPretty, describeArgs,
+  ok, fail, usageFail, failFromTagged, sanitizeControlChars, setPretty, describeArgs,
   syncRunCommand, storeInitCommand, storeLocationOf, dbTablesCommand,
   withDbArgContract,
 } from '../output.js'
@@ -65,6 +70,18 @@ const INSTALL_FLAGS: FlagSpec[] = [
 ]
 /** `sync uninstall` 的业务 flag：**只有** `--yes`（见下方 spec 的说明）。 */
 const UNINSTALL_FLAGS: FlagSpec[] = [{ name: '--yes', kind: 'bool' }]
+
+/**
+ * `sync coverage` 的业务 flag：表 + 区间（--month 或 --since/--until）+ 存储定位。
+ * 区间参数没有布尔项；`--pretty` 由 parseSubFlags 特判，不在此列。
+ */
+const COVERAGE_FLAGS: FlagSpec[] = [
+  { name: '--table', kind: 'value' },
+  { name: '--month', kind: 'value' },
+  { name: '--since', kind: 'value' },
+  { name: '--until', kind: 'value' },
+  ...STORE_FLAGS,
+]
 
 /** `sync tasks` 的 flag：没有业务 flag，`flags` 就是全局那一份。 */
 const TASKS_FLAGS: FlagSpec[] = [...GLOBAL_FLAGS]
@@ -102,6 +119,12 @@ export const SYNC_SPECS: CommandSpec[] = [
     rejected: REJECTED_FLAGS,
   },
   {
+    path: ['sync', 'coverage'],
+    flags: [...GLOBAL_FLAGS, ...COVERAGE_FLAGS],
+    positionals: [],
+    rejected: REJECTED_FLAGS,
+  },
+  {
     path: ['sync', 'verify'],
     flags: [...GLOBAL_FLAGS, ...STORE_FLAGS],
     positionals: [{ name: '任务', domain: 'task-ids', repeatable: true }],
@@ -127,6 +150,7 @@ export const SYNC_SPECS: CommandSpec[] = [
  * `RUN_BOOL_FLAGS`），这里的 `SYNC_SPECS` 只引用同一个 `RUN_FLAGS` —— 两侧同源。
  */
 const STORE_VALUE_FLAGS: string[] = [...STORE_VALUE_FLAG_NAMES]
+const COVERAGE_VALUE_FLAGS = valueFlagNames(COVERAGE_FLAGS)
 const INSTALL_VALUE_FLAGS = valueFlagNames(INSTALL_FLAGS)
 const INSTALL_BOOL_FLAGS = INSTALL_FLAGS.filter((f) => f.kind === 'bool').map((f) => f.name)
 const TASKS_VALUE_FLAGS = valueFlagNames(TASKS_FLAGS)
@@ -139,6 +163,10 @@ const USAGE = `用法：qiyu sync <子命令> [参数]
                            （每条含 sensitive_columns：该表标注 sensitive 的 PII 列清单）
   sync run [任务...]        同步数据进本地库（--full / --since / --until / --quiet）
   sync status [任务...]     水位、区间状态（resolved_range）、缺口（gaps）、锁（只读；缺省全部任务）
+  sync coverage --table <表> (--month YYYY-MM | --since <起点> --until <终点>)
+                           本地覆盖自检（只读、零外呼）：期望的 Shanghai 自然日 vs 库内时间列
+                           实际覆盖，报告缺失日期（missing_dates）与失败窗口（failed_windows）。
+                           覆盖不完整不改变退出码，用 data.complete 表达；只接受有同步任务的表
   sync verify [任务...]     核对本地与远端一致性（快照三方核对；drift 非空退出码 1）
                            快照任务给 expected_from_api（上游行数）；windowed 任务不做上游
                            全量重拉、该字段恒为 null，只以本地行数与 sync_state 成功状态核对
@@ -346,6 +374,151 @@ async function syncStatus(argv: string[]): Promise<number> {
       }
     })
     return ok({ tasks: tasksOut }, { field_notes: statusFieldNotes() })
+  } catch (e) {
+    return thrownToExit(e, resolved.profileFlag, resolved.backendFlag)
+  } finally {
+    await store.close()
+  }
+}
+
+// —— sync coverage ——
+
+/**
+ * `sync coverage`（spec D2）：本地覆盖自检 —— 期望的 Shanghai 自然日 vs 库内时间列
+ * 实际覆盖（零外呼、零写入：不读凭证、不打开写事务）。
+ *
+ * 只接受同时有 **windowed 同步任务 + timeColumn** 的表（SYNC_TASKS × TABLES 闭集）：
+ * 没有同步来源的表回答不了「覆盖了没有」。区间必须**完整**给出（`--month` 或
+ * `--since`+`--until`）—— 只有一端时「应覆盖多少天」无定义。
+ * 覆盖不完整**不改变退出码**（`data.complete` 表达）—— 与 resolve 的 not_found
+ * 同口径：这是查询结果，不是命令错误。
+ */
+async function syncCoverage(argv: string[]): Promise<number> {
+  const help = subHelp(argv, 'coverage')
+  if (help !== null) return help
+  let parsed: ParsedFlags
+  try {
+    parsed = parseSubFlags(argv, COVERAGE_VALUE_FLAGS)
+  } catch (e) { return usageFail((e as Error).message) }
+  // G1：--pretty 已实现（原拒绝点在 parseSubFlags）。次序与兄弟命令一致：
+  // 未知参数 → help → 开 pretty → 业务参数校验（usage）→ 存储配置（fail）。
+  if (parsed.flags.has('--pretty')) setPretty(true)
+  if (parsed.rest.length > 0) return usageFail(`未知参数：${describeArgs(parsed.rest)}`)
+
+  // —— 业务参数校验（**先于** store/环境；参数错误排在环境错误之前）——
+  const coverable = SYNC_TASKS.filter(
+    (t) => t.kind === 'windowed' && tableByName(t.table)?.timeColumn !== undefined)
+  const coverableTables = [...new Set(coverable.map((t) => t.table))]
+  const tableName = parsed.values['--table']
+  if (tableName === undefined || tableName.trim() === '') {
+    return usageFail('缺少 --table。用法：qiyu sync coverage --table <表> '
+      + '(--month YYYY-MM | --since <起点> --until <终点>)；'
+      + `可统计的表：${coverableTables.join('、')}`)
+  }
+  const task = coverable.find((t) => t.table === tableName)
+  if (task === undefined) {
+    const candidates = suggestNames(tableName, coverableTables)
+    return usageFail(`--table 未知或该表没有 windowed 同步任务：${describeArgs([tableName])}。`
+      + (candidates.length > 0
+        ? `候选：${candidates.join('、')}`
+        : `可统计的表：${coverableTables.join('、')}`))
+  }
+  const tableDef = tableByName(task.table)!
+  if (tableDef.timeColumn === undefined) {
+    // 不可达：coverable 已按 timeColumn 过滤。防御性返回，不编造输出。
+    return fail({
+      code: 'internal', kind: 'internal', retryable: false,
+      message: `表 ${task.table} 缺少时间列声明（covered 过滤失效）`,
+    })
+  }
+
+  let sinceRaw = parsed.values['--since']
+  let untilRaw = parsed.values['--until']
+  const month = parsed.values['--month']
+  if (month !== undefined) {
+    try {
+      const r = resolveMonthFlags({ month, since: sinceRaw, until: untilRaw }, shanghaiIso)
+      sinceRaw = r.since
+      untilRaw = r.until
+    } catch (e) { return usageFail((e as Error).message) }
+  }
+  if (sinceRaw === undefined || untilRaw === undefined) {
+    return usageFail('sync coverage 需要完整区间：--month YYYY-MM，或 --since 与 --until 同时给出'
+      + '（只有一端时「应覆盖多少天」无定义）')
+  }
+  const now = Date.now()
+  const clockAt = (): number => now
+  // ⚠️ 端点归一是**半开**口径（sync 族）：`--until` 是右开端点（不含），与 sync run
+  // 的窗口语义一致（那边 end=until 时刻、窗口右开）。**不要**照抄 query 的
+  // resolveTimeFlag —— 那个的谓词是闭区间 `<=`，把区间形态的 end 减了 1ms；
+  // 两个口径服务的谓词不同，混用会让「最近一天」在两个命令里覆盖不同的时刻。
+  const parseEndpoint = (raw: string, label: '--since' | '--until'): number | null => {
+    const v = parseTimeArg(raw, clockAt, label)
+    if (v === null) return null
+    if (typeof v !== 'object') return v
+    return label === '--since' ? v.start : v.end
+  }
+  const sinceMs = parseEndpoint(sinceRaw, '--since')
+  if (sinceMs === null) {
+    return usageFail(`--since 无法解析：${describeArgs([sinceRaw])}。支持 Nd / yesterday / YYYY-MM-DD / ISO 8601`)
+  }
+  const untilMs = parseEndpoint(untilRaw, '--until')
+  if (untilMs === null) {
+    return usageFail(`--until 无法解析：${describeArgs([untilRaw])}。支持 Nd / yesterday / YYYY-MM-DD / ISO 8601`)
+  }
+  if (sinceMs >= untilMs) {
+    return usageFail(`区间无效：起点不早于终点（start=${shanghaiIso(sinceMs)} >= end=${shanghaiIso(untilMs)}）`)
+  }
+  const expected = expectedDayKeys(sinceMs, untilMs)
+  if (expected.length > MAX_COVERAGE_DAYS) {
+    return usageFail(`区间过大：期望天数 ${expected.length} 超过单次统计上限 ${MAX_COVERAGE_DAYS}`
+      + '（约 10 年）；请缩小 --since/--until 或按月统计（--month）')
+  }
+
+  // —— store 配置解析 → ro 打开 ——
+  let resolved
+  try {
+    resolved = resolveConfig({ db: parsed.values['--db'], profile: parsed.values['--profile'], backend: parsed.values['--backend'] })
+    // ⚠️ failFromTagged（不是 usageFail）：同 syncStatus —— config_insecure 是退出码 1 的环境问题。
+  } catch (e) { return failFromTagged(e) }
+  const guarded = statGuard(resolved.path, resolved.backendFlag)
+  if (guarded !== null) return guarded
+  const opened = await openRo(resolved.config, resolved.profileFlag, resolved.backendFlag)
+  if (opened.code !== undefined || !opened.store) return opened.code ?? 1
+  const store = opened.store
+
+  try {
+    let plan: ReturnType<typeof buildTimeValuesQuery>
+    try {
+      plan = buildTimeValuesQuery({
+        table: tableDef, backend: resolved.config.backend, since: sinceMs, until: untilMs, now,
+      })
+    } catch (e) { return usageFail(sanitizeControlChars((e as Error).message)) }
+    const values = await store.query(plan.sql, plan.params)
+    const covered = bucketDayKeys(values.rows.map((row) => row.v), tableDef.timeColumn.kind)
+    const missing = expected.filter((d) => !covered.has(d))
+    const gaps = await listGaps(store, task.id)
+    const st = await readWatermark(store, task.id)
+    const failed = failedWindowsInRange(gaps, sinceMs, untilMs)
+    // range 回显实际生效区间（iso-day 列两端取整到上海日零点）；plan.resolvedRange
+    // 在两端都给出时必非 null，兜底仍按请求值渲染（不编造形态）。
+    const range = plan.resolvedRange !== null
+      ? [shanghaiIso(plan.resolvedRange[0]), shanghaiIso(plan.resolvedRange[1])]
+      : [shanghaiIso(sinceMs), shanghaiIso(untilMs)]
+    return ok({
+      table: task.table,
+      task: task.id,
+      range,
+      complete: missing.length === 0 && failed.length === 0,
+      days_total: expected.length,
+      days_covered: expected.length - missing.length,
+      missing_dates: missing,
+      failed_windows: failed,
+      // 与 run/status 同形态：sync_state 的原样字符串（UTC `Z`），不二次格式化
+      // （WATERMARK_NOTE 承诺的就是「原样」—— 转成 +08:00 会让同一份图例说谎）。
+      watermark: st.watermark,
+      last_synced_at: st.lastSyncedAt,
+    }, { field_notes: coverageFieldNotes() })
   } catch (e) {
     return thrownToExit(e, resolved.profileFlag, resolved.backendFlag)
   } finally {
@@ -783,7 +956,7 @@ export async function syncCommand(argv: string[]): Promise<number> {
   // ⚠️ 无子命令 = 用法错误（退 2 + JSON）—— 见 store.ts 同款注释（2026-11-07 审查：
   // 四个命令族曾与 `--help` 共用分支，裸文本进 stdout、退 0，与顶层和 api/auth 相反）。
   if (sub === undefined) {
-    return usageFail(`用法：qiyu sync <tasks|run|status|verify|install|uninstall> [参数]`
+    return usageFail(`用法：qiyu sync <tasks|run|status|coverage|verify|install|uninstall> [参数]`
       + '（`qiyu sync --help` 查看全部）')
   }
   if (sub === '--help' || sub === '-h') {
@@ -805,12 +978,13 @@ export async function syncCommand(argv: string[]): Promise<number> {
     // ⚠️ 位置参数一律按「顺序写反」引导（2026-11-07 审查）—— 见 db.ts 同款注释。
     return usageFail(prettyAfterSubcommand('sync'))
   }
-  if (sub !== 'tasks' && sub !== 'run' && sub !== 'status' && sub !== 'verify'
+  if (sub !== 'tasks' && sub !== 'run' && sub !== 'status' && sub !== 'coverage' && sub !== 'verify'
     && sub !== 'install' && sub !== 'uninstall') {
-    return usageFail(`未知子命令：${sub}\n可用子命令：tasks、run、status、verify、install、uninstall`)
+    return usageFail(`未知子命令：${sub}\n可用子命令：tasks、run、status、coverage、verify、install、uninstall`)
   }
   if (sub === 'run') return runSyncRun(rest)
   if (sub === 'status') return syncStatus(rest)
+  if (sub === 'coverage') return syncCoverage(rest)
   if (sub === 'verify') return syncVerify(rest)
   if (sub === 'install') return syncInstall(rest)
   if (sub === 'uninstall') return syncUninstall(rest)

@@ -99,10 +99,20 @@ export const RUN_STATUS_NOTES = {
  * 对其中一个说谎（CodeRabbit 2026-10-28）。那半边由各命令自己的
  * `tasks[].gaps[].range` 图例承担。
  */
-const WATERMARK_NOTE = '上次成功推进到的时间点（引擎写库的原样字符串，UTC `Z` 形态）。'
-  + '⚠️ 与同一行里的 resolved_range（`+08:00` 形态）写法不同：'
-  + '两者可以是同一时刻，直接按字符串比较会得出相反结论 —— 先解析成时刻再比。'
-  + 'null = 从未成功推进（或 v9 之前的旧记录）'
+const WATERMARK_CORE = '上次成功推进到的时间点（引擎写库的原样字符串，UTC `Z` 形态）'
+const WATERMARK_NULL = 'null = 从未成功推进（或 v9 之前的旧记录）'
+/**
+ * 「与同命令里 `+08:00` 形态的区间字段写法不同」这句 —— 各命令点名**自己输出里
+ * 实际存在的那个字段**（run/status 是 resolved_range，coverage 是 range）。
+ * 共用一句话里硬编码 resolved_range 会对 coverage 说谎：它的输出里没有这个键
+ * （「声明了但不存在」的同一族缺陷，2026-12-04 自查）。
+ */
+function watermarkCompareWarning(fieldDesc: string): string {
+  return `⚠️ 与${fieldDesc}（\`+08:00\` 形态）写法不同：`
+    + '两者可以是同一时刻，直接按字符串比较会得出相反结论 —— 先解析成时刻再比'
+}
+
+const WATERMARK_NOTE = `${WATERMARK_CORE}。${watermarkCompareWarning('同一行里的 resolved_range')}。${WATERMARK_NULL}`
 /**
  * `last_synced_at` 的释义（run 与 status 共用 —— 同一份 `sync_state` 列）。
  *
@@ -279,6 +289,35 @@ export function verifyFieldNotes(): Record<string, string> {
       + '本地同名对象不是基表所以没去取上游（drift 有 kind=not_base_table）',
     'tasks[].drift[].kind': '取值与动作见 README 的 drift 图例',
     'tasks[].drift[].detail': '给人读的中文说明；程序判断请用 kind',
+  }
+}
+
+/**
+ * `sync coverage` 的 `meta.field_notes`（导出供测试核对真实渲染路径）。
+ * data 是平铺对象（不是 tasks[] 数组）—— 图例键就是字段名本身。
+ */
+export function coverageFieldNotes(): Record<string, string> {
+  return {
+    table: '本次统计的表名（与 `db tables` 同源；由 --table 指定）。只接受有 windowed 同步任务'
+      + '与时间列的表 —— 没有同步来源的表无法回答「覆盖了没有」',
+    task: '该表对应的 windowed 同步任务 id（与 `sync tasks` 同源）—— failed_windows 的缺口'
+      + '记录挂在它名下；补齐缺口就是对这个任务 id 重跑 sync run',
+    range: '实际生效的统计区间（`+08:00` ISO，半开 [起点, 终点)：终点本身不计入期望天数，'
+      + '与 sync run 的 --until 口径一致）。日期型时间列（iso-day）的两端会取整到上海日零点',
+    complete: 'true = 期望的每一天都有数据、且区间内没有失败窗口记录。'
+      + '⚠️ 它不是「数据一定正确」的证明：某天上游本来就没有数据时，无法与「没同步到」区分'
+      + '（missing_dates 会把它算作缺失）；failed_windows 为空也不排除缺口记录已被后来的成功窗清掉。'
+      + '反之 false 也可能只是 missing_dates 里某天确实没有会话 —— 要结合 failed_windows'
+      + ' 与 sync run 的结果判断。本命令不改变退出码：覆盖不完整是查询结果，不是命令错误',
+    days_total: '期望覆盖的 Shanghai 自然日数（区间按半开 [起点, 终点) 切日；首末非整日也各算一天）',
+    days_covered: '期望天数中本地有数据的天数（= days_total − missing_dates.length）',
+    missing_dates: '期望区间内、本地时间列没有任何行落在该 Shanghai 自然日的日期（YYYY-MM-DD，上海时区），按日期升序。'
+      + '⚠️ 成因有两种：那天真的没有数据，或没同步到 —— 用 failed_windows 与 sync run 的结果区分，不要只凭本字段报故障',
+    failed_windows: 'sync_gaps 里与区间相交的缺口记录（引擎历次同步写下）。start/end 是 `+08:00` ISO，'
+      + 'end 为 null = 引擎没有记录终点（按「延伸到无穷」保守计入）。reason 取值见 README 的 gaps 图例。'
+      + '⚠️ 这是历史记录：缺口后来被成功重跑补齐时旧记录可能仍在 —— 与 missing_dates 对照才下结论',
+    watermark: `${WATERMARK_CORE}。${watermarkCompareWarning('本命令的 range 字段')}。${WATERMARK_NULL}`,
+    last_synced_at: LAST_SYNCED_AT_NOTE,
   }
 }
 

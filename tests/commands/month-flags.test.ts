@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { runSyncRun } from '../../src/commands/sync-run.js'
 import { storeCommand } from '../../src/commands/store.js'
 import { queryCommand } from '../../src/commands/query.js'
+import { createDuckDbStore } from '../../src/store/duckdb.js'
 
 let dir = ''
 let home = ''
@@ -51,16 +52,48 @@ describe('sync run --month（参数错误先于任何 I/O）', () => {
 })
 
 describe('query --table --month（本地 DuckDB 端到端）', () => {
-  captureIt('resolved_range 恰为上海自然月两端（左闭右开）', async () => {
+  captureIt('resolved_range 为上海自然月的闭区间右端（本月最后一刻）', async () => {
     const db = join(dir, 'q.duckdb')
     expect(await storeCommand(['init', '--db', db])).toBe(0)
     out = ''
     const code = await queryCommand(['--table', 'sessions', '--month', '2026-10', '--db', db])
     expect(code).toBe(0)
     const parsed = JSON.parse(out) as { meta: { resolved_range: string[] } }
+    // query 族的谓词是闭区间 `<=`：右端回退 1ms 到本月最后一刻。直接给次月 1 日 0 点
+    // 会把它那一瞬的行算进本月（2026-12-04 实测缺陷）。
     expect(parsed.meta.resolved_range).toEqual([
-      '2026-10-01T00:00:00+08:00', '2026-11-01T00:00:00+08:00',
+      '2026-10-01T00:00:00+08:00', '2026-10-31T23:59:59.999+08:00',
     ])
+  })
+
+  captureIt('次月 1 日 0 点的行不计入本月（iso-day 与 epoch-ms 两种时间列）', async () => {
+    const db = join(dir, 'q.duckdb')
+    expect(await storeCommand(['init', '--db', db])).toBe(0)
+    const s = await createDuckDbStore(
+      { backend: 'duckdb', path: db, readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    try {
+      // epoch-ms：恰在 11-01T00:00:00.000+08:00 的会话属于 11 月
+      await s.upsert('sessions', [
+        { session_id: 'oct', payload: '{}', staffId: null, startTime: String(Date.parse('2026-10-31T23:59:59.999+08:00')),
+          endTime: null, session_type: null, categoryDetail: null, userPhone: null, userName: null,
+          userEmail: null, userAddress: null, fromIp: null, userIpCity: null, userCrmInfo: null, synchronized_at: null },
+        { session_id: 'nov', payload: '{}', staffId: null, startTime: String(Date.parse('2026-11-01T00:00:00+08:00')),
+          endTime: null, session_type: null, categoryDetail: null, userPhone: null, userName: null,
+          userEmail: null, userAddress: null, fromIp: null, userIpCity: null, userCrmInfo: null, synchronized_at: null },
+      ])
+      // iso-day：stat_date=11-01 的行属于 11 月
+      await s.upsert('daily_overview', [
+        { stat_date: '2026-10-31T16:00:00.000Z', payload: '{}', synchronized_at: null },  // 上海 11-01 00:00
+      ])
+    } finally { await s.close() }
+    out = ''
+    expect(await queryCommand(['--table', 'sessions', '--month', '2026-10', '--db', db])).toBe(0)
+    const sess = JSON.parse(out) as { data: { rows: Array<{ session_id: string }> } }
+    expect(sess.data.rows.map((r) => r.session_id)).toEqual(['oct'])
+    out = ''
+    expect(await queryCommand(['--table', 'daily_overview', '--month', '2026-10', '--db', db])).toBe(0)
+    const daily = JSON.parse(out) as { data: { rows: unknown[] } }
+    expect(daily.data.rows).toEqual([])
   })
 
   captureIt('--sql 与 --month 同用 → usage；--month 与 --since 同用 → usage', async () => {

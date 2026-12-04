@@ -150,11 +150,11 @@ describe('sync run —— 未知 flag 的「可用：」文案（逐字）', () 
     out = ''; err = ''
     expect(await syncCommand(['run', '--bogus'])).toBe(2)
     expect(err).toContain(
-      '未知参数：--bogus。可用：--full --since --until --quiet --db --profile --backend')
+      '未知参数：--bogus。可用：--full --since --until --month --quiet --db --profile --backend')
     // stderr 与 stdout JSON 的 message 是同一句（usageFail 双通道）——
     // 顺带证明这条断言抓到的是**运行时**输出，不是源码文本。
     expect(JSON.parse(out).error.message).toContain(
-      '未知参数：--bogus。可用：--full --since --until --quiet --db --profile --backend')
+      '未知参数：--bogus。可用：--full --since --until --month --quiet --db --profile --backend')
   })
 })
 

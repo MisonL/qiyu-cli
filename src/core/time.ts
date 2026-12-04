@@ -120,6 +120,18 @@ function shanghaiToday(clock: () => number): string {
 }
 
 /**
+ * 毫秒 → 上海自然日键（YYYY-MM-DD，如 `2026-10-01`）。
+ *
+ * 用途：`sync coverage` 按天分桶的集合成员（期望日期 vs 实际覆盖日期）。
+ * 越界 / 非有限值**原样回显** `String(ms)`（同 `shanghaiIso` 的约定，不抛 ——
+ * 库里一条脏值不应炸掉整条命令；分桶调用方会先用同一阈值把这类值排除）。
+ */
+export function shanghaiDayKey(ms: number): string {
+  if (!Number.isFinite(ms) || Math.abs(ms) > MAX_DATE_MS) return String(ms)
+  return SHANGHAI_DAY.format(new Date(ms))
+}
+
+/**
  * 时间参数解析（spec §九.3：相对时间与日期按 Asia/Shanghai 解析，回显 resolved_range）：
  *   · Nd（如 30d）→ 相对时长：end=clock 当前、start=end−N 天（纯时长与时区无关，
  *     按上海自然日切分由引擎窗口逻辑吸收）；

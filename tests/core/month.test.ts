@@ -46,6 +46,14 @@ describe('resolveMonthFlags', () => {
     expect(resolveMonthFlags({}, fmt)).toEqual({ since: undefined, until: undefined })
   })
 
+  it("rightEnd='closed'（query 族的闭区间谓词）：右端回退 1ms 到本月最后一刻", () => {
+    const r = parseMonth('2026-10')
+    expect(resolveMonthFlags({ month: '2026-10' }, fmt, 'closed'))
+      .toEqual({ since: String(r.start), until: String(r.end - 1) })
+    // 默认 'open'（sync 族）不变
+    expect(resolveMonthFlags({ month: '2026-10' }, fmt).until).toBe(String(r.end))
+  })
+
   it('与 --since/--until 同用 → 互斥错误', () => {
     expect(() => resolveMonthFlags({ month: '2026-10', since: 'x' }, fmt)).toThrow(/互斥/)
     expect(() => resolveMonthFlags({ month: '2026-10', until: 'y' }, fmt)).toThrow(/互斥/)

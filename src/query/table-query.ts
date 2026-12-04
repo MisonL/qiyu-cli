@@ -363,6 +363,49 @@ export function buildMinQuery(table: TableDef, backend: BackendName): { sql: str
   return { sql: dialect.minSql(quote(table.name), quote(tc.name), tc.kind, where) }
 }
 
+/**
+ * `sync coverage` 的取数查询：只取时间列的**原始值**（区间谓词与形态谓词与主查询
+ * 共用 `buildTimeFilter` —— 同一份判据，不另写一套）。
+ *
+ * 不做聚合/去重：按上海日分桶在 JS 侧完成（spec D2「不写方言 SQL 的日聚合」），
+ * 行数由命令层限定在单表区间内（`sync coverage` 强制完整区间并对天数设上限）。
+ * 谓词是 `>= since AND <= until`（与 query 同款闭区间）；coverage 的期望天数按
+ * `[since, until)` 半开计 —— 恰好落在 until 时刻的行只会**多**覆盖边界日，
+ * 而该日不在期望集合里，不影响 missing_dates。
+ */
+export function buildTimeValuesQuery(input: TableQueryInput): {
+  sql: string; params: unknown[]; resolvedRange: [number, number] | null; warnings: string[]
+} {
+  const { table } = input
+  const tc = table.timeColumn
+  if (tc === undefined) {
+    throw new TableQueryUsageError(`表 ${table.name} 没有时间列，无法做覆盖统计`)
+  }
+  const filter = buildTimeFilter(input)
+  const where = filter.clauses.length > 0 ? ` WHERE ${filter.clauses.join(' AND ')}` : ''
+  return {
+    sql: `SELECT ${quote(tc.name)} AS v FROM ${quote(table.name)}${where}`,
+    params: filter.params,
+    resolvedRange: filter.resolvedRange,
+    warnings: filter.warnings,
+  }
+}
+
+/**
+ * `query --custom-field` 的时间谓词分量：直接取 `buildTimeFilter` 的 clauses/params ——
+ * 与 `--table` 主查询**同一份**过滤实现（同一条 README 承诺、同一个 `resolved_range`
+ * 形态），不另写一套时间比较。
+ */
+export function customFieldTimeFilter(input: TableQueryInput): {
+  clauses: string[]; params: unknown[]; resolvedRange: [number, number] | null; warnings: string[]
+} {
+  const filter = buildTimeFilter(input)
+  return {
+    clauses: filter.clauses, params: filter.params,
+    resolvedRange: filter.resolvedRange, warnings: filter.warnings,
+  }
+}
+
 /** 单表时间范围（db tables/describe）：形态过滤后的 `{mn,mx}` 单行。 */
 export function buildRangeQuery(table: TableDef, backend: BackendName): { sql: string } | null {
   const tc = table.timeColumn
