@@ -60,19 +60,20 @@ describe('--db 的相对路径语义必须在各命令 --help 里写明（2026-1
 })
 
 describe('COMMAND_TREE', () => {
-  it('覆盖全部 34 条叶命令（含 skill 三条、auth 两条、kb 三条、resolve 一条、ticket 十条）', () => {
+  it('覆盖全部 35 条叶命令（含 skill 三条、auth 两条、kb 三条、resolve 一条、ticket 十条、sync 七条）', () => {
     // 16 → 19：`skill install/check/where` 是 cli.ts 正式注册的真实命令，此前不在树里，
     // 正文写 `` `qiyu skill install` `` 会被 check 判 unknown_command、退 1（假阳性）。
     // 19 → 20：G1 交付 `auth login`（此前只有 `auth whoami`）。
     // 20 → 24：2026-11-30 只读语义层 —— `kb search/detail/categories`（实时通道）
     // 与 `resolve`（本地库名称解析，§9.4 读侧化）。
     // 24 → 34：2026-12-01 工单写族（G2b）—— 10 条 ticket 写端点。
+    // 34 → 35：2026-12-04 月报取数 —— `sync coverage`（本地覆盖自检）。
     expect(paths).toEqual([
       'api call', 'api list', 'api schema', 'auth login', 'auth whoami', 'db describe', 'db tables',
       'kb categories', 'kb detail', 'kb search',
       'query', 'resolve', 'skill check', 'skill install', 'skill where', 'stats fields',
       'store init', 'store status',
-      'sync install', 'sync run', 'sync status', 'sync tasks', 'sync uninstall', 'sync verify',
+      'sync coverage', 'sync install', 'sync run', 'sync status', 'sync tasks', 'sync uninstall', 'sync verify',
       'ticket apply', 'ticket batch-modify', 'ticket create', 'ticket finish', 'ticket followers',
       'ticket modify', 'ticket reminder', 'ticket reopen', 'ticket reply', 'ticket transfer',
     ])
