@@ -1,4 +1,4 @@
-// src/query/placeholders.ts —— PostgreSQL 的 `?` → `$n` 占位符翻译（唯一实现点）。
+// src/core/placeholders.ts —— PostgreSQL 的 `?` → `$n` 占位符翻译（唯一实现点）。
 //
 // Store 契约的 SQL 用 `?`（DuckDB/SQLite 方言），pg 只认 `$n`。翻译必须词法感知：
 //   · 字符串字面量（含 E-string 的反斜杠转义、标准字符串的 '' 转义）

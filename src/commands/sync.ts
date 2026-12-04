@@ -25,7 +25,7 @@
 //     store init → sync 死循环（同步侧的 storeInitFail 保留底层 hint 是同一裁定）。
 // 输出键一律下划线命名（spec §七：range_status / gaps_count / local_rows /
 // expected_from_api / state_windows_consistent）——本仓 Agent 契约的统一形态。
-import { redactConnString } from '../store/pg-uri.js'
+import { redactConnString } from '../core/pg-uri.js'
 import { homedir } from 'node:os'
 import { mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { dirname } from 'node:path'

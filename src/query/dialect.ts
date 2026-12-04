@@ -150,14 +150,81 @@ const SQLITE: QueryDialect = {
   },
 }
 
-const DIALECTS: Record<'duckdb' | 'sqlite', QueryDialect> = { duckdb: DUCKDB, sqlite: SQLITE }
+// —— C2-pg（PostgreSQL 16+）——
+// ⚠️ 所有内建函数都写 `pg_catalog.` 前缀（Codex spec 评审 m1）：只读角色若在 public 建了
+// 同名函数，无前缀调用会被 search_path 解析到它；加前缀后与会话 search_path 无关。
+// `pg_input_is_valid` 等价于 DuckDB 的 TRY_CAST：非法日历日为 false、T24:00 为 true
+//（与 DuckDB 同为接受，属既有未覆盖边界）。
+const pgValid = (x: string, ty: string): string => `pg_catalog.pg_input_is_valid(${x}, '${ty}')`
+/** epoch-ms：按**取整后**的值判 int64 范围（DuckDB TRY_CAST 三段规则的 PG 形态）。 */
+const pgBigIntKey = (col: string): string =>
+  `(CASE WHEN ${pgValid(col, 'numeric')} `
+  + `AND pg_catalog.round(${col}::numeric) BETWEEN -9223372036854775808 AND 9223372036854775807 `
+  + `THEN pg_catalog.round(${col}::numeric)::bigint END)`
+
+const POSTGRES: QueryDialect = {
+  backend: 'postgres',
+  timeKey: (col, kind) => (kind === 'epoch-ms'
+    ? pgBigIntKey(col)
+    : `(CASE WHEN ${pgValid(col, 'timestamptz')} THEN ${col}::timestamptz END)`),
+  instantParam: (p) => `${p}::timestamptz`,
+  shapePredicates(kind, col) {
+    if (kind === 'epoch-ms') {
+      const n = pgBigIntKey(col)
+      return [`${n} > 100000000000`, `${n} <= ${MAX_SHANGHAI_SAFE_MS}`]
+    }
+    return [
+      // ⚠️ 不能用 regexp_matches：它是集合返回函数，WHERE 里非法（实测报
+      // `set-returning functions are not allowed in WHERE`）；regexp_like 是 PG 15+ 的布尔版。
+      `pg_catalog.regexp_like(${col}, '${ISO_SHAPES[kind]}')`,
+      `${pgValid(col, 'timestamptz')}`,
+    ]
+  },
+  rangeSql(table, col, kind, where) {
+    if (kind === 'epoch-ms') {
+      const k = pgBigIntKey(col)
+      return `SELECT MIN(${k}) AS mn, MAX(${k}) AS mx FROM ${table}${where}`
+    }
+    const k = `(CASE WHEN ${pgValid(col, 'timestamptz')} THEN ${col}::timestamptz END)`
+    // 按比较键排序返回原值（与 DuckDB 的 arg_min/arg_max 同义）；`LIMIT 1` 忽略 NULL 之外的行。
+    return `WITH qiyu_rows AS (SELECT ${col} AS qiyu_col, ${k} AS qiyu_key FROM ${table}${where}) `
+      + 'SELECT (SELECT qiyu_col FROM qiyu_rows WHERE qiyu_key IS NOT NULL ORDER BY qiyu_key ASC LIMIT 1) AS mn, '
+      + '(SELECT qiyu_col FROM qiyu_rows WHERE qiyu_key IS NOT NULL ORDER BY qiyu_key DESC LIMIT 1) AS mx'
+  },
+  coverageSql(table, col, kind, where) {
+    if (kind === 'epoch-ms') {
+      const k = pgBigIntKey(col)
+      return `SELECT MIN(${k}) AS mn, MAX(${k}) AS mx, NULL AS days FROM ${table}${where}`
+    }
+    const k = `(CASE WHEN ${pgValid(col, 'timestamptz')} THEN ${col}::timestamptz END)`
+    const days = kind === 'iso-day'
+      ? `, COUNT(DISTINCT pg_catalog.to_char(pg_catalog.timezone('Asia/Shanghai', qiyu_key), 'YYYY-MM-DD')) AS days`
+      : ', NULL AS days'
+    return `WITH qiyu_rows AS (SELECT ${col} AS qiyu_col, ${k} AS qiyu_key FROM ${table}${where}) `
+      + 'SELECT (SELECT qiyu_col FROM qiyu_rows WHERE qiyu_key IS NOT NULL ORDER BY qiyu_key ASC LIMIT 1) AS mn, '
+      + `(SELECT qiyu_col FROM qiyu_rows WHERE qiyu_key IS NOT NULL ORDER BY qiyu_key DESC LIMIT 1) AS mx${days} `
+      + 'FROM qiyu_rows'
+  },
+  minSql(table, col, kind, where) {
+    if (kind === 'epoch-ms') {
+      return `SELECT MIN(${pgBigIntKey(col)}) AS mn FROM ${table}${where}`
+    }
+    const k = `(CASE WHEN ${pgValid(col, 'timestamptz')} THEN ${col}::timestamptz END)`
+    return `WITH qiyu_rows AS (SELECT ${col} AS qiyu_col, ${k} AS qiyu_key FROM ${table}${where}) `
+      + 'SELECT (SELECT qiyu_col FROM qiyu_rows WHERE qiyu_key IS NOT NULL ORDER BY qiyu_key ASC LIMIT 1) AS mn'
+  },
+}
+
+const DIALECTS: Record<'duckdb' | 'sqlite' | 'postgres', QueryDialect> = {
+  duckdb: DUCKDB, sqlite: SQLITE, postgres: POSTGRES,
+}
 
 /** 按后端取方言（唯一入口）。 */
 export function dialectFor(backend: BackendName): QueryDialect {
-  const d = DIALECTS[backend as 'duckdb' | 'sqlite']
+  const d = DIALECTS[backend]
   if (d === undefined) {
-    // 闭集之外的后端（C2-pg/mysql 未交付）：读路径能力闸门会先拒绝，走到这里是代码 bug。
-    throw new Error(`读路径没有 ${backend} 的 SQL 方言（只有 duckdb / sqlite）`)
+    // 闭集之外的后端（C2-mysql 未交付）：读路径能力闸门会先拒绝，走到这里是代码 bug。
+    throw new Error(`读路径没有 ${backend} 的 SQL 方言（只有 duckdb / sqlite / postgres）`)
   }
   return d
 }

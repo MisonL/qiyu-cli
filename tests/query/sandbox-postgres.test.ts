@@ -52,37 +52,37 @@ describe('analyzeStatement（纯函数，不依赖 PG）', () => {
 
 let n = 0
 const sessions: Array<{ close(): Promise<void> }> = []
-const schemas: string[] = []
+const databases: string[] = []
+const PG_PACKAGE = 'pg'
 
-async function setup(): Promise<StoreConfig> {
-  const schema = `qiyu_s_${process.pid}_${++n}`
-  const PG_PACKAGE = 'pg'
+async function adminClient(): Promise<{ connect(): Promise<void>; query(sql: string): Promise<unknown>; end(): Promise<void> }> {
   const mod = await import(PG_PACKAGE) as { default?: { Client: new (cfg: unknown) => never }; Client?: new (cfg: unknown) => never }
   const Client = (mod.default as { Client: new (cfg: unknown) => never } | undefined)?.Client ?? mod.Client!
-  const admin = new Client({ connectionString: PG_URL }) as unknown as {
+  return new Client({ connectionString: PG_URL }) as unknown as {
     connect(): Promise<void>; query(sql: string): Promise<unknown>; end(): Promise<void>
   }
+}
+
+// 每用例独立数据库（写者咨询锁按数据库名加锁，schema 级隔离仍会互相 store_locked）。
+async function setup(): Promise<StoreConfig> {
+  const db = `qiyu_s_${process.pid}_${++n}`.toLowerCase()
+  const admin = await adminClient()
   await admin.connect()
-  await (admin.query as (sql: string) => Promise<unknown>)(`CREATE SCHEMA ${schema}`)
+  await (admin.query as (sql: string) => Promise<unknown>)(`CREATE DATABASE ${db}`)
   await admin.end()
-  schemas.push(schema)
+  databases.push(db)
   const u = new URL(PG_URL!)
-  u.searchParams.set('options', `-csearch_path=${schema}`)
+  u.pathname = '/' + db
   return { backend: 'postgres', path: u.toString(), readOnlyRetryMs: 5000, batchSize: 1000 }
 }
 
 afterEach(async () => {
   while (sessions.length > 0) { try { await sessions.pop()!.close() } catch { /* 忽略 */ } }
-  const PG_PACKAGE = 'pg'
-  const mod = await import(PG_PACKAGE) as { default?: { Client: new (cfg: unknown) => never }; Client?: new (cfg: unknown) => never }
-  const Client = (mod.default as { Client: new (cfg: unknown) => never } | undefined)?.Client ?? mod.Client!
-  while (schemas.length > 0) {
-    const schema = schemas.pop()!
-    const admin = new Client({ connectionString: PG_URL }) as unknown as {
-      connect(): Promise<void>; query(sql: string): Promise<unknown>; end(): Promise<void>
-    }
+  while (databases.length > 0) {
+    const db = databases.pop()!
+    const admin = await adminClient()
     await admin.connect()
-    await (admin.query as (sql: string) => Promise<unknown>)(`DROP SCHEMA IF EXISTS ${schema} CASCADE`)
+    await (admin.query as (sql: string) => Promise<unknown>)(`DROP DATABASE IF EXISTS ${db} WITH (FORCE)`)
     await admin.end()
   }
 })

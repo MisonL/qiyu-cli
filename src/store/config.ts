@@ -13,7 +13,7 @@ import { join, isAbsolute } from 'node:path'
 import type { BackendName, StoreConfig } from './types.js'
 import { configPathFor, loadConfigFile, checkPermissions, configHasCredentials, insecureConfigError, nonEmptyValue, resolveProfileName } from '../core/config.js'
 import type { ProfileBlock } from '../core/config.js'
-import { isPostgresUri } from './pg-uri.js'
+import { isPostgresUri } from '../core/pg-uri.js'
 
 export interface StoreEnv { QIYU_DB_PATH?: string; QIYU_STORE_BACKEND?: string; QIYU_PROFILE?: string }
 export interface StoreFlags { db?: string; backend?: string; profile?: string }

@@ -1,4 +1,4 @@
-// src/store/pg-uri.ts —— PostgreSQL 连接串的判定与脱敏（唯一实现点）。
+// src/core/pg-uri.ts —— PostgreSQL 连接串的判定与脱敏（唯一实现点）。
 //
 // C2-pg D2：`store.path` 在后端为 postgres 时承载连接串。密码属于凭证：
 // **任何输出**（正常/错误/hint/field_notes/日志）都不得出现，连末四位也不出现。

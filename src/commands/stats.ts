@@ -92,6 +92,7 @@ const SENTINEL = {
  */
 function observeSql(backend: BackendName, table: string): string {
   if (backend === 'sqlite') return observeSqlSqlite(table)
+  if (backend === 'postgres') return observeSqlPostgres(table)
   return `WITH kv AS (
   SELECT e.key AS k, e.value AS raw, e.type AS jt,
          TRY_CAST(e.value ->> '$' AS DOUBLE) AS num
@@ -116,6 +117,7 @@ FROM kv GROUP BY k ORDER BY k`
  */
 function shapeSql(backend: BackendName, table: string): string {
   if (backend === 'sqlite') return shapeSqlSqlite(table)
+  if (backend === 'postgres') return shapeSqlPostgres(table)
   return `SELECT
     COUNT(*) AS total,
     COUNT(*) FILTER (
@@ -180,6 +182,49 @@ function shapeSqlSqlite(table: string): string {
       WHERE CASE WHEN json_valid(payload) THEN
         EXISTS (SELECT 1 FROM json_each(payload) AS j WHERE j.key = '')
       END) AS empty_key
+  FROM "${table}"`
+}
+
+/**
+ * PostgreSQL 的观测 SQL（C2-pg D14）——与 DuckDB/SQLite 同语义：
+ *   · `pg_input_is_valid`/`::jsonb` 只展开合法 JSON object 的行；
+ *   · `jsonb_typeof` 给小写类型名（string/number/null/boolean…）；
+ *   · 数值：jsonb number 用 `#>>'{}'` 转文本再经 `pg_input_is_valid(numeric)` 守卫，
+ *     jsonb string 用同判据（与 DuckDB `TRY_CAST(text AS DOUBLE)` 同语义），非数值 NULL；
+ *   · 极值按数值排序，文字型字段返回原文本值（`raw`）。
+ */
+function observeSqlPostgres(table: string): string {
+  return `WITH kv AS (
+  SELECT e.key AS k, pg_catalog.jsonb_typeof(e.value) AS jt,
+         CASE WHEN pg_catalog.jsonb_typeof(e.value) IN ('number', 'string')
+              THEN e.value #>> '{}' END AS txt
+  FROM (SELECT CASE WHEN pg_catalog.pg_input_is_valid(payload, 'jsonb')
+                    THEN payload::jsonb END AS payload FROM "${table}") t,
+       pg_catalog.jsonb_each(t.payload) AS e
+  WHERE e.key <> ''
+), nums AS (
+  SELECT k, jt, txt,
+         CASE WHEN txt IS NOT NULL AND pg_catalog.pg_input_is_valid(txt, 'numeric')
+              THEN txt::numeric END AS num
+  FROM kv
+)
+SELECT k AS field, COUNT(*) AS rows_present,
+       SUM(CASE WHEN num = -1 THEN 1 ELSE 0 END) AS minus_one,
+       SUM(CASE WHEN jt = 'null' THEN 1 ELSE 0 END) AS nulls,
+       MIN(CASE WHEN num <> -1 THEN num END) AS min,
+       MAX(CASE WHEN num <> -1 THEN num END) AS max
+FROM nums GROUP BY k ORDER BY k`
+}
+
+/** PostgreSQL 的库形态计数：坏 JSON 与空键各自点名。 */
+function shapeSqlPostgres(table: string): string {
+  return `SELECT
+    COUNT(*) AS total,
+    COUNT(*) FILTER (
+      WHERE payload IS NOT NULL AND NOT pg_catalog.pg_input_is_valid(payload, 'jsonb')) AS bad_json,
+    COUNT(*) FILTER (
+      WHERE pg_catalog.pg_input_is_valid(payload, 'jsonb')
+        AND EXISTS (SELECT 1 FROM pg_catalog.jsonb_each(payload::jsonb) AS j WHERE j.key = '')) AS empty_key
   FROM "${table}"`
 }
 

@@ -16,6 +16,18 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # C2-pg：集成批需要真 PostgreSQL ≥16；service 容器只对 job 内可见，无真实凭据。
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: ci_probe_pw
+          POSTGRES_DB: qiyu_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d qiyu_ci"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     strategy:
       fail-fast: false
       matrix:
@@ -52,6 +64,7 @@ jobs:
       - run: npm test
         env:
           QIYU_TEST_SHARDS: 1
+          QIYU_TEST_PG_URL: postgres://postgres:ci_probe_pw@127.0.0.1:5432/qiyu_ci
 
   # Windows 专用最小 job（0.2.4）：读面三态探测与写序的**纯函数层**在 Windows 上也要绿。
   # 只跑 win-acl 三个文件（含一个真实执行 PowerShell 写序的 e2e）——其余用例含 POSIX

@@ -19,8 +19,8 @@ import { objectKinds, isBaseTable, sameObjectName, type ObjectKind } from './obj
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
 import { planUpsert, upsertSql, upsertParams, assertUpsertRows } from './upsert.js'
 import { isModuleNotFound } from './retry.js'
-import { translatePlaceholders } from '../query/placeholders.js'
-import { redactConnString } from './pg-uri.js'
+import { translatePlaceholders } from '../core/placeholders.js'
+import { redactConnString } from '../core/pg-uri.js'
 import { storeInitCommand } from '../output.js'
 import type { QueryResult, Store, StoreConfig, StoreMode, WriteTx } from './types.js'
 

@@ -15,6 +15,7 @@ import { queryCommand } from '../../src/commands/query.js'
 import { statsCommand } from '../../src/commands/stats.js'
 import { resolveCommand } from '../../src/commands/resolve.js'
 import type { BackendName } from '../../src/store/types.js'
+import { redactConnString } from '../../src/core/pg-uri.js'
 
 vi.setConfig({ testTimeout: 120_000 })
 
@@ -109,17 +110,49 @@ const loc = (backend: BackendName, path: string): string[] => ['--backend', back
  * 归一化后端专属文本（库路径与 `--backend …` 出现在诊断 hint 里，是**应该**不同的）——
  * 除这些字样外，两个后端的输出必须逐字相同。
  */
-function norm(json: Record<string, unknown>, backend: BackendName, path: string): Record<string, unknown> {
+function norm(
+  json: Record<string, unknown>, backend: BackendName, path: string, altPath?: string,
+): Record<string, unknown> {
   const text = JSON.stringify(json)
     // JSON 里的反斜杠是成对的（Windows 路径 `C:\\dir`）：先把两种转义形态都归一，
     // 否则 `.split(path)` 永远落空，parity 在 Windows 上是假绿（2026-12-02 真机抓到）。
+    // shellArg 会对含 `:`/`/` 的值加单引号：引号属于「复现本次选择」的引号规则，
+    // 与库路径本身无关 —— **带引号形态必须先替换**（否则裸路径先被换掉，`'<db>'` 留下）。
+    .split(`'${altPath ?? path}'`).join('<db>')
+    .split(`'${path}'`).join('<db>')
     .split(JSON.stringify(path).slice(1, -1)).join('<db>')
     .split(path).join('<db>')
+    // C2-pg：hint 里的连接串是**脱敏形态**（密码替换为 ***），与 path 原文不同 ——
+    // 两种形态都要归一（脱敏是契约，不能为了让测试好写就回显密码）。
+    .split(JSON.stringify(altPath ?? path).slice(1, -1)).join('<db>')
+    .split(altPath ?? path).join('<db>')
     .split(`--backend ${backend}`).join('--backend <backend>')
   return JSON.parse(text) as Record<string, unknown>
 }
 
-describe.skipIf(!NODE_OK)('读路径跨后端 parity（duckdb vs sqlite）', () => {
+describe.skipIf(!NODE_OK)('读路径跨后端 parity（duckdb / sqlite / postgres）', () => {
+  // C2-pg：PG 臂只在 QIYU_TEST_PG_URL 存在时执行（CI service / 真机容器）。
+  // PG 臂在独立数据库里建数据：写者咨询锁按数据库名加锁，schema 级隔离在分片并行时会
+  // 互相 store_locked（2026-12-04 实测 2/4 片失败）；需要 QIYU_TEST_PG_URL 的用户有 CREATEDB。
+  const PG_URL = process.env['QIYU_TEST_PG_URL']
+  const PG_PACKAGE = 'pg'
+  const pgDatabases: string[] = []
+  async function pgAdmin(sql: string): Promise<void> {
+    const mod = await import(PG_PACKAGE) as { default?: { Client: new (cfg: unknown) => never }; Client?: new (cfg: unknown) => never }
+    const Client = (mod.default as { Client: new (cfg: unknown) => never } | undefined)?.Client ?? mod.Client!
+    const c = new Client({ connectionString: PG_URL }) as unknown as {
+      connect(): Promise<void>; query(sql: string): Promise<unknown>; end(): Promise<void>
+    }
+    await c.connect()
+    await (c.query as (sql: string) => Promise<unknown>)(sql)
+    await c.end()
+  }
+  afterEach(async () => {
+    while (pgDatabases.length > 0) {
+      try { await pgAdmin(`DROP DATABASE IF EXISTS ${pgDatabases.pop()!} WITH (FORCE)`) } catch { /* 清理不掩盖断言 */ }
+    }
+  })
+
   it('db tables / db describe / query --table / stats fields / resolve 输出一致', async () => {
     const duck = await buildDb('duckdb')
     const sqlite = await buildDb('sqlite')
@@ -183,5 +216,63 @@ describe.skipIf(!NODE_OK)('读路径跨后端 parity（duckdb vs sqlite）', () 
     }
     expect(resolved.sqlite.code).toBe(resolved.duck.code)
     expect(norm(resolved.sqlite.json, 'sqlite', sqlite)).toEqual(norm(resolved.duck.json, 'duckdb', duck))
+
+    if (PG_URL === undefined) return
+    // PG 臂：与 duckdb 逐字段比对（norm() 把连接串/后端字样归一）。
+    // 独立数据库（写者咨询锁按数据库名加锁；schema 级隔离在分片并行时会互相 store_locked）。
+    const db = `qiyu_parity_${process.pid}_${Date.now()}`.toLowerCase()
+    await pgAdmin(`CREATE DATABASE ${db}`)
+    pgDatabases.push(db)
+    const pgUrl = new URL(PG_URL)
+    pgUrl.pathname = '/' + db
+    const pg = pgUrl.toString()
+    const pgStore = await storeCommand(['init', '--backend', 'postgres', '--db', pg])
+    expect(pgStore, 'store init postgres').toBe(0)
+    for (const r of DAILY) {
+      await pgQuery(pg, 'INSERT INTO "daily_overview" ("stat_date","payload") VALUES ($1,$2)', [r.d, r.payload])
+    }
+    for (const r of SESSIONS) {
+      await pgQuery(pg, 'INSERT INTO "sessions" ("session_id","userPhone","userName","startTime","session_type","payload") VALUES ($1,$2,$3,$4,$5,$6)', [r.id, r.phone, r.name, r.start, r.type, r.payload])
+    }
+    for (const r of ATTENDANCE) {
+      await pgQuery(pg, 'INSERT INTO "staff_attendance" ("staff_id","hour_ts","stat_date") VALUES ($1,$2,$3)', [r.staff, r.hour, r.hour.slice(0, 10)])
+    }
+    await pgQuery(pg, 'INSERT INTO "staff" ("id","realname","status") VALUES ($1,$2,$3)', ['1001', '张三', '1'])
+    await pgQuery(pg, 'INSERT INTO "tags" ("id","name","color") VALUES ($1,$2,$3)', ['t1', '标签', '#fff'])
+
+    const pgTables = await run(dbCommand, ['tables', '--backend', 'postgres', '--db', pg])
+    expect(pgTables.code).toBe(0)
+    expect(norm(pgTables.json, 'postgres', pg, redactConnString(pg))).toEqual(norm(tables.duck.json, 'duckdb', duck))
+    for (const table of ['daily_overview', 'sessions', 'staff']) {
+      const d = await run(dbCommand, ['describe', table, ...loc('duckdb', duck)])
+      const p = await run(dbCommand, ['describe', table, '--backend', 'postgres', '--db', pg])
+      expect(norm(p.json, 'postgres', pg, redactConnString(pg)), table).toEqual(norm(d.json, 'duckdb', duck))
+    }
+    const qPg = await run(queryCommand, ['--table', 'daily_overview', ...since, '--backend', 'postgres', '--db', pg])
+    expect(norm(qPg.json, 'postgres', pg, redactConnString(pg))).toEqual(norm(qDaily.duck.json, 'duckdb', duck))
+    const qPg2 = await run(queryCommand, ['--table', 'sessions', ...since, '--backend', 'postgres', '--db', pg])
+    expect(norm(qPg2.json, 'postgres', pg, redactConnString(pg))).toEqual(norm(qSessions.duck.json, 'duckdb', duck))
+    const groupedPg = await run(queryCommand, ['--table', 'sessions', ...since, '--group-by', 'session_type', '--backend', 'postgres', '--db', pg])
+    expect(norm(groupedPg.json, 'postgres', pg, redactConnString(pg))).toEqual(norm(grouped.duck.json, 'duckdb', duck))
+    const groupedTextPg = await run(queryCommand, ['--table', 'staff_attendance', '--group-by', 'staff_id', '--backend', 'postgres', '--db', pg])
+    expect(norm(groupedTextPg.json, 'postgres', pg, redactConnString(pg))).toEqual(norm(groupedText.duck.json, 'duckdb', duck))
+    const statsPg = await run(statsCommand, ['fields', 'daily_overview', '--backend', 'postgres', '--db', pg])
+    expect(norm(statsPg.json, 'postgres', pg, redactConnString(pg))).toEqual(norm(stats.duck.json, 'duckdb', duck))
+    const resolvedPg = await run(resolveCommand, ['--name', '张三', '--backend', 'postgres', '--db', pg])
+    expect(norm(resolvedPg.json, 'postgres', pg, redactConnString(pg))).toEqual(norm(resolved.duck.json, 'duckdb', duck))
   })
 })
+
+const PG_PACKAGE = 'pg'
+
+/** PG 臂的数据装载（参数化 INSERT，值只来自测试夹具）。 */
+async function pgQuery(cs: string, sql: string, params: unknown[]): Promise<void> {
+  const mod = await import(PG_PACKAGE) as { default?: { Client: new (cfg: unknown) => never }; Client?: new (cfg: unknown) => never }
+  const Client = (mod.default as { Client: new (cfg: unknown) => never } | undefined)?.Client ?? mod.Client!
+  const c = new Client({ connectionString: cs }) as unknown as {
+    connect(): Promise<void>; query(sql: string, params: unknown[]): Promise<unknown>; end(): Promise<void>
+  }
+  await c.connect()
+  await (c.query as (sql: string, params: unknown[]) => Promise<unknown>)(sql, params)
+  await c.end()
+}

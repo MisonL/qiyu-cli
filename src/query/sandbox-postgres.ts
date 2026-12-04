@@ -17,7 +17,8 @@ import { DEFAULT_TIMEOUT_HINT } from './session.js'
 import { sandboxError } from './sandbox-error.js'
 import { deduplicateNames } from './column-names.js'
 import { isModuleNotFound } from '../store/retry.js'
-import { redactConnString } from '../store/pg-uri.js'
+import { redactConnString } from '../core/pg-uri.js'
+import { translatePlaceholders } from '../core/placeholders.js'
 import { PG_DRIVER_SPEC } from '../store/postgres.js'
 
 const PG_PACKAGE = 'pg'
@@ -181,7 +182,7 @@ export function analyzeStatement(sql: string): StatementAnalysis {
   if (statements > 1) {
     throw sandboxError('usage', '一次只接受一条语句（检测到多条）', {
       code: 'sandbox_blocked',
-      hint: '把多条语句拆成多次 `qiyu query --sql` 调用；PostgreSQL 的简单协议会真的执行多条语句，沙箱必须在发送前拒绝',
+      hint: '把多条语句拆成多次调用：一次只发一条语句（PostgreSQL 的简单协议会真的执行多条，沙箱必须在发送前拒绝）',
     })
   }
   let explainAnalyze = false
@@ -319,7 +320,13 @@ export async function openPostgresSandbox(cfg: StoreConfig, deps: PgSandboxDeps 
         await c.query({ text: `SET LOCAL statement_timeout = ${timeoutMs}` })
         let res: PgResult
         try {
-          res = await c.query({ text, values: params, rowMode: 'array' })
+          // 生成式 SQL 的 `?` 占位符 → `$n`（D6 唯一实现点）。只在带参数时翻译：
+          // 用户 `--sql` 里的 `?` 不静默改写，仍由「参数个数不匹配」拒绝。
+          res = await c.query({
+            text: params.length > 0 ? translatePlaceholders(text) : text,
+            values: params,
+            rowMode: 'array',
+          })
         } catch (e) {
           throw mapExecError(e, shown, timeoutMs, timeoutHint)
         }

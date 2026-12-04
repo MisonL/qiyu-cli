@@ -65,6 +65,33 @@ describe('dialectFor · SQLite 输出形态', () => {
   })
 
   it('闭集外的后端直接报错（读路径闸门之外的代码 bug）', () => {
-    expect(() => dialectFor('postgres' as never)).toThrow(/没有 postgres 的 SQL 方言/)
+    expect(() => dialectFor('mysql' as never)).toThrow(/没有 mysql 的 SQL 方言/)
+  })
+})
+
+describe('dialectFor · PostgreSQL 输出形态', () => {
+  const pg = dialectFor('postgres')
+
+  it('时间键与比较参数：pg_input_is_valid 守卫 + 取整后查 int64（PG≥16）', () => {
+    const key = pg.timeKey('"c"', 'epoch-ms')
+    expect(key).toContain(`pg_catalog.pg_input_is_valid("c", 'numeric')`)
+    expect(key).toContain('pg_catalog.round("c"::numeric)::bigint')
+    expect(pg.timeKey('"c"', 'iso-day')).toBe(
+      `(CASE WHEN pg_catalog.pg_input_is_valid("c", 'timestamptz') THEN "c"::timestamptz END)`)
+    expect(pg.instantParam('?')).toBe('?::timestamptz')
+  })
+
+  it('形态判据用 regexp_like（regexp_matches 是集合返回函数，WHERE 里非法）', () => {
+    const preds = pg.shapePredicates('iso-day', '"c"')
+    expect(preds[0]).toContain('pg_catalog.regexp_like("c", ')
+    expect(preds[0]).not.toContain('regexp_matches')
+    expect(preds[1]).toBe(`pg_catalog.pg_input_is_valid("c", 'timestamptz')`)
+  })
+
+  it('区间极值：CTE 里按比较键排序取原值，参数只出现一次', () => {
+    const sql = pg.rangeSql('"t"', '"c"', 'iso-day', ' WHERE q')
+    expect(sql).toContain('WITH qiyu_rows AS (SELECT "c" AS qiyu_col')
+    expect(sql).toContain('ORDER BY qiyu_key ASC LIMIT 1')
+    expect(sql.match(/ WHERE q\b/g)).toHaveLength(1)
   })
 })

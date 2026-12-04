@@ -18,7 +18,7 @@
 // ⚠️ **本模块只服务只读命令**。`store init` 的前置检查是**另一条规则**（用 `lstatSync`
 // 拒绝符号链接 + 建父目录，出口是「写」），结构不并入此处；它只复用本模块的两条
 // **非普通文件**文案，免得同一成因在 init 与只读命令上说两套话。
-import { isPostgresUri } from '../store/pg-uri.js'
+import { isPostgresUri } from '../core/pg-uri.js'
 import { lstatSync, statSync } from 'node:fs'
 import { fail, storeInitCommand } from '../output.js'
 import type { ErrorInput } from '../output.js'

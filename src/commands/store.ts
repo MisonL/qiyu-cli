@@ -1,5 +1,5 @@
 // src/commands/store.ts
-import { redactConnString } from '../store/pg-uri.js'
+import { redactConnString } from '../core/pg-uri.js'
 import { lstatSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { resolveStoreConfig, currentStoreEnv } from '../store/config.js'

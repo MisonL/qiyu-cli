@@ -1,6 +1,6 @@
 // tests/query/placeholders.test.ts —— C2-pg：`?` → `$n` 的词法感知翻译。
 import { describe, it, expect } from 'vitest'
-import { translatePlaceholders } from '../../src/query/placeholders.js'
+import { translatePlaceholders } from '../../src/core/placeholders.js'
 
 describe('translatePlaceholders', () => {
   it('普通占位符按出现顺序编号', () => {
