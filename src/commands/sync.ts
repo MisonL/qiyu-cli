@@ -415,15 +415,19 @@ async function syncCoverage(argv: string[]): Promise<number> {
       + '(--month YYYY-MM | --since <起点> --until <终点>)；'
       + `可统计的表：${coverableTables.join('、')}`)
   }
-  const task = coverable.find((t) => t.table === tableName)
-  if (task === undefined) {
+  // 表名解析走 tableByName（ASCII 大小写折叠，与 query --table / db describe 同一规则）——
+  // 精确 `===` 会让 `--table Sessions` 在本命令是 usage、在 query --table 却合法
+  //（同一个输入两个命令给出相反结论，2026-12-04 自查）。
+  const named = tableByName(tableName)
+  const task = named === undefined ? undefined : coverable.find((t) => t.table === named.name)
+  if (task === undefined || named === undefined) {
     const candidates = suggestNames(tableName, coverableTables)
     return usageFail(`--table 未知或该表没有 windowed 同步任务：${describeArgs([tableName])}。`
       + (candidates.length > 0
         ? `候选：${candidates.join('、')}`
         : `可统计的表：${coverableTables.join('、')}`))
   }
-  const tableDef = tableByName(task.table)!
+  const tableDef = named
   if (tableDef.timeColumn === undefined) {
     // 不可达：coverable 已按 timeColumn 过滤。防御性返回，不编造输出。
     return fail({

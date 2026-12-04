@@ -268,4 +268,10 @@ describe('sync coverage 输出（2026-10，合成数据）', () => {
     expect(d['missing_dates']).toHaveLength(31)
     expect(d['complete']).toBe(false)
   })
+
+  it('--table 大小写折叠与 query --table 同规则（SESSIONS 合法）', async () => {
+    await seed([sessionRow('s1', dayStart('2026-10-01'))])
+    expect(await c('--table', 'SESSIONS', '--month', '2026-10')).toBe(0)
+    expect(data()['table']).toBe('sessions')
+  })
 })

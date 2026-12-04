@@ -122,6 +122,15 @@ async function seedDuck(): Promise<void> {
       sessionRow('s7', OCT1 + 5000, '{not json'),
       // 没有 customFiled 键
       sessionRow('s8', OCT1 + 6000, { id: 's8' }),
+      // 同一会话里同 name+同 code、description 原文不同：按 code 聚合只能计一次
+      sessionRow('s9', OCT1 + 7000, { customFiled: [
+        { name: 'category', value: 'C1', description: [{ text: 'C1-alpha' }] },
+        { name: 'category', value: 'C1', description: [{ text: 'C1-zeta' }] },
+      ] }),
+      // 对象形态的 customFiled（不是数组）：三后端都应忽略
+      sessionRow('s10', OCT1 + 8000, { customFiled: { entry: { name: 'category', value: 'C9', description: [{ text: 'C9-x' }] } } }),
+      // 字段名含引号与 `--`：参数化绑定应按字面匹配
+      sessionRow('s11', OCT1 + 9000, { customFiled: [{ name: "weird'mark --", value: 'W1', description: [{ text: 'W1-w' }] }] }),
     ])
   } finally {
     await s.close()
@@ -138,8 +147,10 @@ describe('query --custom-field（DuckDB 端到端）', () => {
     await seedDuck()
     expect(await q('--custom-field', 'category', '--month', '2026-10')).toBe(0)
     expect(data()['columns']).toEqual(['code', 'label', 'sessions'])
+    // C1 = s1,s2,s3,s9（s9 同会话两条 C1 不同 description 只计一次）；C2 = s4；
+    // 没有 value 的项单独成组（s5）；对象形态 customFiled（s10）被忽略。
     expect(data()['rows']).toEqual([
-      { code: 'C1', label: 'alpha', sessions: 3 },
+      { code: 'C1', label: 'alpha', sessions: 4 },
       { code: 'C2', label: null, sessions: 1 },
       { code: null, label: null, sessions: 1 },
     ])
@@ -155,7 +166,7 @@ describe('query --custom-field（DuckDB 端到端）', () => {
     expect(await q('--custom-field', 'category')).toBe(0)
     expect(meta()['resolved_range']).toBeNull()
     const rows = data()['rows'] as Array<{ code: string | null; sessions: number }>
-    expect(rows.find((r) => r.code === 'C1')?.sessions).toBe(4)
+    expect(rows.find((r) => r.code === 'C1')?.sessions).toBe(5)  // 含 11 月的 s6
   })
 
   it('字段名不精确相等 → 0 行 + 可操作 warning（不是静默空结果）', async () => {
@@ -181,8 +192,17 @@ describe('query --custom-field（DuckDB 端到端）', () => {
     expect(out).toContain('不能是空串或纯空白')
   })
 
-  it('字段名里的引号/反斜杠只是参数值：注入面为零，查询照常 0 行', async () => {
+  it('字段名是参数值而不是 SQL 文本：特殊字符名可精确匹配，近邻名 0 行', async () => {
     await seedDuck()
+    // 名字本身含引号与 `--`：参数化绑定按字面匹配到 seed 里那条
+    expect(await q('--custom-field', "weird'mark --", '--month', '2026-10')).toBe(0)
+    expect(data()['rows']).toEqual([{ code: 'W1', label: 'w', sessions: 1 }])
+    // 近邻名（少一个字符）→ 0 行：证明匹配的是字面值而不是前缀/模糊
+    out = ''
+    expect(await q('--custom-field', "weird'mark -", '--month', '2026-10')).toBe(0)
+    expect(data()['rows']).toEqual([])
+    // 注入形态仍是参数值，不改变查询语义
+    out = ''
     expect(await q('--custom-field', "category' OR 1=1 --", '--month', '2026-10')).toBe(0)
     expect(data()['rows']).toEqual([])
   })
@@ -196,10 +216,16 @@ describe.skipIf(!NODE_OK)('query --custom-field（SQLite 端到端）', () => {
     const Database = (await import('better-sqlite3')).default
     const db = new Database(sqlitePath())
     const ins = db.prepare('INSERT INTO "sessions" ("session_id","payload","startTime","session_type") VALUES (?,?,?,?)')
-    ins.run('s1', JSON.stringify({ customFiled: [{ name: 'category', value: 'C1', description: [{ text: 'C1-alpha' }, { text: 'C2-beta' }] }] }), String(OCT1), 'human')
+    // s1 内同 name+code 两条不同 description：按 code 聚合只计一次（会话数 2，不是 3）
+    ins.run('s1', JSON.stringify({ customFiled: [
+      { name: 'category', value: 'C1', description: [{ text: 'C1-alpha' }, { text: 'C2-beta' }] },
+      { name: 'category', value: 'C1', description: [{ text: 'C1-zeta' }] },
+    ] }), String(OCT1), 'human')
     ins.run('s2', JSON.stringify({ customFiled: [{ name: 'category', value: 'C1', description: [{ text: 'C1-alpha' }] }] }), String(OCT1 + 1000), 'human')
     ins.run('s3', JSON.stringify({ customFiled: [{ name: 'category', value: 'C2', description: [] }] }), String(OCT1 + 2000), 'human')
     ins.run('s4', '{not json', String(OCT1 + 3000), 'human')
+    // 对象形态：两参数 json_each 会展开对象的值 —— WHERE 的数组守卫必须挡住它
+    ins.run('s5', JSON.stringify({ customFiled: { entry: { name: 'category', value: 'C9', description: [{ text: 'C9-x' }] } } }), String(OCT1 + 4000), 'human')
     db.close()
     out = ''
     expect(await queryCommand(['--custom-field', 'category', '--month', '2026-10',

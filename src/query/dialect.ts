@@ -51,8 +51,10 @@ export interface QueryDialect {
   minSql(table: string, col: string, kind: TimeColumnKind, where: string): string
   /**
    * `query --custom-field` 的聚合 SELECT（唯一实现点，spec D3）：
-   *   · 展开 `sessions.payload.customFiled` 数组，只保留 `name` 精确等于参数位的项；
-   *   · 按 (code, description 原文) 分组计数（会话去重），`sessions` 是会话数；
+   *   · 展开 `sessions.payload.customFiled` 数组（仅当它是数组），只保留 `name` 精确
+   *     等于参数位的项；
+   *   · **按 code 单行聚合**：`sessions` = COUNT(DISTINCT session_id)（同一会话同 code
+   *     只计一次），description 取 MIN 原文（label 由调用方从这份原文解析）；
    *   · `code`/`description`/`name` 三处都做「元素本身是合法 JSON」守卫 ——
    *     SQLite 实测（3.54.1）：`json_each` 的元素若是 JSON 标量，`value` 列是**裸文本**
    *     （`abc` 不是合法 JSON），对它的 json_extract 会抛 malformed JSON 而不是 NULL
@@ -116,16 +118,20 @@ const DUCKDB: QueryDialect = {
   },
   customFieldAggSql(extra) {
     // 元素守卫三件套 + 展开守卫（见接口注释；2026-12-04 实测定型）。
+    // ⚠️ 按 code 单行聚合（GROUP BY 1）+ description 取 MIN：若按 (code, 原文) 分组再在
+    // JS 合并，同一会话里同 code 出现两条**不同 description 原文**时会被两个分组各计一次，
+    // 合并后 sessions 变成 2 —— 与「COUNT(DISTINCT session_id) 同会话只计一次」的图例
+    // 承诺相反（CodeRabbit 2026-12-04 major）。MIN 对 VARCHAR 合法，确定性也由它保证。
     const itemName = `CASE WHEN json_valid(j.value) THEN json_extract_string(j.value, '$.name') END`
     const code = `CASE WHEN json_valid(j.value) THEN json_extract_string(j.value, '$.value') END`
-    const desc = `CASE WHEN json_valid(j.value) THEN CAST(json_extract(j.value, '$.description') AS VARCHAR) END`
+    const desc = `MIN(CASE WHEN json_valid(j.value) THEN CAST(json_extract(j.value, '$.description') AS VARCHAR) END)`
     const expand = 'json_each(CASE WHEN json_valid(s."payload") THEN CASE '
       + `WHEN json_type(json_extract(s."payload", '$.customFiled')) = 'ARRAY' `
       + `THEN json_extract(s."payload", '$.customFiled') END END)`
     const where = [itemName + ' = ?', ...extra].join(' AND ')
     return `SELECT ${code} AS code, ${desc} AS description, COUNT(DISTINCT s."session_id") AS sessions `
       + `FROM "sessions" AS s, ${expand} AS j WHERE ${where} `
-      + 'GROUP BY 1, 2 ORDER BY code, description'
+      + 'GROUP BY 1 ORDER BY code'
   },
 }
 
@@ -179,15 +185,24 @@ const SQLITE: QueryDialect = {
     // 两参数 json_each(payload, path)（SQLite ≥3.38）：路径在函数内部取，**不要**把
     // json_extract(payload) 作为参数 —— 实测（3.54.1）FROM 子句里的表函数实参不保证
     // CASE 惰性，malformed payload 会直接抛 malformed JSON（2026-12-04 探针）。
+    // ⚠️ 数组守卫必须落在 **WHERE**（json_type 两参数形态）：两条参数的 json_each 遇到
+    // 对象形态会把 **值** 逐项展开 —— `customFiled:{"entry":{name:…}}` 的子对象会被
+    // 当成元素参与匹配（DuckDB/PG 的展开守卫会挡住，SQLite 不挡就三后端不一致；
+    // CodeRabbit 2026-12-04 minor，2026-12-04 探针确认）。CASE 在 json_type 实参里
+    // 只回传 NULL（malformed 时）而不会触发 json_extract，实测不抛。
     // 元素守卫三件套同 DuckDB：JSON 标量元素的 value 是裸文本，json_extract 会抛。
+    const guardedPayload = 'CASE WHEN json_valid(s."payload") THEN s."payload" END'
     const itemName = `CASE WHEN json_valid(j.value) THEN json_extract(j.value, '$.name') END`
     const code = `CASE WHEN json_valid(j.value) THEN json_extract(j.value, '$.value') END`
-    const desc = `CASE WHEN json_valid(j.value) THEN json_extract(j.value, '$.description') END`
-    const expand = `json_each(CASE WHEN json_valid(s."payload") THEN s."payload" END, '$.customFiled')`
-    const where = [itemName + ' = ?', ...extra].join(' AND ')
+    const desc = `MIN(CASE WHEN json_valid(j.value) THEN json_extract(j.value, '$.description') END)`
+    const expand = `json_each(${guardedPayload}, '$.customFiled')`
+    const where = [
+      `json_type(${guardedPayload}, '$.customFiled') = 'array'`,
+      itemName + ' = ?', ...extra,
+    ].join(' AND ')
     return `SELECT ${code} AS code, ${desc} AS description, COUNT(DISTINCT s."session_id") AS sessions `
       + `FROM "sessions" AS s, ${expand} AS j WHERE ${where} `
-      + 'GROUP BY 1, 2 ORDER BY code, description'
+      + 'GROUP BY 1 ORDER BY code'
   },
 }
 
@@ -265,7 +280,8 @@ const POSTGRES: QueryDialect = {
     const valid = `pg_catalog.pg_input_is_valid(j::text, 'jsonb')`
     const itemName = `CASE WHEN ${valid} THEN j->>'name' END`
     const code = `CASE WHEN ${valid} THEN j->>'value' END`
-    const desc = `CASE WHEN ${valid} THEN (j->'description')::text END`
+    // 同 DuckDB：按 code 单行聚合，description 取 MIN（同 code 多原文时不重复计会话）。
+    const desc = `MIN(CASE WHEN ${valid} THEN (j->'description')::text END)`
     const expand = 'pg_catalog.jsonb_array_elements(CASE '
       + `WHEN pg_catalog.pg_input_is_valid(s."payload"::text, 'jsonb') THEN CASE `
       + `WHEN pg_catalog.jsonb_typeof((s."payload"::jsonb)->'customFiled') = 'array' `
@@ -273,7 +289,7 @@ const POSTGRES: QueryDialect = {
     const where = [itemName + ' = ?', ...extra].join(' AND ')
     return `SELECT ${code} AS code, ${desc} AS description, COUNT(DISTINCT s."session_id") AS sessions `
       + `FROM "sessions" AS s, ${expand} AS j WHERE ${where} `
-      + 'GROUP BY 1, 2 ORDER BY code, description'
+      + 'GROUP BY 1 ORDER BY code'
   },
 }
 

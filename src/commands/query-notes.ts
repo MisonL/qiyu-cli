@@ -32,9 +32,10 @@ export function customFieldFieldNotes(): Record<string, string> {
       + 'null = 没给 --since/--until/--month（全表聚合）',
     'rows[].code': '该字段选中项的 value 原值（code，字符串化）。null = 选中项没有 value 键'
       + '（原样呈现；没有 code 的计数行单独成一组，排在最后）',
-    'rows[].label': '由该项 description 的 [{"text":"CODE-LABEL"}] 按「CODE- 前缀」解析出的后缀；'
-      + '匹配不到为 null（不猜、不回退成整串）。同一 code 出现多条 description 时取字典序最小的非 null label',
-    'rows[].sessions': '该 code 的会话数（COUNT(DISTINCT session_id) —— 同一会话重复出现同 code 只计一次）',
+    'rows[].label': '由该 code 的 description 的 [{"text":"CODE-LABEL"}] 按「CODE- 前缀」解析出的后缀'
+      + '（同 code 有多份 description 原文时取字典序最小的一份）；匹配不到为 null（不猜、不回退成整串）',
+    'rows[].sessions': '该 code 的会话数（COUNT(DISTINCT session_id) —— 同一会话里同 code 出现多次只计一次，'
+      + '不因 description 原文不同而重复计）',
     columns: '固定为 code / label / sessions 三列',
   }
 }

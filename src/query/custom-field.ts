@@ -5,10 +5,10 @@
 //      （spec D3），第一段到第一个 `-` 的前缀与 code 相等的 text 提供 label ——
 //      spec 原话「按「第一个 `-` 前缀 == code」匹配；匹配不到时 label 为 null
 //      （不猜、不回退成整串）」。
-//   2. SQL 行（code / description 原文 / sessions）→ 按 code 合并的计数行。
-//      description 参与分组是为了让 label 可从原文确定性地解析；同一个 code 在脏数据
-//      里可能对应多条不同 description，合并时取**字典序最小的非 null label**，
-//      与行序无关（去重后结果与后端返回顺序无关 = 确定性）。
+//   2. SQL 行 → 计数行。SQL 已**按 code 单行聚合**（sessions = COUNT(DISTINCT
+//      session_id)，description = MIN 原文），这里的合并是防御性的：万一出现同 code
+//      多行（后端/数据漂移），会话数求和、label 取**字典序最小的非 null**（与行序无关，
+//      结果确定性 = 不依赖后端返回顺序）。
 //
 // 不回个人敏感字段：这里只处理 code/label/计数，payload 不落输出（spec D3）。
 
