@@ -105,6 +105,15 @@ describePg('query --custom-field（postgres）：JSON 守卫与聚合', () => {
     await adminQuery(url, ins('s4', '{not json', OCT1 + 3000))
     // 非数组 customFiled：jsonb_typeof 守卫必须挡住它
     await adminQuery(url, ins('s5', JSON.stringify({ customFiled: 'abc' }), OCT1 + 4000))
+    // 同 code 两份原文（一份无 label 一份可解析）→ label 取可解析那份（评审 F17 的 PG 形态）
+    await adminQuery(url, ins('s6', JSON.stringify({ customFiled: [
+      { name: 'category', value: 'C3', description: [] },
+      { name: 'category', value: 'C3', description: [{ text: 'C3-gamma' }] },
+    ] }), OCT1 + 5000))
+    // JSON 字符串元素：三后端一致忽略（评审 F16 的 PG 形态）
+    await adminQuery(url, ins('s7', JSON.stringify({ customFiled: [
+      JSON.stringify({ name: 'category', value: 'C8', description: [{ text: 'C8-x' }] }),
+    ] }), OCT1 + 6000))
     out = ''
     expect(await queryCommand(['--custom-field', 'category', '--month', '2026-10',
       '--backend', 'postgres', '--db', url])).toBe(0)
@@ -112,6 +121,8 @@ describePg('query --custom-field（postgres）：JSON 守卫与聚合', () => {
     expect(d.data.rows).toEqual([
       { code: 'C1', label: 'alpha', sessions: 2 },
       { code: 'C2', label: null, sessions: 1 },
+      { code: 'C3', label: 'gamma', sessions: 1 },
+      // C8（JSON 字符串元素）不出现
     ])
     expect(d.meta['resolved_range']).toEqual(['2026-10-01T00:00:00+08:00', '2026-10-31T23:59:59.999+08:00'])
   })

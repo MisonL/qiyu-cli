@@ -54,8 +54,14 @@ export interface GapRow {
   detail: string | null
 }
 
+/**
+ * 读函数的最小依赖面：只需 `query`。Store 与读沙箱会话（经适配器）都满足 ——
+ * `sync coverage` 走读沙箱（UDF/超时/limit 都在那边），其余命令仍传 Store。
+ */
+export type StateReadSource = Pick<Store, 'query'>
+
 /** 读某 dataset 的水位状态行；不存在时全空。 */
-export async function readWatermark(store: Store, dataset: string): Promise<WatermarkState> {
+export async function readWatermark(store: StateReadSource, dataset: string): Promise<WatermarkState> {
   // 常量 SQL 调用点 1/3
   const r = await store.query(
     'SELECT watermark, range_status, last_synced_at, resolved_range_start, resolved_range_end FROM sync_state WHERE dataset = ?',
@@ -155,7 +161,7 @@ export async function clearGap(tx: WriteTx, dataset: string, rangeStart: string)
 }
 
 /** 列出缺口；传 dataset 则只列该 dataset，按 dataset+range_start 排序。 */
-export async function listGaps(store: Store, dataset?: string): Promise<GapRow[]> {
+export async function listGaps(store: StateReadSource, dataset?: string): Promise<GapRow[]> {
   // 常量 SQL 调用点 2-3/4
   const sql = dataset === undefined
     ? 'SELECT dataset, range_start, range_end, reason, recorded_at, detail FROM sync_gaps ORDER BY dataset, range_start'

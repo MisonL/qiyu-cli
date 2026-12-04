@@ -29,11 +29,12 @@ export function customFieldFieldNotes(): Record<string, string> {
     truncated: 'true = 分组数超过 limit_applied，本次只返回前 limit_applied 行（聚合后通常远小于上限）',
     limit_applied: '本次生效的行数上限（没给 --limit 时是默认 1000）',
     resolved_range: '实际生效的时间过滤边界（按 sessions.startTime，+08:00 ISO）。'
-      + 'null = 没给 --since/--until/--month（全表聚合）',
+      + 'null = 没有完整区间可回显：没给 --since/--until/--month（全表聚合），或只给 --until '
+      + '而表的时间列没有可解析的下界（空表/全脏值，此时 warnings 里有说明）',
     'rows[].code': '该字段选中项的 value 原值（code，字符串化）。null = 选中项没有 value 键'
       + '（原样呈现；没有 code 的计数行单独成一组，排在最后）',
     'rows[].label': '由该 code 的 description 的 [{"text":"CODE-LABEL"}] 按「CODE- 前缀」解析出的后缀'
-      + '（同 code 有多份 description 原文时取字典序最小的一份）；匹配不到为 null（不猜、不回退成整串）',
+      + '（同 code 有多份 description 原文时逐份解析，取字典序最小的非 null）；匹配不到为 null（不猜、不回退成整串）',
     'rows[].sessions': '该 code 的会话数（COUNT(DISTINCT session_id) —— 同一会话里同 code 出现多次只计一次，'
       + '不因 description 原文不同而重复计）',
     columns: '固定为 code / label / sessions 三列',

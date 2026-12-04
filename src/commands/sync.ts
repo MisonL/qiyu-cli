@@ -35,23 +35,26 @@ import { SYNC_TASKS, taskById, UNSUPPORTED_DATASETS } from '../sync/registry.js'
 import { listGaps, listWatermarks, readWatermark } from '../sync/state.js'
 import type { SyncTask } from '../sync/types.js'
 import { coverageFieldNotes, statusFieldNotes, syncInstallFieldNotes, tasksFieldNotes, verifyFieldNotes } from './sync-notes.js'
-import { bucketDayKeys, expectedDayKeys, failedWindowsInRange, MAX_COVERAGE_DAYS } from './sync-coverage.js'
-import { buildTimeValuesQuery } from '../query/table-query.js'
+import { dayCountBetween, dayIndexToKey, expectedDayKeys, failedWindowsInRange, MAX_COVERAGE_DAYS } from './sync-coverage.js'
+import { buildCoveredDaysQuery, buildDirtyTimeQuery } from '../query/table-query.js'
 import { suggestNames } from '../query/errors.js'
 import { parseTimeArg, shanghaiIso } from '../core/time.js'
 import { resolveMonthFlags } from '../core/month.js'
 import { resolveStoreConfig, currentStoreEnv } from '../store/config.js'
 import { openStore } from '../store/index.js'
-import { tableByName } from '../store/schema.js'
+import { TABLES, tableByName } from '../store/schema.js'
 import { resolveCredentialsUsingFile, currentCredentialEnv } from './credentials-source.js'
 import {
   ok, fail, usageFail, failFromTagged, sanitizeControlChars, setPretty, describeArgs,
   syncRunCommand, storeInitCommand, storeLocationOf, dbTablesCommand,
+  querySqlCommand, SQL_ARG_REPLACE_NOTE, storeLocationFromFlags,
   withDbArgContract,
 } from '../output.js'
 import type { ErrorInput } from '../output.js'
 import { runSyncRun, SYNC_RUN_USAGE, msToShanghaiIso, RUN_FLAGS } from './sync-run.js'
 import { thrownToExit } from './store.js'
+import { openGuardedSession, tableUsableProblem } from './db.js'
+import { runDiagnosticCount } from './query.js'
 import {
   currentPlatform, parseCron, runScheduleCommand, planInstall, planUninstall,
 } from '../schedule/install.js'
@@ -384,6 +387,9 @@ async function syncStatus(argv: string[]): Promise<number> {
 
 // —— sync coverage ——
 
+/** coverage 的读沙箱超时（与 query 的默认 --timeout 同值；本命令没有 --timeout 旗标）。 */
+const COVERAGE_TIMEOUT_MS = 30_000
+
 /**
  * `sync coverage`（spec D2）：本地覆盖自检 —— 期望的 Shanghai 自然日 vs 库内时间列
  * 实际覆盖（零外呼、零写入：不读凭证、不打开写事务）。
@@ -419,23 +425,30 @@ async function syncCoverage(argv: string[]): Promise<number> {
   // 表名解析走 tableByName（ASCII 大小写折叠，与 query --table / db describe 同一规则）——
   // 精确 `===` 会让 `--table Sessions` 在本命令是 usage、在 query --table 却合法
   //（同一个输入两个命令给出相反结论，2026-12-04 自查）。
+  //
+  // ⚠️ 不可统计的成因分三支（2026-12-04 评审 F12）：未知表 / 没有 windowed 同步任务 /
+  // 有任务但没有时间列 —— 原文案把后两者揉成一句「没有 windowed 同步任务」，
+  // 而 tickets 明明有 windowed 任务（tickets.search），Agent 会去查任务注册表白跑。
   const named = tableByName(tableName)
-  const task = named === undefined ? undefined : coverable.find((t) => t.table === named.name)
-  if (task === undefined || named === undefined) {
-    const candidates = suggestNames(tableName, coverableTables)
-    return usageFail(`--table 未知或该表没有 windowed 同步任务：${describeArgs([tableName])}。`
+  if (named === undefined) {
+    const candidates = suggestNames(tableName, TABLES.map((t) => t.name))
+    return usageFail(`--table 未知：${describeArgs([tableName])}。`
       + (candidates.length > 0
         ? `候选：${candidates.join('、')}`
-        : `可统计的表：${coverableTables.join('、')}`))
+        : '用 `' + dbTablesCommand(storeLocationFromFlags({
+          db: parsed.values['--db'], profile: parsed.values['--profile'], backend: parsed.values['--backend'],
+        })) + '` 查看 CLI 的表定义'))
+  }
+  const task = SYNC_TASKS.find((t) => t.kind === 'windowed' && t.table === named.name)
+  if (task === undefined) {
+    return usageFail(`表 ${named.name} 没有 windowed 同步任务（快照型或没有同步来源的表`
+      + `无法回答「覆盖了没有」）。可统计的表：${coverableTables.join('、')}`)
+  }
+  if (named.timeColumn === undefined) {
+    return usageFail(`表 ${named.name} 有 windowed 同步任务（${task.id}），但没有时间列声明，`
+      + `无法按上海自然日统计覆盖。可统计的表：${coverableTables.join('、')}`)
   }
   const tableDef = named
-  if (tableDef.timeColumn === undefined) {
-    // 不可达：coverable 已按 timeColumn 过滤。防御性返回，不编造输出。
-    return fail({
-      code: 'internal', kind: 'internal', retryable: false,
-      message: `表 ${task.table} 缺少时间列声明（covered 过滤失效）`,
-    })
-  }
 
   let sinceRaw = parsed.values['--since']
   let untilRaw = parsed.values['--until']
@@ -474,36 +487,85 @@ async function syncCoverage(argv: string[]): Promise<number> {
   if (sinceMs >= untilMs) {
     return usageFail(`区间无效：起点不早于终点（start=${shanghaiIso(sinceMs)} >= end=${shanghaiIso(untilMs)}）`)
   }
-  const expected = expectedDayKeys(sinceMs, untilMs)
-  if (expected.length > MAX_COVERAGE_DAYS) {
-    return usageFail(`区间过大：期望天数 ${expected.length} 超过单次统计上限 ${MAX_COVERAGE_DAYS}`
+  // ⚠️ 上限必须**算术预检**、先于枚举（2026-12-04 评审 F5）：原实现先
+  // expectedDayKeys 枚举再比长度 —— `--since 0100-01-01 --until 9999-12-31`
+  // 要憋 6.7s / ~199MB 才报 usage。dayCountBetween 与 expectedDayKeys 的长度
+  // 恒等（测试交叉钉住），预检合法后再枚举没有额外代价。
+  const totalDays = dayCountBetween(sinceMs, untilMs)
+  if (totalDays > MAX_COVERAGE_DAYS) {
+    return usageFail(`区间过大：期望天数 ${totalDays} 超过单次统计上限 ${MAX_COVERAGE_DAYS}`
       + '（约 10 年）；请缩小 --since/--until 或按月统计（--month）')
   }
+  const expected = expectedDayKeys(sinceMs, untilMs)
 
-  // —— store 配置解析 → ro 打开 ——
-  let resolved
-  try {
-    resolved = resolveConfig({ db: parsed.values['--db'], profile: parsed.values['--profile'], backend: parsed.values['--backend'] })
-    // ⚠️ failFromTagged（不是 usageFail）：同 syncStatus —— config_insecure 是退出码 1 的环境问题。
-  } catch (e) { return failFromTagged(e) }
-  const guarded = statGuard(resolved.path, resolved.backendFlag)
-  if (guarded !== null) return guarded
-  const opened = await openRo(resolved.config, resolved.profileFlag, resolved.backendFlag)
-  if (opened.code !== undefined || !opened.store) return opened.code ?? 1
-  const store = opened.store
+  // —— 读沙箱（与 db/query 同一条读路径）——
+  // ⚠️ 2026-12-04 评审 F1：原实现用 openStore('ro') + store.query 执行方言 SQL，
+  // 而 SQLite 的时间谓词/分桶依赖**读子进程**注册的 UDF（qiyu_try_int /
+  // qiyu_julianday）—— store 连接没有它们，命令在 sqlite 上以 internal 错误
+  // （「no such function」+ 误导性的「重建库」hint）收场。走 openGuardedSession
+  // 后 UDF、超时、目录预检全部就位，与 query --table 同口径。
+  const opened = await openGuardedSession({
+    db: parsed.values['--db'], profile: parsed.values['--profile'], backend: parsed.values['--backend'],
+  }, 'query')
+  if ('exit' in opened) return opened.exit
+  const session = opened.session
 
   try {
-    let plan: ReturnType<typeof buildTimeValuesQuery>
+    const problem = await tableUsableProblem(session, tableDef, opened)
+    if (problem !== null) return problem
+
+    let plan: ReturnType<typeof buildCoveredDaysQuery>
     try {
-      plan = buildTimeValuesQuery({
-        table: tableDef, backend: resolved.config.backend, since: sinceMs, until: untilMs, now,
+      plan = buildCoveredDaysQuery({
+        table: tableDef, backend: session.backend, since: sinceMs, until: untilMs, now,
       })
     } catch (e) { return usageFail(sanitizeControlChars((e as Error).message)) }
-    const values = await store.query(plan.sql, plan.params)
-    const covered = bucketDayKeys(values.rows.map((row) => row.v), tableDef.timeColumn.kind)
+    // 行数上限 = 去重后的上海日数 ≤ 期望天数（≤ MAX_COVERAGE_DAYS）；limit 取上限 +1
+    // 防御多出的边界日，一旦真截断就是内部缺陷（不静默把截断页当完整覆盖）。
+    const result = await session.run(plan.sql, {
+      params: plan.params, limit: MAX_COVERAGE_DAYS + 1, timeoutMs: COVERAGE_TIMEOUT_MS,
+    })
+    if (result.truncated) {
+      return fail({
+        code: 'internal', kind: 'internal', retryable: false,
+        message: `覆盖日查询被截断（去重后的自然日数超过 ${MAX_COVERAGE_DAYS}）—— 期望天数上限失守，请报告此缺陷`,
+      })
+    }
+    const covered = new Set<string>()
+    for (const row of result.rows) {
+      // BIGINT 经 JSON 层是字符串（DuckDB/PG）；Number 归一再换算日期键。
+      const key = dayIndexToKey(Number(row.d))
+      if (key !== null) covered.add(key)
+    }
     const missing = expected.filter((d) => !covered.has(d))
-    const gaps = await listGaps(store, task.id)
-    const st = await readWatermark(store, task.id)
+
+    // 脏时间值诊断（评审 F6）：与 query --table 同一判据、同一条降级策略 ——
+    // 计数失败只发 warning，不拖红已成功的覆盖统计。
+    const warnings: string[] = [...plan.warnings]
+    const dirtyQuery = buildDirtyTimeQuery({
+      table: tableDef, backend: session.backend, since: sinceMs, until: untilMs, now,
+    })
+    if (dirtyQuery !== null) {
+      const n = await runDiagnosticCount(session, dirtyQuery.sql, dirtyQuery.params, COVERAGE_TIMEOUT_MS)
+      const tcName = tableDef.timeColumn === undefined ? '时间列' : tableDef.timeColumn.name
+      if (n === null) {
+        warnings.push(`表 ${tableDef.name} 的时间列 ${tcName} 的脏值统计未能完成（诊断查询超时或被中断），`
+          + '本次覆盖统计可能排除了不符合约定形态的值 —— 需要确认时请单独查询该列')
+      } else if (n > 0) {
+        warnings.push(`表 ${tableDef.name} 的时间列 ${tcName} 有 ${n} 个值不符合约定形态`
+          + '（可能来自旧版 CLI、外部工具或库损坏），本次覆盖统计已把它们排除 —— '
+          + '其中若有落在本区间的行，其所在自然日会被误报为缺失（missing_dates 的第三种成因）；'
+          + '用 `' + querySqlCommand(storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag))
+          + '` 单独查看它们以确认成因（' + SQL_ARG_REPLACE_NOTE + '）')
+      }
+    }
+
+    // 缺口与水位：同一读沙箱跑常量 SELECT（listGaps/readWatermark 只需 query 面）。
+    const stateRead = {
+      query: (sql: string, params?: unknown[]) => session.run(sql, { params }),
+    }
+    const gaps = await listGaps(stateRead, task.id)
+    const st = await readWatermark(stateRead, task.id)
     const failed = failedWindowsInRange(gaps, sinceMs, untilMs)
     // range 回显实际生效区间（iso-day 列两端取整到上海日零点）；plan.resolvedRange
     // 在两端都给出时必非 null，兜底仍按请求值渲染（不编造形态）。
@@ -523,11 +585,11 @@ async function syncCoverage(argv: string[]): Promise<number> {
       // （WATERMARK_NOTE 承诺的就是「原样」—— 转成 +08:00 会让同一份图例说谎）。
       watermark: st.watermark,
       last_synced_at: st.lastSyncedAt,
-    }, { field_notes: coverageFieldNotes() })
+    }, { warnings, field_notes: coverageFieldNotes() })
   } catch (e) {
-    return thrownToExit(e, resolved.profileFlag, resolved.backendFlag)
+    return thrownToExit(e, opened.profileFlag, opened.backendFlag)
   } finally {
-    await store.close()
+    await session.close()
   }
 }
 

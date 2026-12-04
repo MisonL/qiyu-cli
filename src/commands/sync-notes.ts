@@ -298,8 +298,8 @@ export function verifyFieldNotes(): Record<string, string> {
  */
 export function coverageFieldNotes(): Record<string, string> {
   return {
-    table: '本次统计的表名（与 `db tables` 同源；由 --table 指定）。只接受有 windowed 同步任务'
-      + '与时间列的表 —— 没有同步来源的表无法回答「覆盖了没有」',
+    table: '本次统计的表名（与 `db tables` 同源；由 --table 指定）。只接受**同时**有 windowed '
+      + '同步任务与时间列的表：快照型任务没有窗口概念，没有时间列的表无法按上海自然日统计',
     task: '该表对应的 windowed 同步任务 id（与 `sync tasks` 同源）—— failed_windows 的缺口'
       + '记录挂在它名下；补齐缺口就是对这个任务 id 重跑 sync run',
     range: '实际生效的统计区间（`+08:00` ISO，半开 [起点, 终点)：终点本身不计入期望天数，'
@@ -312,10 +312,15 @@ export function coverageFieldNotes(): Record<string, string> {
     days_total: '期望覆盖的 Shanghai 自然日数（区间按半开 [起点, 终点) 切日；首末非整日也各算一天）',
     days_covered: '期望天数中本地有数据的天数（= days_total − missing_dates.length）',
     missing_dates: '期望区间内、本地时间列没有任何行落在该 Shanghai 自然日的日期（YYYY-MM-DD，上海时区），按日期升序。'
-      + '⚠️ 成因有两种：那天真的没有数据，或没同步到 —— 用 failed_windows 与 sync run 的结果区分，不要只凭本字段报故障',
-    failed_windows: 'sync_gaps 里与区间相交的缺口记录（引擎历次同步写下）。start/end 是 `+08:00` ISO，'
-      + 'end 为 null = 引擎没有记录终点（按「延伸到无穷」保守计入）。reason 取值见 README 的 gaps 图例。'
-      + '⚠️ 这是历史记录：缺口后来被成功重跑补齐时旧记录可能仍在 —— 与 missing_dates 对照才下结论',
+      + '⚠️ 成因有三种：那天真的没有数据；没同步到；或该日的行时间值不符合约定形态、被过滤'
+      + '（第三种看 meta.warnings 的脏值诊断）—— 用 failed_windows 与 sync run 的结果区分，不要只凭本字段报故障',
+    failed_windows: 'sync_gaps 里与区间相交的缺口记录（引擎历次同步写下），同区间同原因去重。'
+      + 'start/end 是 `+08:00` ISO；end 为 null = 引擎没有记录终点（按「延伸到无穷」保守计入）；'
+      + '非毫秒形态的存量行原样回显（无法判定相交 ≠ 无缺口）。reason 取值见 README 的 gaps 图例。'
+      + '⚠️ 本数组收录**全部**相交记录，包括成功窗上的业务提示类 reason —— 对这些 reason，窗口数据已提交，'
+      + '但仍可能有个别行没落库（丢失档）或只是筛选未命中（详见 sync run 的 gaps 图例）；'
+      + `${TASK_GAP_REASONS.join(' / ')} 属于提示类。⚠️ 这也是历史记录：缺口后来被成功重跑补齐时`
+      + '旧记录可能仍在 —— 与 missing_dates 对照才下结论',
     watermark: `${WATERMARK_CORE}。${watermarkCompareWarning('本命令的 range 字段')}。${WATERMARK_NULL}`,
     last_synced_at: LAST_SYNCED_AT_NOTE,
   }

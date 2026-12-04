@@ -21,7 +21,7 @@
 - **`qiyu query --custom-field <字段名>`**：展开会话 `payload.customFiled` 里
   `name` 精确相等的项，按取值聚合会话数（`COUNT(DISTINCT session_id)`），label 由
   字段自带选项表（`description` 的 `[{"text":"CODE-LABEL"}]`）本地解析，输出
-  `code` / `label` / `sessions` 三列，不含 PII。三后端方言 SQL（DuckDB/SQLite
+  `code` / `label` / `sessions` 三列，只有字段取值与计数（不含声明 PII 列；字段自身若是自由文本，其取值原样作为 code 输出）。三后端方言 SQL（DuckDB/SQLite
   `json_each`、PG `jsonb_array_elements`）带 JSON 形态守卫：坏 payload 行不炸整条
   查询。与 `--sql` / `--table` 三选一互斥；`--group-by` / `--no-mask` 不适用即 usage。
 - README 新增「月报取数」配方（同步 / 覆盖自检 / 问题类型分布三件套与判读要点，

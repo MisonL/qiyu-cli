@@ -7,7 +7,7 @@
 //
 // 排序不是契约（`path` 自描述），消费者自行按需索引。但**不得**在这里合并/改写任何
 // spec：它是各模块声明的并集，唯一性由 `tests/commands/command-tree.test.ts` 钉住
-// （34 条叶命令 + tree 不变量；2026-12-01 工单写族交付后由 24 增至 34）。
+// （35 条叶命令 + tree 不变量；2026-12-01 工单写族交付后由 24 增至 34，2026-12-04 月报取数新增 sync coverage 后 35）。
 //
 // skill 三条（`skill install/check/where`）的 spec 在 `skill-specs.ts` 这个**叶子模块**里，
 // 而不是 `commands/skill.ts`：G3 审查 C1。本文件 import 各命令模块，若再 import

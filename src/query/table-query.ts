@@ -364,16 +364,23 @@ export function buildMinQuery(table: TableDef, backend: BackendName): { sql: str
 }
 
 /**
- * `sync coverage` 的取数查询：只取时间列的**原始值**（区间谓词与形态谓词与主查询
- * 共用 `buildTimeFilter` —— 同一份判据，不另写一套）。
+ * `sync coverage` 的覆盖日查询：区间谓词与形态谓词与主查询共用 `buildTimeFilter`
+ * （同一份判据，不另写一套），日分桶下沉到方言层的 `dayBucketExpr`（上海固定
+ * UTC+8 的纯算术，与 JS 的 `shanghaiDayKey` 逐毫秒一致）——`SELECT DISTINCT`
+ * 后行数 ≤ 区间天数，整体装得进读沙箱的 limit（MAX_COVERAGE_DAYS + 1 ≤ 10000）。
  *
- * 不做聚合/去重：按上海日分桶在 JS 侧完成（spec D2「不写方言 SQL 的日聚合」），
- * 行数由命令层限定在单表区间内（`sync coverage` 强制完整区间并对天数设上限）。
+ * ⚠️ 分桶下沉是 2026-12-04 评审后的修订（spec D2 原写「不写方言 SQL 的日聚合、
+ * JS 侧分桶」）：原实现取全部原始时间值再在 JS 分桶 —— (a) SQLite 的时间谓词依赖
+ * 读子进程注册的 UDF，store 读路径没有它们，命令在 sqlite 上完全不可用
+ * （评审 P1）；(b) 大区间会把整段原始值搬进内存、且 store 读没有超时（评审 P2）。
+ * 分桶后两者同时消失；分桶算式的正确性由三方言探针 + 与 shanghaiDayKey 的
+ * 逐毫秒对照钉住。
+ *
  * 谓词是 `>= since AND <= until`（与 query 同款闭区间）；coverage 的期望天数按
  * `[since, until)` 半开计 —— 恰好落在 until 时刻的行只会**多**覆盖边界日，
  * 而该日不在期望集合里，不影响 missing_dates。
  */
-export function buildTimeValuesQuery(input: TableQueryInput): {
+export function buildCoveredDaysQuery(input: TableQueryInput): {
   sql: string; params: unknown[]; resolvedRange: [number, number] | null; warnings: string[]
 } {
   const { table } = input
@@ -382,9 +389,11 @@ export function buildTimeValuesQuery(input: TableQueryInput): {
     throw new TableQueryUsageError(`表 ${table.name} 没有时间列，无法做覆盖统计`)
   }
   const filter = buildTimeFilter(input)
+  const dialect = dialectFor(input.backend)
   const where = filter.clauses.length > 0 ? ` WHERE ${filter.clauses.join(' AND ')}` : ''
+  const day = dialect.dayBucketExpr(quote(tc.name), tc.kind)
   return {
-    sql: `SELECT ${quote(tc.name)} AS v FROM ${quote(table.name)}${where}`,
+    sql: `SELECT DISTINCT ${day} AS d FROM ${quote(table.name)}${where}`,
     params: filter.params,
     resolvedRange: filter.resolvedRange,
     warnings: filter.warnings,

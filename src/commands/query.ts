@@ -17,7 +17,7 @@
 // `--table` 的 SQL 构造在 `query/table-query.ts`（纯函数，单测不加载 CLI/引擎）：
 // 表名/列名只来自 `TABLES` 闭集并加双引号，外部取值只进 `?` 参数位。
 import type { SandboxSession } from '../query/sandbox.js'
-import { suggestNames, thrownToQueryExit, driftFailureFor, emitQueryFailure, missingTableCauses } from '../query/errors.js'
+import { suggestNames, thrownToQueryExit, driftFailureFor, emitQueryFailure } from '../query/errors.js'
 import {
   maskQueryRows, withoutLiterals, withoutComments, queryCallArgs, readSqlString, sqlFunctionCalls, skipSqlTrivia,
   isIdentAt, isIdentCharAt,
@@ -33,17 +33,16 @@ import {
 import type { BuiltTableQuery } from '../query/table-query.js'
 import { dialectFor } from '../query/dialect.js'
 import { mergeCustomFieldRows } from '../query/custom-field.js'
-import { openGuardedSession } from './db.js'
+import { openGuardedSession, tableUsableProblem } from './db.js'
 import { customFieldFieldNotes, queryFieldNotes } from './query-notes.js'
 import { DB_PATH_HELP } from './store-flags.js'
 import {
   ok, fail, usageFail, sanitizeControlChars, describeArgs, setPretty, syncRunCommand,
   dbTablesCommand, dbDescribeCommand, syncStatusCommand, queryTableCommand, querySqlCommand,
-  SQL_ARG_REPLACE_NOTE, storeInitCommand,
+  SQL_ARG_REPLACE_NOTE,
   storeLocationFromFlags, storeLocationOf,
 } from '../output.js'
 import type { StoreLocation } from '../output.js'
-import { catalogObjectKinds, nonBaseTables, sameObjectName } from './store-precheck.js'
 import { GLOBAL_FLAGS, GLOBAL_FLAG_NAMES, helpArgsError, REJECTED_FLAGS, STORE_FLAGS, valueFlagNames } from './spec-types.js'
 import type { CommandSpec, FlagSpec } from './spec-types.js'
 
@@ -93,7 +92,7 @@ const USAGE = `用法：qiyu query <查询方式> [参数]
   query --custom-field <字段名>
                            展开 sessions 的 payload.customFiled，按指定字段的取值
                            （code）聚合会话数，并解析字段自带的选项表得到 label
-                           （输出 code / label / sessions 三列，不含 PII）
+                           （输出 code / label / sessions 三列，均为字段值与计数，不含声明 PII 列）
 
 参数：
   --since <时间>           起始时间（仅 --table / --custom-field）：Nd / yesterday / YYYY-MM-DD / ISO 8601，按 Asia/Shanghai 解析
@@ -901,6 +900,24 @@ async function runCustomFieldQuery(session: SandboxSession, input: CustomFieldRu
   if (result.truncated) {
     warnings.push(truncationWarning(rows.length, input.limit, 'custom-field', true, input.loc))
   }
+  // 脏时间值诊断：与 --table 通道同一判据（buildDirtyTimeQuery）、同一降级策略 ——
+  // 计数失败只发 warning，不拖红已成功的聚合（2026-12-04 评审 F6：两个新命令
+  // 都继承了时间过滤却没有继承 --table 的诊断，脏值行会被静默排除）。
+  const dirtyQuery = buildDirtyTimeQuery({
+    table, backend: session.backend, since: input.since, until: input.until, tableMin, now: input.now,
+  })
+  if (dirtyQuery !== null) {
+    const n = await runDiagnosticCount(session, dirtyQuery.sql, dirtyQuery.params, input.timeoutMs)
+    if (n === null) {
+      warnings.push(`表 ${table.name} 的时间列 ${tc.name} 的脏值统计未能完成（诊断查询超时或被中断），`
+        + '本次时间过滤可能排除了不符合约定形态的值 —— 需要确认时请单独查询该列')
+    } else if (n > 0) {
+      warnings.push(`表 ${table.name} 的时间列 ${tc.name} 有 ${n} 个值不符合约定形态`
+        + '（可能来自旧版 CLI、外部工具或库损坏），本次时间过滤已把它们排除在计数之外；'
+        + '用 `' + querySqlCommand(input.loc) + '` 单独查看它们以确认成因（'
+        + SQL_ARG_REPLACE_NOTE + '）')
+    }
+  }
 
   return ok(
     { columns: ['code', 'label', 'sessions'], rows },
@@ -1074,37 +1091,14 @@ export async function queryCommand(argv: string[], deps: QueryDeps = {}): Promis
     // 已做（E 族共用，口径见 db.ts 的注释）——这里不重复探测。
     //
     // ⚠️ 本命令特有的第二条：**目标表**在库中是否存在（端到端场景 F1）。
-    // `TABLES` 声明了它、`information_schema` 里没有 = 建库不完整或表被删，是环境问题
-    // 而非拼写错误。此前它会一路走到 SQL 执行、由 Catalog Error 翻译成「表 X 不存在 +
-    // 候选：<前缀相似的另一张表>」并返回退出码 2 —— Agent 会把库损坏读成自己写错，
-    // 并照候选去查一张口径完全不同的表。口径与 `stats fields` 一致（同一条 message 形态），
-    // hint 补上「声明有而库中无」的两种成因（不得承诺 store init 一定能修）。
+    // 表在 TABLES 声明里、`information_schema` 里没有 = 建库不完整或表被删，是环境问题
+    // 而非拼写错误。判据与文案在 `tableUsableProblem`（唯一实现点，2026-12-04 起由
+    // query 与 sync coverage 共用）：此前它会一路走到 SQL 执行、由 Catalog Error
+    // 翻译成「表 X 不存在 + 候选」并返回退出码 2 —— Agent 会把库损坏读成自己写错，
+    // 并照候选去查一张口径完全不同的表。
     if (tableDef !== undefined) {
-      // ⚠️ 同名对象不是基表也算「不能查」（2026-11-15，与 store status / db describe 同口径）：
-      // `information_schema` 把 view 也算作表，一条底表已删的同名 view 会一路走到执行、
-      // 由 Catalog Error 翻译成「列 stat_date 在库中不存在」，报文把 view 定义里的底表名
-      // 说成漂移 —— Agent 会以为是自己选了坏数据，而真正要做的是换新路径重建库。
-      const kinds = await catalogObjectKinds(session)
-      const exists = kinds.some((r) => sameObjectName(String(r.table_name), tableDef.name))
-      const nonBase = nonBaseTables(kinds).some((n) => sameObjectName(tableDef.name, n))
-      if (!exists || nonBase) {
-        return fail({
-          code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
-          message: nonBase
-            ? `数据库中同名对象不是基表：${tableDef.name}（view 等，本命令未执行它）`
-            : `数据库中缺表：${tableDef.name}（本表在 CLI 的表定义中存在，库里没有）`,
-          hint: nonBase
-            // 同名 view：`store init` 不会重建它（迁移已跳过），但**换新路径重建库 + sync run**
-              // 能；这段渲染与 `sync verify` 的 not_base_table detail 同口径（占位符带替换契约）。
-            ? '本地同名对象不是基表（view 等），本命令未执行它。若本 CLI 的表已被同名 view 取代：'
-              + '先备份旧库文件，再把 --db 换成新的数据库文件路径跑 '
-              + storeInitCommand('<新路径>', opened.profileFlag, opened.backendFlag) + ' 建库、'
-              + syncRunCommand('<新路径>', opened.profileFlag, opened.backendFlag) + ' 重新拉取（把 <新路径> 整段替换成新路径，'
-              + '不要指回出问题的文件）；用 `' + dbTablesCommand(openedLoc) + '` 可确认该名字实际是什么对象'
-            : missingTableCauses(opened.dbPath, opened.profileFlag, opened.backendFlag) + '。用 `'
-              + dbTablesCommand(openedLoc) + '` 查看库中实际有数据的表',
-        })
-      }
+      const problem = await tableUsableProblem(session, tableDef, opened)
+      if (problem !== null) return problem
     }
 
     if (customFieldName !== undefined) {

@@ -338,7 +338,7 @@ qiyu query --table <表> [--since T] [--until T] [--month YYYY-MM] [--group-by <
                                      受约束查询通道（列白名单、时间列语义化、精确脱敏）
 qiyu query --custom-field <字段名> [--month YYYY-MM | --since T --until T]
                                      展开会话 payload 的自定义字段，按取值聚合会话数并解析
-                                     选项 label（输出 code / label / sessions，不含 PII）
+                                     选项 label（输出 code / label / sessions，只有字段值与计数，不含声明 PII 列）
 qiyu stats fields <报表>              指标自描述（声明 + 本地观测分布 + -1 哨兵）
 qiyu kb search --robot-id <id> [--keyword <词>] [--category-id <id>] [--page-size <n>] [--page <n>]
                                      知识库检索（实时通道；只返回标准问，响应无 total/isEnd）
@@ -400,8 +400,11 @@ qiyu query --custom-field '<问题类型字段名>' --month 2026-10
 判读要点：
 
 - `sync coverage` 覆盖不完整**不改变退出码**（覆盖不完整是查询结果、不是命令错误）——
-  按 `data.complete` 分支。`missing_dates` 里某天可能是「那天真的没有会话」，
-  用 `failed_windows`（`sync_gaps` 里与该区间相交的记录）区分是否没同步到；
+  按 `data.complete` 分支。`missing_dates` 里某天可能是「那天真的没有会话」、
+  「没同步到」，或「该日的行时间值不符合约定形态被过滤」（第三种看 `meta.warnings`
+  的脏值诊断）。`failed_windows` 是 `sync_gaps` 里与该区间相交的记录——它收录**全部**
+  相交记录，包括成功窗上的业务提示类 reason（窗口数据已提交，但可能个别行没落库或
+  只是筛选未命中，判读按 reason 分档，见「sync 命令的输出」的 gaps 图例）；
   `false` 时对同一区间重跑 `sync run` 补齐再复查。
 - `query --custom-field` 只输出 code / label / 会话数，payload 不落输出；
   label 匹配不到为 `null`（不猜）；字段与选项表的关系以真实返回为准
@@ -410,7 +413,8 @@ qiyu query --custom-field '<问题类型字段名>' --month 2026-10
   的 QIYU 前缀为唯一口径，本地用 `qiyu query --sql` 读工单 payload 做交叉核对
   （字段名以 `qiyu db describe tickets` 与真实返回为准）。
 - 时间口径：`--month` 是上海自然月；对 query 族（闭区间谓词）右端取本月最后一刻
-  （`resolved_range` 回显 `…-31T23:59:59.999+08:00`），次月 1 日 0 点的会话/日行不计入本月。
+  （时刻型列 `resolved_range` 回显 `…-31T23:59:59.999+08:00`；日期型列（iso-day）
+  两端取整为上海日零点，回显 `…-31T00:00:00+08:00`），次月 1 日 0 点的会话/日行不计入本月。
 
 ## 输出契约
 
@@ -660,10 +664,16 @@ SQLite 后端上读者不被写者挡住，本命令可以在一次写入进行�
 watermark, last_synced_at}`：给定区间（`--month` 或 `--since`+`--until`，**必须完整**），
 把区间按上海自然日展开成「期望日期」，再取该表时间列落在区间内的值按天分桶，求差得到
 `missing_dates`；`failed_windows` 是 `sync_gaps` 里与该区间**相交**的缺口
-（`{start, end, reason}`，同区间同原因去重，`end` 为 null = 未知终点按延伸到无穷保守计入）。
+（`{start, end, reason}`，同区间同原因去重，`end` 为 null = 未知终点按延伸到无穷保守计入，
+非毫秒存量行原样回显）。⚠️ `failed_windows` 收录全部相交记录：成功窗上的业务提示类
+reason（如 `row_missing_key` / `filter_matched_no_staff`）也在内——对这些 reason 窗口
+数据已提交，但丢失档（`knowledge_row_malformed` 等）的行确实没落库，判读按 `sync run`
+的 gaps 图例分档。区间内时间值不符合约定形态的行被排除、不参与分桶（`meta.warnings`
+有脏值计数），其所在自然日会被算作缺失。
 覆盖不完整**不改变退出码**：`complete` 为 `false` 时按数组补跑，命令本身仍退 0（覆盖
-不完整是查询结果，不是命令错误——与 `resolve` 的 `not_found` 同口径）。只接受同时有
-windowed 同步任务与时间列的表（其余表没有「同步来源」，回答不了覆盖了没有）；区间里
+不完整是查询结果，不是命令错误——与 `resolve` 的 `not_found` 同口径）。只接受**同时**
+有 windowed 同步任务与时间列的表：快照型任务（`knowledge_items` 等）没有窗口概念 → usage；
+有任务但没有时间列的表（`tickets` / `ticket_logs`）无法按自然日统计 → usage；区间里
 只给一端是 usage 错误（「应覆盖多少天」无定义）。`watermark` / `last_synced_at` 形态与
 `sync run` 相同（UTC `Z` 原样字符串），⚠️ 与 `range` 的 `+08:00` 形态写法不同。
 
@@ -786,7 +796,7 @@ shell rc 变量。存储定位走环境变量（`QIYU_DB_PATH` 等）时，insta
 `COUNT(DISTINCT session_id)`，并用字段自带的选项表（项内 `description` 的
 `[{"text":"CODE-LABEL"}]`）本地解析 label。输出 `data.columns = ["code","label","sessions"]`
 与 `data.rows`（code 升序、没有 code 的项单独成组排最后），`meta` 含 `field` /
-`resolved_range` / `warnings` 等（**没有** masked 系列——聚合结果不含任何 PII 列，
+`resolved_range` / `warnings` 等（**没有** masked 系列——聚合结果只有字段取值与计数，不含声明 PII 列；字段本身若是自由文本，其取值原样作为 code 输出、不经过脱敏，
 `--no-mask` 对它不适用，同用是 usage 错误；`--group-by` 同理）。
 label 匹配不到为 `null`（不猜、不回退成整串）；时间过滤走会话开始时间、与 `--table`
 同一套解析（支持 `--month`）；字段名大小写敏感，0 行时 `warnings` 会点名这一点。

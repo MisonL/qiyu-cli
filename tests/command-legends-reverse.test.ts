@@ -275,16 +275,23 @@ describe.each([
   ['sync tasks', async (): Promise<void> => { await ok(() => syncCommand(['tasks'])) }],
   ['sync status', async (): Promise<void> => { await fresh(); await ok(() => syncCommand(['status', '--db', dbPath()])) }],
   // coverage 的 failed_windows[] 需要一条真实缺口元素才被反向检查（元素键 start/end/reason）。
+  // ⚠️ 缺口的区间必须在被统计的月份**之内**（2026-12-04 评审 F21）：区间外的缺口会被
+  // failedWindowsInRange 排除，failed_windows 恒为 []，元素键根本不会出现 ——
+  // 那时删掉 coverageFieldNotes 的 failed_windows 释义守卫仍然全绿。
   ['sync coverage', async (): Promise<void> => {
     await fresh()
     const s = await createDuckDbStore(
       { backend: 'duckdb', path: dbPath(), readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
     await s.transaction(async (tx) => {
       const st = await import('../src/sync/state.js')
-      await st.recordGap(tx, 'sessions.export', '1000', '2000', 'fetch_failed', '网络抖动', { now: () => 0 })
+      await st.recordGap(tx, 'sessions.export',
+        String(Date.parse('2026-10-05T00:00:00+08:00')), String(Date.parse('2026-10-06T00:00:00+08:00')),
+        'fetch_failed', '网络抖动', { now: () => 0 })
     })
     await s.close()
     await ok(() => syncCommand(['coverage', '--table', 'sessions', '--month', '2026-10', '--db', dbPath()]))
+    const d = JSON.parse(out).data as Record<string, unknown>
+    expect((d['failed_windows'] as unknown[]).length, '夹具必须产出非空 failed_windows，否则元素键守卫落空').toBeGreaterThan(0)
   }],
   // custom-field 的 rows[] 需要一条真有 customFiled 的会话（元素键才被检查）。
   ['query --custom-field', async (): Promise<void> => {

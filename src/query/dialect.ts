@@ -50,16 +50,28 @@ export interface QueryDialect {
   /** 下界查询（只给 --until 时解析缺省下界）：`{mn}` 单行。 */
   minSql(table: string, col: string, kind: TimeColumnKind, where: string): string
   /**
+   * 上海自然日索引（自 1970-01-01 起的天数，整数）：`sync coverage` 的**唯一**分桶口径。
+   * Shanghai 是固定 UTC+8（无夏令时），纯算术与 `shanghaiDayKey`（Intl）逐毫秒一致：
+   *   day = FLOOR((epoch_ms(value) + 8h) / 24h)
+   * 脏值/形态不合格 → NULL（调用方用 shapePredicates 排除）。返回的整除用 `/ … .0`
+   * 强制浮点再 FLOOR —— 三种后端的整数除法语义不同（PG 截断、SQLite 截断、DuckDB 浮点）。
+   */
+  dayBucketExpr(col: string, kind: TimeColumnKind): string
+  /**
    * `query --custom-field` 的聚合 SELECT（唯一实现点，spec D3）：
    *   · 展开 `sessions.payload.customFiled` 数组（仅当它是数组），只保留 `name` 精确
    *     等于参数位的项；
    *   · **按 code 单行聚合**：`sessions` = COUNT(DISTINCT session_id)（同一会话同 code
-   *     只计一次），description 取 MIN 原文（label 由调用方从这份原文解析）；
-   *   · `code`/`description`/`name` 三处都做「元素本身是合法 JSON」守卫 ——
+   *     只计一次），`descriptions` 是该 code 下全部 description 原文的 JSON 数组
+   *     （字符串数组；label 由调用方从各份原文解析后取字典序最小的非 null ——
+   *     取单份 MIN 会把「最小那份解析不出 label」的 code 误报成 null，
+   *     2026-12-04 评审实测）；
+   *   · `code`/`descriptions`/`name` 三处都做「元素本身是合法 JSON」守卫 ——
    *     SQLite 实测（3.54.1）：`json_each` 的元素若是 JSON 标量，`value` 列是**裸文本**
    *     （`abc` 不是合法 JSON），对它的 json_extract 会抛 malformed JSON 而不是 NULL
    *     （2026-12-04 探针）；malformed payload 行则会让整条查询失败（DuckDB 同实测）——
-   *     一条脏行不该炸掉整月统计。
+   *     一条脏行不该炸掉整月统计。SQLite 另有 `j.type = 'object'` 元素形态守卫
+   *     （字符串元素 `"{\"name\":…}"` 在 DuckDB/PG 不命中，SQLite 只靠 json_valid 会命中）。
    *   · `extraClauses` 是时间谓词（来自 `buildTimeFilter`，与 --table 主查询同一份实现），
    *     拼在字段名谓词之后；参数顺序 = [字段名, ...时间参数]。
    * 返回的 SQL 用 `?` 占位（PG 由 translatePlaceholders 转 `$n`）。
@@ -116,20 +128,27 @@ const DUCKDB: QueryDialect = {
       : `arg_min(${col}, ${duckdbRepr(col, kind)})`
     return `SELECT ${mn} AS mn FROM ${table}${where}`
   },
+  dayBucketExpr(col, kind) {
+    const key = duckdbRepr(col, kind)
+    const ms = kind === 'epoch-ms' ? key : `epoch_ms(${key})`
+    return `CAST(FLOOR(((${ms}) + 28800000) / 86400000.0) AS BIGINT)`
+  },
   customFieldAggSql(extra) {
-    // 元素守卫三件套 + 展开守卫（见接口注释；2026-12-04 实测定型）。
-    // ⚠️ 按 code 单行聚合（GROUP BY 1）+ description 取 MIN：若按 (code, 原文) 分组再在
-    // JS 合并，同一会话里同 code 出现两条**不同 description 原文**时会被两个分组各计一次，
-    // 合并后 sessions 变成 2 —— 与「COUNT(DISTINCT session_id) 同会话只计一次」的图例
-    // 承诺相反（CodeRabbit 2026-12-04 major）。MIN 对 VARCHAR 合法，确定性也由它保证。
+    // 元素守卫三件套 + 展开守卫（见接口注释；2026-12-04 实测/评审定型）。
+    // ⚠️ 按 code 单行聚合（GROUP BY 1）：若按 (code, 原文) 分组再在 JS 合并，同一会话里
+    // 同 code 出现两条**不同 description 原文**时会被两个分组各计一次，合并后 sessions
+    // 变成 2 —— 与「COUNT(DISTINCT session_id) 同会话只计一次」的图例承诺相反
+    // （CodeRabbit 2026-12-04 major）。descriptions 用 LIST 聚合（跳过 NULL）：
+    // 单取 MIN 原文会把「字典序最小那份解析不出 label」的 code 误报成 null（评审 F17）。
     const itemName = `CASE WHEN json_valid(j.value) THEN json_extract_string(j.value, '$.name') END`
     const code = `CASE WHEN json_valid(j.value) THEN json_extract_string(j.value, '$.value') END`
-    const desc = `MIN(CASE WHEN json_valid(j.value) THEN CAST(json_extract(j.value, '$.description') AS VARCHAR) END)`
+    const descs = 'TO_JSON(LIST(DISTINCT CASE WHEN json_valid(j.value) '
+      + "THEN CAST(json_extract(j.value, '$.description') AS VARCHAR) END))"
     const expand = 'json_each(CASE WHEN json_valid(s."payload") THEN CASE '
       + `WHEN json_type(json_extract(s."payload", '$.customFiled')) = 'ARRAY' `
       + `THEN json_extract(s."payload", '$.customFiled') END END)`
     const where = [itemName + ' = ?', ...extra].join(' AND ')
-    return `SELECT ${code} AS code, ${desc} AS description, COUNT(DISTINCT s."session_id") AS sessions `
+    return `SELECT ${code} AS code, ${descs} AS descriptions, COUNT(DISTINCT s."session_id") AS sessions `
       + `FROM "sessions" AS s, ${expand} AS j WHERE ${where} `
       + 'GROUP BY 1 ORDER BY code'
   },
@@ -181,6 +200,10 @@ const SQLITE: QueryDialect = {
     return `WITH qiyu_rows AS (SELECT ${col} AS qiyu_col FROM ${table}${where}) `
       + 'SELECT (SELECT qiyu_col FROM qiyu_rows ORDER BY qiyu_julianday(qiyu_col) ASC LIMIT 1) AS mn'
   },
+  dayBucketExpr(col, kind) {
+    const key = kind === 'epoch-ms' ? `qiyu_try_int(${col})` : `qiyu_julianday(${col})`
+    return `CAST(FLOOR(((${key}) + 28800000) / 86400000.0) AS INTEGER)`
+  },
   customFieldAggSql(extra) {
     // 两参数 json_each(payload, path)（SQLite ≥3.38）：路径在函数内部取，**不要**把
     // json_extract(payload) 作为参数 —— 实测（3.54.1）FROM 子句里的表函数实参不保证
@@ -190,17 +213,24 @@ const SQLITE: QueryDialect = {
     // 当成元素参与匹配（DuckDB/PG 的展开守卫会挡住，SQLite 不挡就三后端不一致；
     // CodeRabbit 2026-12-04 minor，2026-12-04 探针确认）。CASE 在 json_type 实参里
     // 只回传 NULL（malformed 时）而不会触发 json_extract，实测不抛。
+    // ⚠️ 元素形态守卫 `j.type = 'object'`（评审 F16）：json_valid 对**字符串元素**
+    // （`customFiled:["{\"name\":…}"]`）为真，json_extract 会把它的内容当对象解析 ——
+    // DuckDB/PG 的 JSON 函数对字符串中标量值不命中，SQLite 只靠 json_valid 会命中。
+    // json_each 的 type 列：对象元素为 'object'，字符串元素为 'text'（3.54.1 实测）。
     // 元素守卫三件套同 DuckDB：JSON 标量元素的 value 是裸文本，json_extract 会抛。
     const guardedPayload = 'CASE WHEN json_valid(s."payload") THEN s."payload" END'
     const itemName = `CASE WHEN json_valid(j.value) THEN json_extract(j.value, '$.name') END`
     const code = `CASE WHEN json_valid(j.value) THEN json_extract(j.value, '$.value') END`
-    const desc = `MIN(CASE WHEN json_valid(j.value) THEN json_extract(j.value, '$.description') END)`
+    // json_group_array 把 NULL 也编进数组（JS 侧解析时跳过）；DISTINCT 保证同原文只出现一次。
+    const descs = 'json_group_array(DISTINCT CASE WHEN json_valid(j.value) '
+      + "THEN json_extract(j.value, '$.description') END)"
     const expand = `json_each(${guardedPayload}, '$.customFiled')`
     const where = [
       `json_type(${guardedPayload}, '$.customFiled') = 'array'`,
+      `j.type = 'object'`,
       itemName + ' = ?', ...extra,
     ].join(' AND ')
-    return `SELECT ${code} AS code, ${desc} AS description, COUNT(DISTINCT s."session_id") AS sessions `
+    return `SELECT ${code} AS code, ${descs} AS descriptions, COUNT(DISTINCT s."session_id") AS sessions `
       + `FROM "sessions" AS s, ${expand} AS j WHERE ${where} `
       + 'GROUP BY 1 ORDER BY code'
   },
@@ -271,6 +301,14 @@ const POSTGRES: QueryDialect = {
     return `WITH qiyu_rows AS (SELECT ${col} AS qiyu_col, ${k} AS qiyu_key FROM ${table}${where}) `
       + 'SELECT (SELECT qiyu_col FROM qiyu_rows WHERE qiyu_key IS NOT NULL ORDER BY qiyu_key ASC LIMIT 1) AS mn'
   },
+  dayBucketExpr(col, kind) {
+    // iso 形态的 timeKey 是 timestamptz：先用 EXTRACT(EPOCH …) 换成秒再 *1000 到毫秒
+    // （EXTRACT 返回 numeric，小数秒无损；`* 1000` 后再走与另两个后端相同的算式）。
+    const key = kind === 'epoch-ms'
+      ? pgBigIntKey(col)
+      : `(EXTRACT(EPOCH FROM (CASE WHEN ${pgValid(col, 'timestamptz')} THEN ${col}::timestamptz END)) * 1000)`
+    return `CAST(FLOOR(((${key}) + 28800000) / 86400000.0) AS BIGINT)`
+  },
   customFieldAggSql(extra) {
     // PG 没有 TRY_CAST：用 pg_input_is_valid 守 payload 的 jsonb 转换（PG16，与既有
     // 时间谓词同款），jsonb_typeof 守数组形态，jsonb_array_elements 只在两层守卫都
@@ -280,14 +318,15 @@ const POSTGRES: QueryDialect = {
     const valid = `pg_catalog.pg_input_is_valid(j::text, 'jsonb')`
     const itemName = `CASE WHEN ${valid} THEN j->>'name' END`
     const code = `CASE WHEN ${valid} THEN j->>'value' END`
-    // 同 DuckDB：按 code 单行聚合，description 取 MIN（同 code 多原文时不重复计会话）。
-    const desc = `MIN(CASE WHEN ${valid} THEN (j->'description')::text END)`
+    // 同 DuckDB：按 code 单行聚合；descriptions 用 jsonb_agg（跳过 NULL）
+    // 保留全部原文，label 由 JS 侧取「字典序最小的非 null」（评审 F17）。
+    const descs = `pg_catalog.jsonb_agg(DISTINCT CASE WHEN ${valid} THEN (j->'description')::text END)`
     const expand = 'pg_catalog.jsonb_array_elements(CASE '
       + `WHEN pg_catalog.pg_input_is_valid(s."payload"::text, 'jsonb') THEN CASE `
       + `WHEN pg_catalog.jsonb_typeof((s."payload"::jsonb)->'customFiled') = 'array' `
       + `THEN (s."payload"::jsonb)->'customFiled' END END)`
     const where = [itemName + ' = ?', ...extra].join(' AND ')
-    return `SELECT ${code} AS code, ${desc} AS description, COUNT(DISTINCT s."session_id") AS sessions `
+    return `SELECT ${code} AS code, ${descs} AS descriptions, COUNT(DISTINCT s."session_id") AS sessions `
       + `FROM "sessions" AS s, ${expand} AS j WHERE ${where} `
       + 'GROUP BY 1 ORDER BY code'
   },

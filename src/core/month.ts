@@ -76,6 +76,14 @@ export function resolveMonthFlags(
     throw new Error('--month 与 --since/--until 互斥：按月给区间，或显式给两端，不要混用')
   }
   const r = parseMonth(flags.month)
+  // 开区间右端是「次月 1 日」：9999-12 的次月落在可表示范围之外（+010000-…），
+  // 下游 parseTimeArg 的 ISO 正则只收 4 位年 —— 不在这里拒绝，用户会收到一条
+  // 点名自己从未给过的 `--until 无法解析：+010000-01-01T00:00:00+08:00`
+  //（2026-12-04 评审 F19：报错必须点名真正的来源）。
+  if (rightEnd === 'open' && r.end > 8.64e15) {
+    throw new Error(`--month ${flags.month} 的上界超出可表示范围：开区间右端需要次月 1 日`
+      + '（年份上限 9999）；请改用 --since/--until 显式给区间')
+  }
   return {
     since: format(r.start),
     until: format(rightEnd === 'closed' ? r.end - 1 : r.end),

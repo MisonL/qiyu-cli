@@ -35,7 +35,7 @@ import { msToShanghaiIso, MAX_SHANGHAI_SAFE_MS } from '../core/time.js'
 import {
   ok, fail, usageFail, failFromTagged, sanitizeControlChars, describeArgs, setPretty,
   dbTablesCommand, querySqlCommand, SQL_ARG_REPLACE_NOTE, metadataTimeoutHint,
-  storeLocationFromFlags, storeLocationOf,
+  storeInitCommand, syncRunCommand, storeLocationFromFlags, storeLocationOf,
 } from '../output.js'
 import type { StoreLocation } from '../output.js'
 import { DB_PATH_HELP, parseStoreFlags } from './store-flags.js'
@@ -174,8 +174,7 @@ function dirtyTimeWarning(
  * 文案与 hint 任何一处漂移都会让 Agent 在不同命令上得到互相矛盾的解释。
  * 此前 query/stats 各自内联了一份拷贝，已合并到此处（架构审查 Important #2）。
  */
-export async function openGuardedSession(
-  flags: StoreFlags,
+export async function openGuardedSession(  flags: StoreFlags,
   purpose: ReadPathPurpose,
   probeTimeoutHint?: (loc: StoreLocation) => string,
 ): Promise<{ session: SandboxSession; dbPath: string; profileFlag?: string; backendFlag?: string } | { exit: number }> {
@@ -249,6 +248,42 @@ export async function openGuardedSession(
     ...(profileFlag !== undefined ? { profileFlag } : {}),
     ...(backendFlag !== undefined ? { backendFlag } : {}),
   }
+}
+
+/**
+ * 「目标表可查询」的预检（`query --table/--custom-field` 与 `sync coverage` 共用，
+ * 2026-12-04 评审 F20 起从 query.ts 收编 —— 两个命令各写一份会漂出不同说法）：
+ * 表在库中不存在 → store_not_initialized（环境问题，不是拼写错误）；同名对象不是
+ * 基表（view 等）→ 同样拒绝并给重建动作。返回退出码；null = 通过。
+ * 调用方必须先经 `openGuardedSession`（schema_version 探测已在那里做过）。
+ */
+export async function tableUsableProblem(
+  session: SandboxSession,
+  tableDef: TableDef,
+  opened: { dbPath: string; profileFlag?: string; backendFlag?: string },
+): Promise<number | null> {
+  // 判据与文案从 query.ts 原样收编（口径与 `stats fields` 一致，同一条 message 形态）。
+  const loc = storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag)
+  const kinds = await catalogObjectKinds(session)
+  const exists = kinds.some((r) => sameObjectName(String(r.table_name), tableDef.name))
+  const nonBase = nonBaseTables(kinds).some((n) => sameObjectName(tableDef.name, n))
+  if (exists && !nonBase) return null
+  return fail({
+    code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
+    message: nonBase
+      ? `数据库中同名对象不是基表：${tableDef.name}（view 等，本命令未执行它）`
+      : `数据库中缺表：${tableDef.name}（本表在 CLI 的表定义中存在，库里没有）`,
+    hint: nonBase
+      // 同名 view：`store init` 不会重建它（迁移已跳过），但**换新路径重建库 + sync run**
+        // 能；这段渲染与 `sync verify` 的 not_base_table detail 同口径（占位符带替换契约）。
+      ? '本地同名对象不是基表（view 等），本命令未执行它。若本 CLI 的表已被同名 view 取代：'
+        + '先备份旧库文件，再把 --db 换成新的数据库文件路径跑 '
+        + storeInitCommand('<新路径>', opened.profileFlag, opened.backendFlag) + ' 建库、'
+        + syncRunCommand('<新路径>', opened.profileFlag, opened.backendFlag) + ' 重新拉取（把 <新路径> 整段替换成新路径，'
+        + '不要指回出问题的文件）；用 `' + dbTablesCommand(loc) + '` 可确认该名字实际是什么对象'
+      : missingTableCauses(opened.dbPath, opened.profileFlag, opened.backendFlag) + '。用 `'
+        + dbTablesCommand(loc) + '` 查看库中实际有数据的表',
+  })
 }
 
 async function dbTables(argv: string[]): Promise<number> {

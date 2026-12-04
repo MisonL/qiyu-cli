@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import { queryCommand } from '../../src/commands/query.js'
 import { storeCommand } from '../../src/commands/store.js'
 import { createDuckDbStore } from '../../src/store/duckdb.js'
-import { labelFromDescription, mergeCustomFieldRows } from '../../src/query/custom-field.js'
+import { labelFromDescription, labelFromDescriptions, mergeCustomFieldRows } from '../../src/query/custom-field.js'
 import type { Store } from '../../src/store/types.js'
 
 vi.setConfig({ testTimeout: 30_000 })
@@ -67,22 +67,36 @@ describe('labelFromDescription', () => {
   })
 })
 
+describe('labelFromDescriptions（多份 description 原文 → 单一 label）', () => {
+  it('逐份解析、取字典序最小的非 null —— 字典序最小的那份解析不出时不得折成 null', () => {
+    const raw = JSON.stringify(['[]', JSON.stringify([{ text: 'C2-beta' }])])
+    expect(labelFromDescriptions('C2', raw)).toBe('beta')
+    // 无匹配的排在前面也不影响
+    expect(labelFromDescriptions('C2', JSON.stringify([JSON.stringify([{ text: 'X-x' }]), JSON.stringify([{ text: 'C2-alpha' }])]))).toBe('alpha')
+    // 已解析形态与单份原文（防御）都接受
+    expect(labelFromDescriptions('C1', [JSON.stringify([{ text: 'C1-a' }])])).toBe('a')
+    expect(labelFromDescriptions('C1', JSON.stringify([{ text: 'C1-a' }]))).toBe('a')
+    expect(labelFromDescriptions('C1', JSON.stringify([]))).toBeNull()
+    expect(labelFromDescriptions(null, JSON.stringify(['[]']))).toBeNull()
+  })
+})
+
 describe('mergeCustomFieldRows', () => {
-  it('同 code 多行（description 分组不同）合并计数，label 取字典序最小的非 null', () => {
+  it('同 code 多行（防御漂移）→ sessions 取最大（每行已是 code 级 COUNT(DISTINCT)，相加会重复计）', () => {
     const rows = mergeCustomFieldRows([
-      { code: 'C1', description: JSON.stringify([{ text: 'C1-zeta' }]), sessions: '2' },
-      { code: 'C1', description: JSON.stringify([{ text: 'C1-alpha' }]), sessions: 3 },
-      { code: 'C1', description: JSON.stringify([{ text: 'X-其他' }]), sessions: 1 },
+      { code: 'C1', descriptions: JSON.stringify([JSON.stringify([{ text: 'C1-zeta' }])]), sessions: '2' },
+      { code: 'C1', descriptions: JSON.stringify([JSON.stringify([{ text: 'C1-alpha' }])]), sessions: 3 },
+      { code: 'C1', descriptions: JSON.stringify(['[]']), sessions: 1 },
     ])
-    expect(rows).toEqual([{ code: 'C1', label: 'alpha', sessions: 6 }])
+    expect(rows).toEqual([{ code: 'C1', label: 'alpha', sessions: 3 }])
   })
 
   it('code 升序、null 排最后；非有限会话数按 0', () => {
     const rows = mergeCustomFieldRows([
-      { code: null, description: null, sessions: 1 },
-      { code: 'B', description: null, sessions: '2' },
-      { code: 'A', description: null, sessions: 1 },
-      { code: 'C', description: null, sessions: 'x' },
+      { code: null, descriptions: null, sessions: 1 },
+      { code: 'B', descriptions: null, sessions: '2' },
+      { code: 'A', descriptions: null, sessions: 1 },
+      { code: 'C', descriptions: null, sessions: 'x' },
     ])
     expect(rows.map((r) => r.code)).toEqual(['A', 'B', 'C', null])
     expect(rows[2]?.sessions).toBe(0)
@@ -131,6 +145,17 @@ async function seedDuck(): Promise<void> {
       sessionRow('s10', OCT1 + 8000, { customFiled: { entry: { name: 'category', value: 'C9', description: [{ text: 'C9-x' }] } } }),
       // 字段名含引号与 `--`：参数化绑定应按字面匹配
       sessionRow('s11', OCT1 + 9000, { customFiled: [{ name: "weird'mark --", value: 'W1', description: [{ text: 'W1-w' }] }] }),
+      // 同 code 的两个选中项、description 原文一份为空一份可解析：label 必须取可解析那份
+      sessionRow('s12', OCT1 + 10000, { customFiled: [
+        { name: 'category', value: 'C3', description: [] },
+        { name: 'category', value: 'C3', description: [{ text: 'C3-gamma' }] },
+      ] }),
+      // JSON 字符串元素（内容像个对象）：三后端都应忽略（评审 F16）
+      sessionRow('s13', OCT1 + 11000, { customFiled: [
+        JSON.stringify({ name: 'category', value: 'C8', description: [{ text: 'C8-x' }] }),
+      ] }),
+      // 时间值脏（无 customFiled，不影响计数）：时间过滤排除它，并触发脏值诊断 warning（F6）
+      { ...sessionRow('s14', 0, { id: 's14' }), startTime: 'not-a-date' },
     ])
   } finally {
     await s.close()
@@ -152,10 +177,12 @@ describe('query --custom-field（DuckDB 端到端）', () => {
     expect(data()['rows']).toEqual([
       { code: 'C1', label: 'alpha', sessions: 4 },
       { code: 'C2', label: null, sessions: 1 },
+      { code: 'C3', label: 'gamma', sessions: 1 },   // F17：label 取可解析那份，不取字典序最小的空原文
+      // C8（JSON 字符串元素）不出现：F16 的三后端一致忽略
       { code: null, label: null, sessions: 1 },
     ])
     expect(meta()['field']).toBe('category')
-    expect(meta()['rows']).toBe(3)
+    expect(meta()['rows']).toBe(4)
     expect(meta()['truncated']).toBe(false)
     // query 族的闭区间右端：本月最后一刻（次月 1 日 0 点的会话不计入）
     expect(meta()['resolved_range']).toEqual(['2026-10-01T00:00:00+08:00', '2026-10-31T23:59:59.999+08:00'])
@@ -207,6 +234,17 @@ describe('query --custom-field（DuckDB 端到端）', () => {
     expect(data()['rows']).toEqual([])
   })
 
+  it('时间列有脏值时发诊断 warning（与 --table 同判据、同降级策略；评审 F6）', async () => {
+    await seedDuck()
+    expect(await q('--custom-field', 'category', '--month', '2026-10')).toBe(0)
+    const w = (meta()['warnings'] as string[]).join(String.fromCharCode(10))
+    expect(w).toContain('不符合约定形态')
+    // 无时间过滤时不发该警告（脏值行照常返回，没有被丢弃）
+    out = ''
+    expect(await q('--custom-field', 'category')).toBe(0)
+    expect((meta()['warnings'] as string[]).join(String.fromCharCode(10))).not.toContain('不符合约定形态')
+  })
+
   it('截断警告只建议本模式接受的收窄参数（不提 --group-by —— 用了即 usage）', async () => {
     await seedDuck()
     expect(await q('--custom-field', 'category', '--limit', '1')).toBe(0)
@@ -239,6 +277,8 @@ describe.skipIf(!NODE_OK)('query --custom-field（SQLite 端到端）', () => {
     ins.run('s4', '{not json', String(OCT1 + 3000), 'human')
     // 对象形态：两参数 json_each 会展开对象的值 —— WHERE 的数组守卫必须挡住它
     ins.run('s5', JSON.stringify({ customFiled: { entry: { name: 'category', value: 'C9', description: [{ text: 'C9-x' }] } } }), String(OCT1 + 4000), 'human')
+    // JSON 字符串元素：json_valid 为真、内容像对象 —— WHERE 的 j.type='object' 守卫挡住它（评审 F16）
+    ins.run('s6', JSON.stringify({ customFiled: [JSON.stringify({ name: 'category', value: 'C7', description: [{ text: 'C7-x' }] })] }), String(OCT1 + 5000), 'human')
     db.close()
     out = ''
     expect(await queryCommand(['--custom-field', 'category', '--month', '2026-10',
@@ -247,6 +287,7 @@ describe.skipIf(!NODE_OK)('query --custom-field（SQLite 端到端）', () => {
     expect(data()['rows']).toEqual([
       { code: 'C1', label: 'alpha', sessions: 2 },
       { code: 'C2', label: null, sessions: 1 },
+      // C7（JSON 字符串元素）不出现：与 DuckDB/PG 一致
     ])
   })
 })
