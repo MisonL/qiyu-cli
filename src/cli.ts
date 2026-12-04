@@ -110,7 +110,7 @@ const USAGE = `用法：qiyu <子命令> [参数]
   store status [--db <path>] [--profile <name>] [--backend <name>]
                            查看数据库状态与各表行数
   sync tasks               列出全部同步任务与不支持的实时快照数据集
-  sync run [任务...]        同步数据进本地库（--full / --since / --until / --quiet）
+  sync run [任务...]        同步数据进本地库（--full / --since / --until / --month / --quiet）
   sync status [任务...]     水位、区间状态、缺口与锁（只读；缺省全部任务）
   sync verify [任务...]     核对本地与远端一致性（快照三方核对；drift 非空退出码 1）
   sync install --schedule CRON [--yes]

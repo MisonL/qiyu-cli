@@ -631,7 +631,7 @@ export const SYNC_RUN_USAGE = `用法：qiyu sync run [任务...] [参数]
 
   qiyu sync run                 增量同步全部任务（缺省 = 注册表全部）
   qiyu sync run <任务...>       只跑指定任务
-  --full                        全区间重刷（与 --since/--until 互斥）
+  --full                        全区间重刷（与 --since/--until/--month 互斥）
   --since T --until T           指定区间；T 支持 Nd / yesterday / YYYY-MM-DD / ISO 8601
                                 （相对时间与日期按 Asia/Shanghai 解析；区间按半开
                                 [--since, --until) 计，--until YYYY-MM-DD 不含当天；
@@ -639,6 +639,8 @@ export const SYNC_RUN_USAGE = `用法：qiyu sync run [任务...] [参数]
                                 只给 --until 不给 --since 时起点是「最早」——报表这类没声明
                                 接口下界的任务会从 1970 按天切出上万窗（等同 --full 的量级），
                                 只补某一段请成对给 --since）
+  --month YYYY-MM               上海自然月的等价写法（左闭右开 [本月 1 日, 次月 1 日)）；
+                                与 --since/--until 及 --full 互斥
   --quiet                       关闭 stderr 进度
   --db / --profile / --backend  存储定位（store 命令同族）
 

@@ -161,12 +161,13 @@ const USAGE = `用法：qiyu sync <子命令> [参数]
 子命令：
   sync tasks               列出全部同步任务与不支持的实时快照数据集
                            （每条含 sensitive_columns：该表标注 sensitive 的 PII 列清单）
-  sync run [任务...]        同步数据进本地库（--full / --since / --until / --quiet）
+  sync run [任务...]        同步数据进本地库（--full / --since / --until / --month / --quiet）
   sync status [任务...]     水位、区间状态（resolved_range）、缺口（gaps）、锁（只读；缺省全部任务）
   sync coverage --table <表> (--month YYYY-MM | --since <起点> --until <终点>)
                            本地覆盖自检（只读、零外呼）：期望的 Shanghai 自然日 vs 库内时间列
                            实际覆盖，报告缺失日期（missing_dates）与失败窗口（failed_windows）。
-                           覆盖不完整不改变退出码，用 data.complete 表达；只接受有同步任务的表
+                           覆盖不完整不改变退出码，用 data.complete 表达；只接受同时有 windowed
+                           同步任务与时间列的表
   sync verify [任务...]     核对本地与远端一致性（快照三方核对；drift 非空退出码 1）
                            快照任务给 expected_from_api（上游行数）；windowed 任务不做上游
                            全量重拉、该字段恒为 null，只以本地行数与 sync_state 成功状态核对
