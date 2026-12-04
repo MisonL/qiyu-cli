@@ -220,10 +220,68 @@ export function analyzeStatement(sql: string): StatementAnalysis {
   return { keyword, explainAnalyze }
 }
 
-/** 去掉单个结尾分号（LIMIT 包裹前；注释后再出现分号由 analyzeStatement 已拒）。 */
+/**
+ * 剥掉最后一条语句之后的结尾分号（LIMIT 包裹前）。
+ *
+ * ⚠️ 不能只看末尾字符：`SELECT 1; -- note` / `SELECT 1; 块注释` / `SELECT 1;;` 都是
+ * analyzeStatement 放行的合法单语句（分号后只有空白/注释/分号），但包装成
+ * `SELECT * FROM (<sql>) …` 后分号在子查询里是非法的（2026-12-04 独立复核实测）。
+ * 这里按词法正向扫描记录最后一个有效记号（字符串/标识符/数字/标点）的结束位置，
+ * 结尾的分号与仅跟其后的空白/注释都不算有效记号；字符串/美元引用体内的 `;` 不会误剥。
+ */
 function stripTrailingSemicolon(sql: string): string {
-  const t = sql.trimEnd()
-  return t.endsWith(';') ? t.slice(0, -1) : t
+  let last = 0
+  let i = 0
+  const len = sql.length
+  while (i < len) {
+    const ch = sql[i]!
+    if (/\s/.test(ch)) { i++; continue }
+    if (ch === '-' && sql[i + 1] === '-') {
+      const m = /[\r\n]/.exec(sql.slice(i))
+      i = m === null ? len : i + m.index + 1
+      continue
+    }
+    if (ch === '/' && sql[i + 1] === '*') {
+      let depth = 0
+      let j = i
+      while (j < len) {
+        if (sql[j] === '/' && sql[j + 1] === '*') { depth++; j += 2; continue }
+        if (sql[j] === '*' && sql[j + 1] === '/') { depth--; j += 2; if (depth === 0) break; continue }
+        j++
+      }
+      i = j
+      continue
+    }
+    if (ch === "'" || ch === '"' || ((ch === 'E' || ch === 'e') && sql[i + 1] === "'")) {
+      if (ch !== "'" && ch !== '"') i++
+      const quote = sql[i]!
+      i++
+      while (i < len) {
+        if (sql[i] === '\\' && quote === "'") { i += 2; continue }
+        if (sql[i] === quote) {
+          if (sql[i + 1] === quote) { i += 2; continue }
+          i++; break
+        }
+        i++
+      }
+      last = i
+      continue
+    }
+    if (ch === '$') {
+      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i))
+      if (m !== null) {
+        const tag = m[0]
+        const close = sql.indexOf(tag, i + tag.length)
+        i = close === -1 ? len : close + tag.length
+        last = i
+        continue
+      }
+    }
+    if (ch === ';') { i++; continue }
+    last = i + 1
+    i++
+  }
+  return sql.slice(0, last)
 }
 
 /** JSON 安全值（与 store/postgres.ts 同一规则）。 */

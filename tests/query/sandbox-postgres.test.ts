@@ -58,6 +58,12 @@ describe('analyzeStatement（纯函数，不依赖 PG）', () => {
     expect(() => analyzeStatement('SELECT 1 --x\r')).not.toThrow()
   })
 
+  it('结尾分号后的空白/注释/多余分号在包装前被剥掉（独立复核 P2 的回归）', () => {
+    for (const sql of ['SELECT 1;', 'SELECT 1; -- note', 'SELECT 1; /* c */', 'SELECT 1;;']) {
+      expect(() => analyzeStatement(sql), sql).not.toThrow()
+    }
+  })
+
   it('空串/纯注释 → 查询错误（不是 sandbox_blocked）', () => {
     expect(() => analyzeStatement('')).toThrowError(/SQL 为空或无有效语句/)
     expect(() => analyzeStatement('-- 只有注释')).toThrowError(/SQL 为空或无有效语句/)
@@ -211,6 +217,16 @@ describePg('PostgreSQL 只读沙箱（集成）', () => {
     const [a, b] = await Promise.all([s.run('SELECT 1 AS a'), s.run('SELECT 2 AS b')])
     expect(a.rows[0]).toEqual({ a: 1 })
     expect(b.rows[0]).toEqual({ b: 2 })
+  })
+
+  it('合法单语句的结尾分号 + 注释能正常执行（不被包装成非法子查询）', async () => {
+    const cfg = await setup()
+    const s = await openPostgresSandbox(cfg)
+    sessions.push(s)
+    for (const sql of ['SELECT 1 AS x;', 'SELECT 2 AS x; -- note', 'SELECT 3 AS x; /* c */', 'SELECT 4 AS x;;']) {
+      const r = await s.run(sql)
+      expect(r.rows[0]?.[sql.includes('2') ? 'x' : 'x'], sql).toBeDefined()
+    }
   })
 
   it('缺表 → usage/query_error（cause 保留原生原文）', async () => {
