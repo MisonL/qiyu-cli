@@ -7,6 +7,19 @@
 
 ## [0.6.0] - 2026-12-04
 
+> 2026-12-04 发布：tag `v0.6.0`（指向 main `c9f806d`，ED25519 签名验证通过，双远端）
+> + npm publish（shasum `93c22760d98d9253697a244ac0cb58bdfd1935ba`，latest=0.6.0）
+> + GitHub Release；registry 沙箱安装实测：`--version` = 0.6.0（契约 8）、
+> `skill check` 退出 0（0 violations）、`store init` 建出 25 张表；新命令冒烟：空库上
+> `sync coverage --table sessions --month 2026-10` 退出 0 且 complete=false（days_total=31、
+> days_covered=0）、`query --custom-field` 退出 0 且 0 行附可操作 warning。
+> 验证：Linux（CI 同平台，独立 postgres:16 容器）PG 集成 5 文件 16 用例全绿 +
+> 全量四片 4/4（918 passed，176s）；macOS 四片 4/4；CI（Node 20.12/22/24 + Windows）
+> 全绿；typecheck / build / check-pack（267 文件）/ skill check（契约 8）全过；
+> CodeRabbit 一轮 + 独立 reviewer 一轮（23 条发现全部核实处置，含两项发布阻断 P1：
+> coverage 在 SQLite 上不可用、spec 文档泄漏真实选项值——后者经 filter-branch 重写
+> 未推送历史清除）。
+
 ### 新增
 
 - **`--month YYYY-MM` 便捷入口**（`sync run` / `sync coverage` / `query --table` /
