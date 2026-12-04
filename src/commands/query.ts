@@ -23,6 +23,7 @@ import {
   isIdentAt, isIdentCharAt,
 } from '../query/mask.js'
 import { parseTimeArg, shanghaiIso, msToShanghaiIso, shanghaiYesterdayStart } from '../core/time.js'
+import { resolveMonthFlags } from '../core/month.js'
 import { TABLES, tableByName } from '../store/schema.js'
 import type { TableDef, TimeColumnKind } from '../store/schema.js'
 import {
@@ -55,6 +56,8 @@ const QUERY_FLAGS: FlagSpec[] = [
   { name: '--table', kind: 'value' },
   { name: '--since', kind: 'value' },
   { name: '--until', kind: 'value' },
+  // 月报取数（2026-12-04）：`--month YYYY-MM` 等价于 --since/--until 两端（左闭右开）。
+  { name: '--month', kind: 'value' },
   { name: '--group-by', kind: 'repeatable' },
   { name: '--limit', kind: 'value' },
   { name: '--timeout', kind: 'value' },
@@ -442,6 +445,7 @@ interface QueryFlags {
   table?: string
   since?: string
   until?: string
+  month?: string
   groupBy: string[]
   limit?: string
   timeout?: string
@@ -478,6 +482,7 @@ function parseFlags(argv: string[]): QueryFlags & { rest: string[] } {
       else if (a === '--table') out.table = v
       else if (a === '--since') out.since = v
       else if (a === '--until') out.until = v
+      else if (a === '--month') out.month = v
       else if (a === '--group-by') out.groupBy.push(v)   // 可重复（spec §六）
       else if (a === '--limit') out.limit = v
       else if (a === '--timeout') out.timeout = v
@@ -839,6 +844,19 @@ export async function queryCommand(argv: string[], deps: QueryDeps = {}): Promis
   try { flags = parseFlags(argv) } catch (e) { return usageFail(sanitizeControlChars((e as Error).message)) }
   // describeArgs：空串/纯空白参数渲染成 `''`/`' '`，不让消息变成「未知参数：」冒号后空白。
   if (flags.rest.length > 0) return usageFail(`未知参数：${describeArgs(flags.rest)}`)
+
+  // `--month`：只在 --table 通道有意义；与 --since/--until 互斥（转换后走既有解析）。
+  if (flags.month !== undefined) {
+    if (flags.sql !== undefined) {
+      return usageFail('--month 只适用于 --table，不能与 --sql 同用；--sql 请把时间条件写进 SQL')
+    }
+    try {
+      const r = resolveMonthFlags(
+        { month: flags.month, since: flags.since, until: flags.until }, shanghaiIso)
+      flags.since = r.since
+      flags.until = r.until
+    } catch (e) { return usageFail(sanitizeControlChars((e as Error).message)) }
+  }
 
   // —— 查询方式：互斥且至少给一个（spec §六）——
   const { sql, table } = flags

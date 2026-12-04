@@ -28,6 +28,7 @@ import { readWatermark } from '../sync/state.js'
 // 该接口（ai.knowledge.getCategoryTree）限频 1 次/秒，裸 call 不落冷却行。
 import { callPaced } from '../sync/tasks/pace.js'
 import { DAY_MS, parseTimeArg, msToShanghaiIso, shanghaiIso, shanghaiDayStart, shanghaiYesterdayStart } from '../core/time.js'
+import { resolveMonthFlags } from '../core/month.js'
 import { ok, fail, usageFail, failFromTagged, describeArgs, setPretty } from '../output.js'
 import { thrownToExit } from './store.js'
 import { classifyOpenFailure, openFailureHint } from '../store/retry.js'
@@ -53,6 +54,8 @@ export const RUN_FLAGS: FlagSpec[] = [
   { name: '--full', kind: 'bool' },
   { name: '--since', kind: 'value' },
   { name: '--until', kind: 'value' },
+  // 月报取数（2026-12-04）：`--month YYYY-MM` 等价于 --since/--until 两端（左闭右开）。
+  { name: '--month', kind: 'value' },
   { name: '--quiet', kind: 'bool' },
   ...STORE_FLAGS,
 ]
@@ -329,6 +332,20 @@ export async function runSyncRun(argv: string[]): Promise<number> {
   // 保留存在性写法是**防御性**的：日后有人挪走或收窄上面的守卫，真值判据会立刻重新
   // 分叉出「静默当成没给」分支（本轮缺陷正是这么来的）。变异验证如实记录：
   // 把这两处改回真值，全部用例**仍然绿**（等价变异，不是覆盖缺口）。
+  if (flags['--full'] !== undefined && flags['--month'] !== undefined) {
+    return usageFail('--full 与 --month 互斥：全量重刷不叠加区间参数')
+  }
+  // `--month`：换算成 --since/--until 两端（左闭右开），之后完全走既有区间逻辑；
+  // 与 --since/--until 互斥（混用会得到两套区间来源）。
+  const monthFlag = flags['--month']
+  if (monthFlag !== undefined) {
+    try {
+      const r = resolveMonthFlags(
+        { month: monthFlag, since: flags['--since'], until: flags['--until'] }, shanghaiIso)
+      flags['--since'] = r.since
+      flags['--until'] = r.until
+    } catch (e) { return usageFail((e as Error).message) }
+  }
   if (flags['--full'] !== undefined && (flags['--since'] !== undefined || flags['--until'] !== undefined)) {
     return usageFail('--full 与 --since/--until 互斥：全量重刷不叠加区间参数')
   }
