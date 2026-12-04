@@ -24,7 +24,8 @@ export interface StoreFlags { db?: string; profile?: string; backend?: string }
  * Agent 会把 `--db data/q.duckdb` 当成「当前目录下的库」，实际解析到
  * `~/data/q.duckdb`。绝对路径与 `~` 开头不受影响，提醒要短，但要提到 `~` 也会展开。
  */
-export const DB_PATH_HELP = '--db 相对路径按 HOME 解析（不是当前目录）：data/q.db 即 ~/data/q.db'
+export const DB_PATH_HELP = '--db 相对路径按 HOME 解析（不是当前目录）：data/q.db 即 ~/data/q.db；'
+  + 'postgres 后端直接给连接串（postgres://…），不按 HOME 解析'
 
 /** 值位 flag 名（`--db` 等，带 `--`），顺序沿 `STORE_FLAGS`。 */
 export const STORE_VALUE_FLAG_NAMES: readonly string[] = STORE_FLAGS.map((f) => f.name)

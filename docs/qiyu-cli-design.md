@@ -139,7 +139,7 @@ src/
 
 > **⚠️ 交付状态注（2026-11-22 回写）**：本节是 **设计期目标布局**，与交付实况有四处偏差，Agent 照树找文件会落空——
 > · `store/sandbox.ts` 实际落在 **`src/query/sandbox.ts`**（只读沙箱与查询层同居 `src/query/`，不在 `store/`）；
-> · `store/kysely.ts` **未交付**（外部后端是挂账项 C2，见 §12；现状只有 `duckdb.ts` 一个实现）；
+> · `store/kysely.ts` **未交付**（外部后端按原生 SQL 落地、未引入 Kysely；现为 `duckdb.ts` / `sqlite.ts` / `postgres.ts` 三个实现）；
 > · `sync/export.ts` **不是单独文件**——会话导出 create→poll→download→unzip→parse 落在 `src/sync/tasks/pipeline.ts` 与 `src/sync/tasks/sessions.ts`；
 > · `domains/` 整层**未建**——stats 在 `src/query/metric-catalog.ts` + `src/commands/stats.ts`，工单/知识库同步在 `src/sync/tasks/`，`resolve` 即 §9.4 挂账项。
 > 本注只纠正「文件在哪」；树的 **结构性结论不变**（core/store/sync/commands/schedule 的分层与职责就是交付后的分层）。
@@ -536,7 +536,7 @@ Agent 拿到的是 405/404 或 302+HTML，这正是触发"漫长的自我调试"
 | 模式 | 实现 | 备注 |
 |---|---|---|
 | **嵌入式（默认）** | `@duckdb/node-api` 原生绑定 | 列式存储，适合行级会话数据分析 |
-| 外部 | Kysely + driver | Postgres / MySQL / SQLite |
+| 外部 | 原生驱动（未引入 Kysely） | PostgreSQL ≥16 已交付（C2-pg）；MySQL 未启动（C2-mysql） |
 
 > **交付状态（2026-12-01 回写）**：**SQLite** 已作为第二个后端交付（C2-core）——
 > 实现为 `src/store/sqlite.ts`（`better-sqlite3`，optionalDependency 惰性加载），
@@ -546,8 +546,13 @@ Agent 拿到的是 405/404 或 302+HTML，这正是触发"漫长的自我调试"
 > `stats` / `resolve` 与 ticket 名字解析）的只读沙箱在 C2-read（2026-12-02）交付了
 > SQLite 等效实现（`src/query/sandbox-sqlite.ts`：查询在独立子进程执行、只读打开 +
 > `query_only` 加固 + 语句关键字白名单、超时以 `SIGKILL` 终止子进程）——能力闸门只继续
-> 挡住未交付的后端（C2-pg/mysql）。
-> **PG / MySQL 尚未启动**（C2-pg / C2-mysql 两段独立 spec）。
+> 挡住未交付的后端（C2-mysql）。
+> **C2-pg（2026-12-04）**：**PostgreSQL** 作为第三个后端交付 —— 写路径（`src/store/postgres.ts`：
+> 会话级咨询锁做写者排他、连接串承载与全输出脱敏、占位符词法翻译）与读路径
+> （`src/query/sandbox-postgres.ts` 三层只读沙箱 + `src/query/dialect.ts` / `src/store/catalog.ts` /
+> `src/commands/stats.ts` 的 PG 分支）在同一份 `Store` 契约与同一批读命令上工作；三方 parity 由
+> `tests/parity/read-path-parity.test.ts` 与 `tests/store/backend-parity.test.ts` 钉住。
+> 最小权限角色清单见 README「PostgreSQL 权限建议」。**MySQL 尚未启动**（C2-mysql 独立 spec）。
 
 > 一旦纳入会话明细，数据量就变成**行级**（数百万行），这正是 DuckDB 的 OLAP 优势所在。
 
@@ -1145,7 +1150,11 @@ qiyu sync uninstall
 > 表查询构造、指标目录）与 `src/commands/{db,query,stats}.ts`。
 > **C2-read（2026-12-02）**：SQLite 的等效沙箱与方言层落地（`src/query/sandbox-sqlite.ts`、
 > `sqlite-read-child.mjs`、`src/query/dialect.ts`、`src/store/catalog.ts` 的读路径选择器），
-> 本节的三层防护与语义化在 sqlite 上同样成立，差异见 C2-read spec。本节的三层沙箱、脱敏默认开启、
+> 本节的三层防护与语义化在 sqlite 上同样成立，差异见 C2-read spec。
+> **C2-pg（2026-12-04）**：PostgreSQL 的等效沙箱落地（`src/query/sandbox-postgres.ts` +
+> `src/core/placeholders.ts`）：每次查询在 `BEGIN READ ONLY → 语句 → ROLLBACK` 临界区执行
+> （会话默认值可被 `set_config` 翻转，显式只读事务翻不动）、语句头白名单与多语句判据同另两后端、
+> 超时由服务端 `statement_timeout` 取消、权限层为 README「PostgreSQL 权限建议」的最小权限角色。本节的三层沙箱、脱敏默认开启、
 > `-1` 哨兵呈现均按下述设计实现；实现期的两处修正记录在
 > `docs/superpowers/specs/2026-10-17-查询接口与沙箱-design.md`：①`EXPLAIN ANALYZE` 会真正执行
 > 内层语句，沙箱额外拒绝带 ANALYZE 的 EXPLAIN；②DuckDB 行注释在 `\r` 也终止、块注释可嵌套，
@@ -2058,7 +2067,7 @@ knowledge_categories(           -- 按 robotId 隔离，必须把 robot_id 纳�
 
 - **`core/sign`（已交付，2026-10-25）**：与七鱼官方 Java `QiyuPushCheckSum` 样例做**逐字节比对**。样例**已取得** —— 来自 Apifox 文档页 `doc-436971`（`.md` 后缀取全文字段表），存档在 `private/docs/apifox-436971-数据校验.md`（`private/` 已 gitignore，不入公开仓库）。`tests/core/sign.test.ts` 内置该样例的 Node 移植版 `javaEncode` 作对拍 oracle，配固定向量，并附一条**反恒真**断言（oracle 必须与实现给出不同中间结果，否则「两边一致」只是抄了同一份代码）。⚠️ 原始 TCP 抓包验证实际发出的字节 —— **显式非目标（2026-11-22 裁定，与 §4.1 口径一致）**：校验和只覆盖 `body 原文` 与 `time` 文本、与传输层无关， TLS/代理不改这些字节，故抓 TLS 内层相对本地真 undici 出站无额外证明力；`BASE` 硬编码无注入缝，真凭证送 mitm 是泄露面。**非目标**而非「待办」：现存字节级证据止于 fetch 边界（`http.test.ts` 对 fetch 实收 body 重算 checksum 相等），更深层由真实凭证往返 `code:200` 兜底
 - **`core/envelope`（已交付，2026-10-25）**：设计稿 §9.0 记录的 **40 条 key+type 实测签名样本不在仓库里**（会随服务端演化），故 `tests/core/envelope-matrix.test.ts` 改覆盖**形状 × `message` 类型**的语义矩阵（A / B / C / D / D-nf × string / object / integer / boolean / array），每格要么断言解释规则、要么显式标注无实测依据。矩阵附**覆盖度自检**：从 `src/core/envelope.ts` 读 `EnvelopeShape` 的真实定义，且覆盖判据是**观测式**的（`normalizeIn` 只在真实用例里登记被喂过的形状），双向断言「声明的形状都跑到了 / 跑到的形状都在声明里」，另要求至少两个形状给出不同结论 —— 手抄清单式的自检（清单 vs 类型定义）守不住「加了新形状但没有用例」这个形态
-- `store`：对 DuckDB 和 SQLite 跑同一组用例，断言**类型与 upsert 语义完全一致**（已知差异见 §6.3）。**已随 C2-core（0.3.0）交付**：`tests/store/backend-parity.test.ts` 钉住 upsert 收敛/事务原子/迁移/身份指纹；读路径的跨后端一致由 `tests/parity/read-path-parity.test.ts`（C2-read）钉住
+- `store`：对 DuckDB、SQLite 和 PostgreSQL 跑同一组用例，断言**类型与 upsert 语义完全一致**（已知差异见 §6.3）。**已随 C2-core（0.3.0）交付**：`tests/store/backend-parity.test.ts` 钉住 upsert 收敛/事务原子/迁移/身份指纹（C2-pg 起含 PG 臂）；读路径的跨后端一致由 `tests/parity/read-path-parity.test.ts`（C2-read 两臂、C2-pg 三臂）钉住
 - `store/sandbox`：完整攻击用例集（§8.2 表格的全部 9 行）必须全部被拦截
 - **时区（已交付，2026-10-25）**：`tests/core/time-timezones.test.ts` 在三个时区（`Asia/Shanghai` / `UTC` / `America/New_York`）下跑同一组日期用例，断言结论逐字一致。**两条自检让一致断言有牙**：① 每个时区先探测本机小时数（20 / 12 / 8），切换未生效就响亮失败 —— 否则「三个都一样」只是「根本没切」；② 另有一条断言要求这组用例对时区**敏感**（三时区下本机日历日不全相同），否则用例可能恰好落在三时区同一天的区间里。用例覆盖跨日（上海已是次日、纽约仍是当日）、跨年、纽约夏令时起止日、无偏移 ISO、`yesterday` 与回显形态。⚠️ **每个时区都重新导入模块**（`vi.resetModules()` + 动态 import）：`Intl.DateTimeFormat` 在构造时就把时区定死，只切 `process.env.TZ` 的写法测不出「formatter 退回默认时区」这类缺陷（实测：构造于上海的 formatter 切到 UTC 后仍返回上海日期）。变异验证四次均转红：`yesterday` 改用本机日期 / 无偏移 ISO 交给 `Date.parse` / 本地零点代替上海零点 / 删掉 formatter 的 `timeZone`
 - `sync`：录制 HTTP fixture；验证幂等性（跑两次结果相同）、可断点续传的同步，以及无缺口的事务

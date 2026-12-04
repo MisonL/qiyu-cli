@@ -32,8 +32,16 @@
  *     （--yes 门禁、preview、只读复核、快照 id 可能过期）；`errors.md` 补写族专用
  *     `needs_confirmation` 与 ambiguous 拒发语义。**必须递增**：0.2.4 的 CLI 没有 ticket
  *     命令，旧 CLI 配新正文会把 Agent 引向不存在的入口。
+ *   · 5 —— 2026-12-01：C2-core SQLite 写后端。`errors.md` 的 `store_locked` 语义按后端分写
+ *     （SQLite 的读者会挡住写者提交）；旧 CLI 不认 `--backend sqlite`。
+ *   · 6 —— 2026-12-01：`protocols.md` 的 `locked` 章按后端分写（SQLite 读者不被写者挡住，
+ *     `true` 可能就是在同步中）；旧 CLI 的同一字段只有 duckdb 语义。
+ *   · 7 —— 2026-12-04：C2-pg PostgreSQL 后端。`errors.md` 的 `store_locked` /
+ *     `store_not_initialized` 增补 postgres 语义（咨询锁立即失败、连接失败成因），
+ *     `protocols.md` 的 `locked` 章增补 postgres 读法。**必须递增**：旧 CLI 不认
+ *     `--backend postgres`，新正文引用的后端取值与错误成因它都没有。
  */
-export const SKILL_CONTRACT_VERSION = 6
+export const SKILL_CONTRACT_VERSION = 7
 
 /** 包版本占位值；构建期被 copy-assets.mjs 替换为 package.json 的 version。 */
 export const PACKAGE_VERSION = '0.0.0-dev'

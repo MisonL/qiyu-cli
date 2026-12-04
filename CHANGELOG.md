@@ -5,6 +5,43 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.5.0] - 2026-12-04
+
+C2-pg（PostgreSQL 写后端与只读沙箱）：`--backend postgres` 在写路径（`store init` /
+`store status` / `sync` 全族）与读路径（`query` / `db` / `stats` / `resolve` 与 ticket 名字解析）
+上工作，读命令输出与 duckdb 后端逐字段一致（三方 parity 钉住）。
+
+### 功能
+
+- **PostgreSQL 写后端（C2-pg）**：`store.path`（及 `--db` / `QIYU_DB_PATH`）承载连接串
+  （`postgres://` / `postgresql://`，要求 PostgreSQL ≥ 16）；`store init` / `store status` 与
+  `sync` 全族在该后端上工作。写者排他 = 会话级咨询锁（`pg_try_advisory_lock`，键 = 常量 +
+  当前库名）：同一数据库的第二个写者**立即** `store_locked`（不排队）；进程退出或被杀时锁随
+  连接自动释放，读者不受影响。驱动 `pg` 为 optionalDependency（缺失时给安装指引）；
+  密码在全部输出与 hint 中脱敏（`redactConnString` 唯一实现点）。
+- **PostgreSQL 只读沙箱**：三层 —— 词法级单语句判据 + 语句头白名单（`SELECT` / `WITH` /
+  `VALUES` / `EXPLAIN`）、每次查询 `BEGIN READ ONLY → 语句 → ROLLBACK` 临界区（`set_config`
+  翻转会话默认值也翻不动显式只读事务）、权限层（README「PostgreSQL 权限建议」的最小权限角色）。
+  `EXPLAIN ANALYZE` 拒绝；`statement_timeout` 服务端取消（连接继续可用）；结果集 32 MiB
+  字节护栏；重复列名去重与行截断语义与前两个后端一致。
+- **读路径 postgres 方言分支**（`src/query/dialect.ts` / `src/store/catalog.ts` /
+  `src/commands/stats.ts`）：内建函数一律 `pg_catalog.` 前缀（防同名函数遮蔽）；
+  `pg_input_is_valid`（PG ≥ 16）对齐 DuckDB `TRY_CAST` 的严格日历与数值语义；
+  `regexp_like` 替代集合返回的 `regexp_matches`（后者在 WHERE 里非法）。
+- **占位符翻译**（`src/core/placeholders.ts`）：`?` → `$n` 词法感知（单引号 / E-string /
+  双引号 / 行注释 / 可嵌套块注释 / 美元引用），jsonb 的 `?` / `?|` / `?&` 运算符豁免；
+  只作用于 CLI 生成的 SQL，用户 `--sql` 的口径不变。
+- **CI**：test job 增加 `postgres:16-alpine` service；PG 集成批（写路径、沙箱、三方 parity）
+  在 `QIYU_TEST_PG_URL` 存在时运行，缺失时整组 skip（测试名标注原因）。
+
+### 已知边界
+
+- 结果集 32 MiB 字节护栏目前只在 postgres 沙箱（duckdb / sqlite 为流式读取，未加同款护栏）。
+- `json/jsonb` 列（仅 `--sql` 通道）按对象返回；duckdb 为字符串形态。
+- `T24:00` 时间写法 PG 与 DuckDB 同样接受（既有未覆盖边界，未纳入 parity 夹具）。
+- superuser / 高权限连接可读服务器文件、执行 `COPY TO PROGRAM` —— 只读命令请用最小权限角色，
+  这是部署责任（见 README「PostgreSQL 权限建议」）。
+
 ## [0.4.0] - 2026-12-02
 
 > 2026-12-02 发布：tag `v0.4.0`（指向 main `dbf2007`，签名验证通过）+ npm publish
@@ -768,7 +805,8 @@
 - 响应信封归一化，含畸形 JSON（整数键未加引号）的容错修复
 - 逐接口限频表与 `retry_after` 提示
 
-[未发布]: https://github.com/MisonL/qiyu-cli/compare/v0.2.4...HEAD
+[未发布]: https://github.com/MisonL/qiyu-cli/compare/v0.4.0...HEAD
+[0.5.0]: https://github.com/MisonL/qiyu-cli/compare/v0.4.0...v0.5.0
 [0.2.4]: https://github.com/MisonL/qiyu-cli/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/MisonL/qiyu-cli/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/MisonL/qiyu-cli/compare/v0.2.1...v0.2.2

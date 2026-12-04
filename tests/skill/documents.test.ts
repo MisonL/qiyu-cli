@@ -123,6 +123,12 @@ describe('skill 文档', () => {
         file: 'protocols.md',
         pattern: /sqlite 后端上读者不被写者挡住，`true` 也可能就是正在/,
       },
+      {
+        since: 7,
+        name: 'C2-pg：postgres 后端的 locked / store_locked 语义（咨询锁，读者不被挡）',
+        file: 'protocols.md',
+        pattern: /postgres 后端上读者同样不被写者挡住/,
+      },
     ]
 
     it('标记条数 == 契约号 - 1（版本 1 为初版，无标记）', () => {

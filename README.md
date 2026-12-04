@@ -161,20 +161,29 @@ shell 历史与 `ps` 输出里）。它把配置写到 `~/.config/qiyu/config.js
   `store` 内只认上面那五个键。**没有 `store` 这一层之外的简写** —— 例如
   `knowledgeRobotIds` 必须在 `profiles.<name>.store.options` 里，放到 `profiles.<name>` 下会被拒绝。
 - **存储后端**：`profiles.<name>.store.backend`（或 `--backend` / `QIYU_STORE_BACKEND`）取
-  `duckdb`（默认）或 `sqlite`。sqlite 后端把同一个 `Store` 契约落到一个 SQLite 文件上（默认
+  `duckdb`（默认）、`sqlite` 或 `postgres`。sqlite 后端把同一个 `Store` 契约落到一个 SQLite 文件上（默认
   `~/.qiyu/sqlite/qiyu.sqlite`，`--db` / `profiles.<name>.store.path` 照常可覆盖；后端
   **不按文件后缀推断**，只认这三层配置）。
   ⚠️ `sqlite` 后端要求 **Node ≥ 22**（驱动 `better-sqlite3` 13.x 的 engines 下限；它在
   Node 20 上不会被 npm 安装，CLI 会在导入前以 `store_not_initialized` 拒绝并提示升级或用
   duckdb）。`sqlite` 覆盖**两条路径**：写路径（`store init` / `store status` / `sync` 全族）
   与读路径（`query` / `db tables` / `db describe` / `stats fields` / `resolve`，以及
-  `qiyu ticket` 的名字参数）。读路径在两个后端上都经三层只读沙箱：sqlite 的查询在独立
+  `qiyu ticket` 的名字参数）。读路径在三种后端上都经三层只读沙箱：sqlite 的查询在独立
   子进程里执行（超时会 `SIGKILL` 该子进程，父进程随后按需重启），语句白名单是
   `SELECT` / `WITH` / `VALUES` / `EXPLAIN`（`ATTACH`、`PRAGMA`、`VACUUM`、写语句与多语句
   一律拒绝；看表结构用 `SELECT * FROM pragma_table_info('表名')`）。`profiles.<name>.store.options`
   里的内层键 `busyTimeoutMs`（1–600000，默认 5000）只约束 sqlite 写者等锁上限；
   `readOnlyRetryMs`（读者等写者的重试）在 sqlite 上同样生效——回滚日志模式下写者的
   提交会短暂挡住读者，读者在该预算内重试，耗尽报 `store_locked`。
+- **PostgreSQL 后端**：`profiles.<name>.store.path`（及 `--db` / `QIYU_DB_PATH`）直接写连接串
+  （`postgres://user:pass@host:5432/db`，`postgresql://` 同义），不是文件路径；要求
+  **PostgreSQL ≥ 16**（读路径依赖 `pg_input_is_valid`）。写路径靠**会话级咨询锁**保证同一
+  数据库同时只有一个写者——第二个 `store init` / `sync` 立即报 `store_locked`（不排队等待），
+  进程退出或被杀时锁随连接释放；读者不受写者影响。读路径同样经三层只读沙箱：每次查询在
+  `BEGIN READ ONLY` 事务里执行、语句白名单与另两个后端相同、超时由服务端 `statement_timeout`
+  取消（连接随后仍可用）。只读命令建议使用**只有 SELECT 权限的角色**，清单见下方
+  「PostgreSQL 权限建议」。已知边界：结果集 32 MiB 字节上限（另两个后端为流式读取，未加同款
+  护栏）；`json/jsonb` 列（仅 `--sql` 通道）按对象返回（DuckDB 为字符串形态）。
 
 - ⚠️ `profiles.<name>.store.options` 的内层键**不做未知键校验**（内容由消费方解释）：在它里面把
   `knowledgeRobotIds` 拼成 `knowledgeRobotId` 不会被拒绝，只会静默不生效。改这一块时请对照
@@ -238,6 +247,24 @@ shell 历史与 `ps` 输出里）。它把配置写到 `~/.config/qiyu/config.js
 
 数据库正常关闭后 `.wal` 临时文件会自动消失，请勿手工删除。
 
+### PostgreSQL 权限建议
+
+只读命令（`query` / `db` / `stats` / `resolve` 与 ticket 名字解析）应使用**只有 SELECT 权限的角色**：
+语句白名单与只读事务是第一、二道防线，权限是最终边界（高权限连接仍可读服务器文件、执行
+`COPY … TO PROGRAM`——那是部署责任，CLI 不做 superuser 检测）。写路径（`store init` / `sync`）
+用单独角色，授予目标 schema 的建表与读写权限。最小只读角色示例（库名、schema 按实际替换）：
+
+```sql
+CREATE ROLE qiyu_ro LOGIN PASSWORD '<密码>';
+GRANT CONNECT ON DATABASE <库名> TO qiyu_ro;
+GRANT USAGE ON SCHEMA public TO qiyu_ro;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO qiyu_ro;
+-- 之后新建的表：ALTER DEFAULT PRIVILEGES ... 或重新 GRANT
+```
+
+连接串里的密码与 `app secret` 同级敏感；`store status` / `store init` / `sync status` 输出的
+`path` 与错误 hint 一律脱敏（密码显示为 `***`），配置文件权限规则同上。
+
 ### `auth whoami` 能看到什么
 
 > ⚠️ `whoami` **只检查凭证是否存在**，不校验它是否有效——一个拼错的 AppKey 同样返回
@@ -284,7 +311,7 @@ qiyu api call <id> [--body <JSON>] [--yes] [--no-validate] [--strict]
                                      调用接口
 qiyu api schema <id>                 查看接口参数表与响应形状
 qiyu store init [--db <path>] [--profile <name>] [--backend <name>]
-                                     初始化本地数据库（默认 duckdb，可用 --backend sqlite）
+                                     初始化本地数据库（默认 duckdb，可用 --backend sqlite / postgres）
 qiyu store status [--db <path>] [--profile <name>] [--backend <name>]
                                      查看数据库状态与各表行数
 qiyu sync tasks                      列出全部同步任务（含敏感列清单）与不支持的数据集
@@ -826,7 +853,7 @@ body 分级校验：`api call` 的 `--body` 与注册表参数表比对——缺
 
 **已实现**：`auth whoami`、`auth login`（从环境变量写入配置文件，原子写 + `0600`）、`api list`、`api call`、`api schema`、完整的错误分类与脱敏、危险门禁、
 限频感知（`retry_after`）、本地数据仓库——`store init` / `store status`（存储层已交付，
-含 `Store` 抽象、DuckDB 后端、schema 迁移与 `store_locked`/`store_not_initialized` 错误分类）
+含 `Store` 抽象、DuckDB / SQLite / PostgreSQL 后端、schema 迁移与 `store_locked`/`store_not_initialized` 错误分类）
 与同步引擎——`sync tasks` / `sync run` / `sync status` / `sync verify` / `sync install` / `sync uninstall`
 （21 个任务覆盖维度/报表/工单/会话/知识库数据集；增量水位、断点续跑、缺口记录、本地限频冷却持久化、
 跨平台调度安装；会话导出走 create→poll→download→unzip→parse 流水线）。
@@ -887,7 +914,7 @@ CI（`.github/workflows/ci.yml`）在 push/PR 到 `main` 时对 Node 20.12（eng
 src/
   cli.ts                入口与顶层分派
   output.ts             输出契约（ok / fail / usageFail，退出码）
-  store/                存储抽象（src/store/：Store 接口、DuckDB 后端、schema 与迁移）
+  store/                存储抽象（src/store/：Store 接口、DuckDB / SQLite / PostgreSQL 后端、schema 与迁移）
   sync/                 同步引擎（src/sync/：引擎、状态、限频门、窗口切分、任务注册表与 21 个任务）
   query/                查询层（src/query/：三层只读沙箱、脱敏、错误分派、表查询构造、指标目录）
   schedule/             跨平台调度安装（launchd / systemd / schtasks）

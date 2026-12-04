@@ -44,7 +44,7 @@ const USAGE = `用法：qiyu store <子命令> [参数]
 
 子命令：
   store init [--db <path>] [--profile <name>] [--backend <name>]
-                           初始化本地数据库（默认 duckdb，可用 --backend sqlite）
+                           初始化本地数据库（默认 duckdb，可用 --backend sqlite / postgres）
   store status [--db <path>] [--profile <name>] [--backend <name>]
                            查看数据库状态与各表行数
 
