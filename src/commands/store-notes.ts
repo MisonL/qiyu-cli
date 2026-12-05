@@ -20,10 +20,11 @@ export function storeFieldNotes(): Record<string, string> {
   return {
     path: '实际生效的库位置：文件后端是解析后的库文件路径（--db / QIYU_DB_PATH / 配置文件 / '
       + '默认值），postgres 后端是脱敏后的连接串（密码不出现）——都不是配置文件里的原始写法',
-    backend: '存储后端：duckdb、sqlite 或 postgres（由 --backend / QIYU_STORE_BACKEND / 配置文件决定）。'
-      + '三种后端都支持写路径与读路径（query / db / stats / resolve 与 ticket 的名字解析）—— '
+    backend: '存储后端：duckdb、sqlite、postgres 或 mysql（由 --backend / QIYU_STORE_BACKEND / 配置文件决定）。'
+      + '四种后端都支持写路径与读路径（query / db / stats / resolve 与 ticket 的名字解析）—— '
       + '读路径都经三层只读沙箱。sqlite 的查询在独立子进程里执行、超时会终止该子进程。'
-      + 'postgres 的查询在 BEGIN READ ONLY 事务里执行、超时由服务端 statement_timeout 取消',
+      + 'postgres 的查询在 BEGIN READ ONLY 事务里执行、超时由服务端 statement_timeout 取消。'
+      + 'mysql 的查询在 START TRANSACTION READ ONLY 里执行、超时由服务端 MAX_EXECUTION_TIME 取消',
     config_path: '配置文件路径。⚠️ 它不是库路径：库在 path，配置在这里',
     config_exists: '命令执行时配置文件是否存在。false 不代表存储不可用 —— '
       + '用 --db、环境变量或默认路径照样能工作，store init 也不写配置文件',

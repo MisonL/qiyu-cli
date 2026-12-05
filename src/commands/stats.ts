@@ -25,7 +25,7 @@ import {
 import { catalogObjectKinds, nonBaseTables, sameObjectName } from './store-precheck.js'
 import type { BackendName } from '../store/types.js'
 import type { StoreLocation } from '../output.js'
-import { displayStorePath } from '../core/pg-uri.js'
+import { displayStorePath } from '../core/db-uri.js'
 import { withTimeoutHint } from '../query/sandbox.js'
 import { GLOBAL_FLAGS, helpArgsError, prettyAfterSubcommand, prettyPositionalProblem, REJECTED_FLAGS, STORE_FLAGS } from './spec-types.js'
 import type { CommandSpec } from './spec-types.js'
@@ -94,6 +94,7 @@ const SENTINEL = {
 function observeSql(backend: BackendName, table: string): string {
   if (backend === 'sqlite') return observeSqlSqlite(table)
   if (backend === 'postgres') return observeSqlPostgres(table)
+  if (backend === 'mysql') return observeSqlMysql(table)
   return `WITH kv AS (
   SELECT e.key AS k, e.value AS raw, e.type AS jt,
          TRY_CAST(e.value ->> '$' AS DOUBLE) AS num
@@ -119,6 +120,7 @@ FROM kv GROUP BY k ORDER BY k`
 function shapeSql(backend: BackendName, table: string): string {
   if (backend === 'sqlite') return shapeSqlSqlite(table)
   if (backend === 'postgres') return shapeSqlPostgres(table)
+  if (backend === 'mysql') return shapeSqlMysql(table)
   return `SELECT
     COUNT(*) AS total,
     COUNT(*) FILTER (
@@ -227,6 +229,51 @@ function shapeSqlPostgres(table: string): string {
       WHERE pg_catalog.pg_input_is_valid(payload, 'jsonb')
         AND EXISTS (SELECT 1 FROM pg_catalog.jsonb_each(payload::jsonb) AS j WHERE j.key = '')) AS empty_key
   FROM "${table}"`
+}
+
+/**
+ * MySQL 的观测 SQL（C2-mysql D14）——与 DuckDB/PG 同语义（数值 min/max，文字型 null）：
+ *   · MySQL 8 没有 `json_each` 的键枚举：键清单走 `JSON_KEYS` + `JSON_TABLE`；
+ *   · 键名**不进路径字面量**：按 `JSON_QUOTE(k)` 拼成员段（`$."a\"b"`），
+ *     `a"b`/`x\y` 等特殊键实测可取（path 注入面为零，键名来自数据本身且被 JSON 转义）；
+ *   · 类型名大写（INTEGER/DOUBLE/STRING/NULL，与 DuckDB json_each 的 type 同形）；
+ *   · 数值：INTEGER/DOUBLE 直取；STRING 经严格数字形态正则（M13 同款）后 CAST DECIMAL。
+ * ⚠️ MySQL 无 `FILTER` 聚合：shape 用 SUM(CASE …)。
+ */
+function observeSqlMysql(table: string): string {
+  const val = 'JSON_EXTRACT(t.payload, CONCAT(\'$\', \'.\', JSON_QUOTE(jt.k)))'
+  return `WITH kv AS (
+  SELECT jt.k AS k,
+         JSON_TYPE(${val}) AS jt,
+         JSON_UNQUOTE(${val}) AS txt
+  FROM (SELECT payload FROM \"${table}\" WHERE JSON_VALID(payload) AND JSON_TYPE(payload) = 'OBJECT') t,
+       JSON_TABLE(JSON_KEYS(t.payload), '$[*]' COLUMNS (k VARCHAR(1024) PATH '$')) jt
+  WHERE jt.k <> ''
+), nums AS (
+  SELECT k, jt,
+    CASE WHEN jt IN ('INTEGER', 'DOUBLE') THEN CAST(txt AS DECIMAL(65,10))
+         WHEN jt = 'STRING' AND REGEXP_LIKE(txt, '^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$')
+         THEN CAST(txt AS DECIMAL(65,10)) END AS num
+  FROM kv
+)
+SELECT k AS field, COUNT(*) AS rows_present,
+       SUM(CASE WHEN num = -1 THEN 1 ELSE 0 END) AS minus_one,
+       SUM(CASE WHEN jt = 'NULL' THEN 1 ELSE 0 END) AS nulls,
+       MIN(CASE WHEN num <> -1 THEN num END) AS min,
+       MAX(CASE WHEN num <> -1 THEN num END) AS max
+FROM nums GROUP BY k ORDER BY k`
+}
+
+/** MySQL 的库形态计数：坏 JSON 与空键各自点名（EXISTS 内的 JSON_TABLE 引用外层 payload，实测可用）。 */
+function shapeSqlMysql(table: string): string {
+  return `SELECT
+    COUNT(*) AS total,
+    SUM(CASE WHEN payload IS NOT NULL AND NOT JSON_VALID(payload) THEN 1 ELSE 0 END) AS bad_json,
+    SUM(CASE WHEN JSON_VALID(payload) AND JSON_TYPE(payload) = 'OBJECT'
+      AND (SELECT COUNT(*) FROM JSON_TABLE(JSON_KEYS(payload), '$[*]'
+           COLUMNS (k VARCHAR(1024) PATH '$')) j WHERE j.k = '') > 0
+      THEN 1 ELSE 0 END) AS empty_key
+  FROM \"${table}\"`
 }
 
 /** COUNT/SUM 经 getRowObjectsJson() 是**字符串**（BIGINT/DECIMAL 的 JSON 形态）→ Number() 收敛。 */

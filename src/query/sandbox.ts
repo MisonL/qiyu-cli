@@ -377,9 +377,14 @@ function mapPrepareError(e: unknown): SandboxError {
 export async function openSandbox(cfg: StoreConfig, deps: SandboxDeps = {}): Promise<SandboxSession> {
   // C2-read：后端分派（D1）。SQLite 实现见 sandbox-sqlite.ts；本函数其余部分是 DuckDB。
   // C2-pg：PostgreSQL 实现（进程内 pg.Client，服务端 statement_timeout 可中断）。
+  // C2-mysql：MySQL 实现（进程内 mysql2，服务端 MAX_EXECUTION_TIME 可中断）。
   if (cfg.backend === 'postgres') {
     const { openPostgresSandbox } = await import('./sandbox-postgres.js')
     return openPostgresSandbox(cfg)
+  }
+  if (cfg.backend === 'mysql') {
+    const { openMysqlSandbox } = await import('./sandbox-mysql.js')
+    return openMysqlSandbox(cfg)
   }
   if (cfg.backend === 'sqlite') {
     return openSqliteSandbox(cfg, {

@@ -332,8 +332,114 @@ const POSTGRES: QueryDialect = {
   },
 }
 
-const DIALECTS: Record<'duckdb' | 'sqlite' | 'postgres', QueryDialect> = {
-  duckdb: DUCKDB, sqlite: SQLITE, postgres: POSTGRES,
+// —— C2-mysql（MySQL 8.0.19+）——
+// ⚠️ MySQL 没有 `pg_catalog.` 等价物，内建函数**无法**加 schema 前缀；库里同名存储函数
+// 可遮盖内建函数——沙箱语句白名单挡住 CLI 侧创建，权限层是最终边界（spec D10/§五 如实记录）。
+// ⚠️ 正则字面量：MySQL 字符串默认把反斜杠当转义符（NO_BACKSLASH_ESCAPES 关闭），
+// 共享的 ISO_SHAPES/数值形态要按 SQL 字面量再转义一层（`\.` → 文本 `\\.`），否则
+// REGEXP 收到的是去掉转义点的宽松形态。
+/** 正则 → MySQL 单引号 SQL 字面量内容（反斜杠翻倍，见上方注释）。 */
+const mysqlRegexBody = (re: string): string => re.replace(/\\/g, '\\\\')
+
+/** epoch-ms 比较键：形态正则（严格）+ DECIMAL 取整 + int64 范围（M13 实测）。 */
+const mysqlEpochKey = (col: string): string =>
+  `(CASE WHEN REGEXP_LIKE(${col}, '${mysqlRegexBody('^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$')}') `
+  + `AND ROUND(CAST(${col} AS DECIMAL(38,10))) BETWEEN -9223372036854775808 AND 9223372036854775807 `
+  + `THEN ROUND(CAST(${col} AS DECIMAL(38,10))) END)`
+
+/** iso 键：会话 time_zone='+00:00' 下 CAST 把 Z/偏移归一为 UTC 墙钟（M10）。 */
+const mysqlIsoKey = (col: string): string => `CAST(${col} AS DATETIME(6))`
+
+/** 上海自然日索引（自比较键）：纯算术，pre-1970 也正确（M11 实测：-1/0/边界逐毫秒对）。 */
+const mysqlDayFromIsoKey = (key: string): string =>
+  `CAST(FLOOR((TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', ${key}) + 28800000000) / 86400000000.0) AS SIGNED)`
+const mysqlDayFromEpochKey = (key: string): string =>
+  `CAST(FLOOR((${key} + 28800000) / 86400000.0) AS SIGNED)`
+
+const MYSQL: QueryDialect = {
+  backend: 'mysql',
+  timeKey: (col, kind) => (kind === 'epoch-ms' ? mysqlEpochKey(col) : mysqlIsoKey(col)),
+  // 参数是 `+08:00` 形态 ISO：CAST 归一为 UTC 墙钟，与 timeKey 同域比较（M12；单占位符）。
+  instantParam: (p) => `CAST(${p} AS DATETIME(6))`,
+  shapePredicates(kind, col) {
+    if (kind === 'epoch-ms') {
+      const n = mysqlEpochKey(col)
+      // ⚠️ 与 PG 的接受集差异（M13）：`0x10`/`1_0`/前导空白在 PG 解析、在 MySQL 判脏值。
+      return [
+        `REGEXP_LIKE(${col}, '${mysqlRegexBody('^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$')}')`,
+        `${n} > 100000000000`, `${n} <= ${MAX_SHANGHAI_SAFE_MS}`,
+      ]
+    }
+    // ⚠️ CAST 对尾部垃圾与小写 t/z 前缀宽容（M10）——正则必须先挡；CAST 再挡非法日历日。
+    return [
+      `REGEXP_LIKE(${col}, '${mysqlRegexBody(ISO_SHAPES[kind])}')`,
+      `${mysqlIsoKey(col)} IS NOT NULL`,
+    ]
+  },
+  rangeSql(table, col, kind, where) {
+    if (kind === 'epoch-ms') {
+      const k = mysqlEpochKey(col)
+      return `SELECT MIN(${k}) AS mn, MAX(${k}) AS mx FROM ${table}${where}`
+    }
+    const k = mysqlIsoKey(col)
+    return `WITH qiyu_rows AS (SELECT ${col} AS qiyu_col, ${k} AS qiyu_key FROM ${table}${where}) `
+      + 'SELECT (SELECT qiyu_col FROM qiyu_rows WHERE qiyu_key IS NOT NULL ORDER BY qiyu_key ASC LIMIT 1) AS mn, '
+      + '(SELECT qiyu_col FROM qiyu_rows WHERE qiyu_key IS NOT NULL ORDER BY qiyu_key DESC LIMIT 1) AS mx'
+  },
+  coverageSql(table, col, kind, where) {
+    if (kind === 'epoch-ms') {
+      const k = mysqlEpochKey(col)
+      return `SELECT MIN(${k}) AS mn, MAX(${k}) AS mx, NULL AS days FROM ${table}${where}`
+    }
+    const k = mysqlIsoKey(col)
+    const days = kind === 'iso-day'
+      ? `, COUNT(DISTINCT ${mysqlDayFromIsoKey('qiyu_key')}) AS days`
+      : ', NULL AS days'
+    return `WITH qiyu_rows AS (SELECT ${col} AS qiyu_col, ${k} AS qiyu_key FROM ${table}${where}) `
+      + 'SELECT (SELECT qiyu_col FROM qiyu_rows WHERE qiyu_key IS NOT NULL ORDER BY qiyu_key ASC LIMIT 1) AS mn, '
+      + `(SELECT qiyu_col FROM qiyu_rows WHERE qiyu_key IS NOT NULL ORDER BY qiyu_key DESC LIMIT 1) AS mx${days} `
+      + 'FROM qiyu_rows'
+  },
+  minSql(table, col, kind, where) {
+    if (kind === 'epoch-ms') {
+      return `SELECT MIN(${mysqlEpochKey(col)}) AS mn FROM ${table}${where}`
+    }
+    const k = mysqlIsoKey(col)
+    return `WITH qiyu_rows AS (SELECT ${col} AS qiyu_col, ${k} AS qiyu_key FROM ${table}${where}) `
+      + 'SELECT (SELECT qiyu_col FROM qiyu_rows WHERE qiyu_key IS NOT NULL ORDER BY qiyu_key ASC LIMIT 1) AS mn'
+  },
+  dayBucketExpr(col, kind) {
+    return kind === 'epoch-ms'
+      ? mysqlDayFromEpochKey(mysqlEpochKey(col))
+      : mysqlDayFromIsoKey(mysqlIsoKey(col))
+  },
+  customFieldAggSql(extra) {
+    // 形态（M8/M9 实测）：JSON_TABLE 展开 customFiled 数组（CASE 守卫对坏 payload 返回
+    // NULL → 空集不抛）；元素是 JSON 字符串时 JSON_EXTRACT 返回 NULL（与 DuckDB/PG 一致，
+    // 不需 SQLite 式的 type 守卫）；JSON_ARRAYAGG 不支持 DISTINCT → 内层 DISTINCT 子查询
+    // （对 (sid, code, desc) 去重后，同会话同 code 只贡献一次；跨会话重复原文保留，
+    // label 取 min 在 JS，无影响）；外层按 code 单行聚合。
+    const guardedItems = 'CASE WHEN JSON_VALID(s."payload") THEN CASE '
+      + "WHEN JSON_TYPE(JSON_EXTRACT(s.\"payload\", '$.customFiled')) = 'ARRAY' "
+      + "THEN JSON_EXTRACT(s.\"payload\", '$.customFiled') END END"
+    const where = [
+      'JSON_VALID(s."payload")',
+      "JSON_TYPE(JSON_EXTRACT(s.\"payload\", '$.customFiled')) = 'ARRAY'",
+      "JSON_UNQUOTE(JSON_EXTRACT(jt.v, '$.name')) = ?",
+      ...extra,
+    ].join(' AND ')
+    return `SELECT t.code AS code, JSON_ARRAYAGG(t.d) AS descriptions, COUNT(DISTINCT t.sid) AS sessions `
+      + 'FROM (SELECT DISTINCT s."session_id" AS sid, '
+      + "JSON_UNQUOTE(JSON_EXTRACT(jt.v, '$.value')) AS code, "
+      + "CAST(JSON_EXTRACT(jt.v, '$.description') AS CHAR) AS d "
+      + `FROM "sessions" AS s, JSON_TABLE(${guardedItems}, '$[*]' COLUMNS (v JSON PATH '$')) AS jt `
+      + `WHERE ${where}) t `
+      + 'GROUP BY t.code ORDER BY t.code'
+  },
+}
+
+const DIALECTS: Record<'duckdb' | 'sqlite' | 'postgres' | 'mysql', QueryDialect> = {
+  duckdb: DUCKDB, sqlite: SQLITE, postgres: POSTGRES, mysql: MYSQL,
 }
 
 /** 按后端取方言（唯一入口）。 */
@@ -341,7 +447,7 @@ export function dialectFor(backend: BackendName): QueryDialect {
   const d = DIALECTS[backend]
   if (d === undefined) {
     // 闭集之外的后端（C2-mysql 未交付）：读路径能力闸门会先拒绝，走到这里是代码 bug。
-    throw new Error(`读路径没有 ${backend} 的 SQL 方言（只有 duckdb / sqlite / postgres）`)
+    throw new Error(`读路径没有 ${backend} 的 SQL 方言（只有 duckdb / sqlite / postgres / mysql）`)
   }
   return d
 }
