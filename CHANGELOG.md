@@ -7,6 +7,14 @@
 
 ## [0.7.0] - 2026-12-05
 
+> 发布注（2026-12-06 回写，实测值）：签名 tag `v0.7.0` → `8e487ab`（ED25519 验签通过，
+> 双远端）；npm latest=0.7.0（shasum `5663d91093e9857859043006529547505acb03cb`，271
+> 文件，解包 2,582,742 字节）；GitHub Release `v0.7.0`；CI（Node 20.12/22/24 + Windows，
+> 含 mysql:8.4 service）全绿；registry 沙箱冒烟：`--version`=0.7.0（契约 9）、duckdb 与
+> mysql 双后端 init 各 25 表、mysql status schema_version=10、空库 query 正常、
+> 口令零泄漏、`skill check` 0 违规。评审：CodeRabbit 一轮（13 条）+ Codex 独立评审
+> 三轮（5 P1 + 5 P2 → 两条残余 → PG 反向回归），四轮复评最终 CLEAN。
+
 ### 新增
 
 - **MySQL 后端**（`--backend mysql` / `QIYU_STORE_BACKEND=mysql` / 配置 `store.backend`）：
