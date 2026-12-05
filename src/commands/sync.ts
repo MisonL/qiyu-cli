@@ -387,8 +387,13 @@ async function syncStatus(argv: string[]): Promise<number> {
 
 // —— sync coverage ——
 
-/** coverage 的读沙箱超时（与 query 的默认 --timeout 同值；本命令没有 --timeout 旗标）。 */
-const COVERAGE_TIMEOUT_MS = 30_000
+/**
+ * coverage 的读沙箱超时（本命令没有 --timeout 旗标）。
+ * 2026-12-05 真库实测（MySQL 后端、12.7 万会话的整月 DISTINCT 日分桶）：慢盘容器环境
+ * 89s —— 30s 默认值会把合法的大月统计打成 query_timeout。按实测放宽到 300s；
+ * 超时的 hint 仍指向「缩小时间范围/按月统计」。
+ */
+const COVERAGE_TIMEOUT_MS = 300_000
 
 /**
  * `sync coverage`（spec D2）：本地覆盖自检 —— 期望的 Shanghai 自然日 vs 库内时间列

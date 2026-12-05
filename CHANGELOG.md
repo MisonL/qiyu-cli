@@ -17,8 +17,9 @@
   读沙箱在 `START TRANSACTION READ ONLY` 内执行、服务端 `MAX_EXECUTION_TIME` 超时后可继续用。
   方言层新增 MySQL 分支：时间键 `CAST(… AS DATETIME(6))` 在会话 UTC 下归一 Z/±偏移、
   epoch-ms 严格正则守卫、日分桶纯算术（`CONVERT_TZ` 对 1970 前值实测不可靠，弃用）；
-  custom-field 走 `JSON_TABLE` + DISTINCT 子查询 + `JSON_ARRAYAGG`（MySQL 不支持聚合内
-  DISTINCT）。`stats fields` 的观测/形态 SQL 补 MySQL 支（键名经 `JSON_QUOTE` 拼成员段，
+  custom-field 走 `JSON_TABLE` + DISTINCT 子查询 + `GROUP_CONCAT(DISTINCT JSON_QUOTE(…))`
+  （`JSON_ARRAYAGG` 会把 NULL 编进数组——真库整月实测 637KB 全 null；`GROUP_CONCAT` 原生
+  跳过 NULL，整月实测 94s）。`stats fields` 的观测/形态 SQL 补 MySQL 支（键名经 `JSON_QUOTE` 拼成员段，
   `a"b`/`x\y` 等特殊键实测可取）。skill 契约 8 → 9。
 - CI 增加 `mysql:8.4` service 跑集成批；`QIYU_TEST_MYSQL_URL` 开关，未设置时该批 skip 并注明。
 
@@ -27,6 +28,8 @@
 - `queryObjectKinds` 在 postgres 后端误用了 DuckDB 的 `table_schema='main'` 目录 SQL
   （C2-mysql 工作期间发现的既有缺陷：PG 上的非基表漂移告警从未触发过）。现按后端选择
   目录 SQL（`current_schema()` / `DATABASE()`）。
+- `sync coverage` 的读沙箱预算 30s → 300s：真 MySQL 库（12.7 万会话）整月日分桶实测
+  89s（慢盘容器环境），默认 30s 会把合法的大月统计误报为 `query_timeout`。
 
 ### 测试
 
@@ -35,7 +38,8 @@
   ANALYZE/多语句）、方言 SQL 形态。
 - 新增 `tests/store/mysql-integration.test.ts`（真 MySQL 8.4，`QIYU_TEST_MYSQL_URL`）：
   init/status/db tables、upsert 收敛与事务原子、他人库指纹、沙箱拒绝集与超时后连接可继续、
-  空库上的 coverage/query 端到端。
+  空库上的 coverage/query 端到端、custom-field 聚合回归钉（无 description 的会话仍计
+  会话数、descriptions 无 NULL、对象形态被挡、DISTINCT 去重）。
 - `tests/parity/read-path-parity.test.ts` 扩为四方（duckdb / sqlite / postgres / mysql，
   后两者按环境变量开关）；能力闸门测试改为四后端全放行 + 闭集外拒绝。
 

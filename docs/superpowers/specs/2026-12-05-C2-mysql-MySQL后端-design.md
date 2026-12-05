@@ -53,6 +53,7 @@
 | M16 | `EXPLAIN ANALYZE SELECT …` **会真实执行** → 沙箱必须拒绝（与 DuckDB 的 EXPLAIN ANALYZE 规则一致）。`EXPLAIN` 不能包 LIMIT 子查询 → 直执行。 | 终探针、probe1 P11 |
 | M17 | 默认 `sql_mode` 无 `ANSI_QUOTES`（双引号是字符串）；`SET SESSION sql_mode=CONCAT(@@sql_mode,',ANSI_QUOTES')` 后双引号解析为标识符、反引号恒可用。`SET SESSION TRANSACTION READ ONLY` 对后续事务生效。utf8mb4 / utf8mb4_unicode_ci。 | probe2 Q1/Q10、终探针 |
 | M18 | 版本 8.4.13（LTS 线）；`JSON_TABLE` 8.0.4+、`AS new` upsert 8.0.19+ → 服务端下限 **8.0.19**。 | probe2 Q1 |
+| M19 | **custom-field 聚合的三个实测事实**（真库 12.7 万会话 + 8.0.19 容器）:① `JSON_ARRAYAGG` 把 NULL 编进数组（8.0.19 与 8.4 同），整月产出 637KB 全 null 的 descriptions、单条 SQL 316s；② `GROUP_CONCAT(DISTINCT JSON_QUOTE(d) ORDER BY …)` 原生**跳过 NULL**（两版本同），+ `CAST(CONCAT('[' , …, ']') AS JSON)` 得同形 JSON 列（驱动同样解析为数组），同库实测 **94s、30 字节**，且 (code, sessions) 与原形态逐项一致；`group_concat_max_len` 默认 1024 字节、须在会话建立时抬高（截断多落 JSON 串中段 → CAST AS JSON 报错，响亮失败）；③ `JSON_TABLE(NULL, '$[*]' …)` 在 8.0.19 与 8.4 上都实测为**空集不抛** → 外层 WHERE 重复 `JSON_VALID`/`JSON_TYPE` 守卫纯属每行两次多余的全量 JSON 解析（整月实测 316s→158s），守卫只需在 CASE 实参里保留一份。 | probe7、probe-8019 |
 
 ## 三、决策
 
@@ -77,7 +78,7 @@
   - 参数位：`CAST(? AS DATETIME(6))`（M12，单占位符）。
   - 日分桶：iso → M11 的微秒算术；epoch-ms → `CAST(FLOOR((key + 28800000) / 86400000.0) AS SIGNED)`。
   - 极值：`MIN/MAX(key)`；返回原值用「按 key 排序 LIMIT 1」子查询（对齐另两端）。
-  - JSON：M8 的 `JSON_TABLE` 形态；custom-field 聚合用 M9 的 DISTINCT 子查询 + `JSON_ARRAYAGG`。
+  - JSON：M8 的 `JSON_TABLE` 形态；custom-field 聚合用 M9 的 DISTINCT 子查询 + descriptions 走 M19 的 `GROUP_CONCAT(DISTINCT JSON_QUOTE(…))`（`JSON_ARRAYAGG` 含 NULL，弃用）。
   - 目录：M7 的 `information_schema`（`DATABASE()` 限定）。
   - **内建函数无法加 schema 前缀**（MySQL 无 `pg_catalog.` 对等物）——遮盖风险记入 D10 边界。 | 每个 SQL 生成点经唯一方言层；四方 parity 钉住。 | `0x10`/`1_0` 数值形态与 PG 的接受集不同（M13，如实记录）；`CONVERT_TZ` 弃用（M11）。 |
 | **D15** | **错误翻译**：按 errno/sqlState 锚定：1146/1054 → usage + 候选名；1064 → usage/query_error；1305 → usage；1792/1227/1142 → `sandbox_blocked`（hint 指向最小权限清单）；3024 → `query_timeout`；1045/1044/ECONNREFUSED/ENOTFOUND/连接超时 → 打开类错误（文案点名 host/db、不含密码）。报文过 `sanitizeMessage`。 | 与 PG D15 同结构。 | `retryable` 一律 false。 |

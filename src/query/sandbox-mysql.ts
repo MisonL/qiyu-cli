@@ -329,6 +329,10 @@ export async function openMysqlSandbox(cfg: StoreConfig, deps: MysqlSandboxDeps 
       // 会话前提：UTC 墙钟（方言 CAST 语义）+ ANSI_QUOTES（双引号标识符）+ 默认只读。
       await c.query({ sql: "SET time_zone = '+00:00'" })
       await c.query({ sql: "SET SESSION sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES')" })
+      // custom-field 的 descriptions 聚合用 GROUP_CONCAT（它原生跳过 NULL，JSON_ARRAYAGG
+      // 不跳）；默认 1024 字节会截断 —— 多数截断落在 JSON 串中段，CAST AS JSON 会报错
+      // 而不是静默少算，但仍把上限抬到远高于现实值（去重后的 description 原文条数）。
+      await c.query({ sql: 'SET SESSION group_concat_max_len = 16777216' })
       await c.query({ sql: 'SET SESSION TRANSACTION READ ONLY' })
     } catch (e) {
       try { await c.end() } catch { /* 忽略 */ }

@@ -1,7 +1,11 @@
 // tests/store/mysql-integration.test.ts —— C2-mysql 真容器集成（零七鱼请求）。
 // 开关：QIYU_TEST_MYSQL_URL=mysql://user:pass@host:3306/db；未设置时整批 skip 并注明。
 // 每个用例自建独立 database（随机后缀），跑完 DROP；口令/连接串不进 stdout。
-import { describe, expect, it, beforeAll, afterAll } from 'vitest'
+import { describe, expect, it, beforeAll, afterAll, vi } from 'vitest'
+// 每条用例都要建库 + `store init`（25 表 DDL）+ 数次 CLI 子进程。2026-12-05 本机实测
+// （Docker Desktop VM、外部负载下）：init 15s、status 5.4s —— vitest 默认 5s 会把合法
+// 集成用例按负载误报成超时。真容器用例一律给足预算，CI 上只会更快。
+vi.setConfig({ testTimeout: 120_000 })
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { storeCommand } from '../../src/commands/store.js'
@@ -9,6 +13,7 @@ import { syncCommand } from '../../src/commands/sync.js'
 import { queryCommand } from '../../src/commands/query.js'
 import { createMysqlStore } from '../../src/store/mysql.js'
 import { openMysqlSandbox } from '../../src/query/sandbox-mysql.js'
+import { dialectFor } from '../../src/query/dialect.js'
 import { analyzeStatement } from '../../src/query/sandbox-mysql.js'
 import type { Store } from '../../src/store/types.js'
 
@@ -30,12 +35,12 @@ function parse(url: string): Record<string, unknown> {
 
 /** 用 mysql2 管理测试库（独立 admin 连接，不经 CLI）。 */
 async function admin(databaseUrl = BASE_URL): Promise<{
-  query(sql: string): Promise<unknown>
+  query(sql: string | { sql: string; values?: unknown[] }): Promise<unknown>
   end(): Promise<void>
 }> {
   const mod = (await import('mysql2/promise')).default as {
     createConnection(opts: { uri: string; allowPublicKeyRetrieval?: boolean }): Promise<{
-      query(sql: string): Promise<unknown>
+      query(sql: string | { sql: string; values?: unknown[] }): Promise<unknown>
       end(): Promise<void>
     }>
   }
@@ -158,6 +163,44 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
       '--backend', 'mysql', '--db', url]))
     expect(cf.ok).toBe(true)
     expect((cf.data as Record<string, unknown>)['rows']).toEqual([])
+  })
+
+  it('custom-field 聚合（M19 回归钉）：无 description 的会话仍计 sessions、descriptions 无 NULL', async () => {
+    const url = await fresh()
+    expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })
+    const c = await admin(url)
+    const p = (v: unknown): string => JSON.stringify(v)
+    const rows: Array<[string, string]> = [
+      ['s1', p({ customFiled: [{ name: 'f', value: 'A', description: [{ text: 'A-alpha' }] }] })],
+      // s2 同 code 但**没有** description：sessions 必须仍计它（旧 JSON_ARRAYAGG 形态不丢，
+      // 但把 NULL 编进 descriptions 数组 —— 真库整月实测 637KB 全 null，见 dialect.ts）。
+      ['s2', p({ customFiled: [{ name: 'f', value: 'A' }] })],
+      ['s3', p({ customFiled: [{ name: 'f', value: 'B' }] })],
+      ['s4', '{bad json'],
+      // 对象形态（非数组）：JSON_TABLE 展开守卫必须挡掉，'BAD' 不得出现。
+      ['s5', p({ customFiled: { entry: { name: 'f', value: 'BAD' } } })],
+      // 与 s1 的 description 原文相同：DISTINCT 去重后只保留一份，sessions 不重复计。
+      ['s6', p({ customFiled: [{ name: 'f', value: 'A', description: [{ text: 'A-alpha' }] }] })],
+    ]
+    for (const [sid, payload] of rows) {
+      await c.query({ sql: 'INSERT INTO `sessions` (`session_id`, `payload`) VALUES (?, ?)', values: [sid, payload] })
+    }
+    await c.end()
+    const s = await openMysqlSandbox({ backend: 'mysql', path: url, readOnlyRetryMs: 30000, batchSize: 1000 })
+    try {
+      // 直接跑方言 SQL（与 query --custom-field 同一实现点），拿原始聚合行断言形状。
+      const sql = dialectFor('mysql').customFieldAggSql([])
+      const r = await s.run(sql, { params: ['f'] })
+      expect(r.rows.map((x) => String(x.code))).toEqual(['A', 'B'])
+      const [a, b] = r.rows as Array<Record<string, unknown>>
+      expect(Number(a!.sessions)).toBe(3) // s1/s2/s6 —— 含无 description 的 s2
+      expect(Number(b!.sessions)).toBe(1)
+      const da = a!.descriptions as unknown[]
+      expect(Array.isArray(da)).toBe(true)
+      expect(da.some((d) => d === null || d === undefined)).toBe(false)
+      expect(da.map((d) => JSON.parse(String(d)))).toEqual([[{ text: 'A-alpha' }]])
+      expect(b!.descriptions).toEqual([])
+    } finally { await s.close() }
   })
 
   it('读沙箱词法纯函数（本文件也跑一遍，不依赖容器）', () => {

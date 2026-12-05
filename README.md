@@ -433,6 +433,13 @@ qiyu query --custom-field '<问题类型字段名>' --month 2026-10
   相交记录，包括成功窗上的业务提示类 reason（窗口数据已提交，但可能个别行没落库或
   只是筛选未命中，判读按 reason 分档，见「sync 命令的输出」的 gaps 图例）；
   `false` 时对同一区间重跑 `sync run` 补齐再复查。
+- **大月容量提示**（2026-12-05 真数据实测，12.7 万会话/月）：单条 `query --custom-field`
+  在 DuckDB 上可能触及读沙箱 1GB 内存上限（OOM）—— 整月跑不动时按周用
+  `--since`/`--until` 分片，各 code 的 `sessions` 逐周求和即整月值（每个会话只落在唯一
+  窗口；边界时刻差 1ms 的极端情形可忽略，需要精确可在分片后核对会话总数）。在慢盘容器化
+  的 MySQL 上整月单条实测约 94s（已去除重复 JSON 解析与 NULL 数组构建），配
+  `--timeout 240` 可一次跑完；更慢的盘上同样建议分周。`sync coverage` 的内部预算已按
+  真库实测放宽到 300s（整月日分桶在该环境实测 89s）。
 - `query --custom-field` 只输出 code / label / 会话数，payload 不落输出；
   label 匹配不到为 `null`（不猜）；字段与选项表的关系以真实返回为准
   （用 `qiyu query --sql` 抽查一行 payload 可确认字段名）。

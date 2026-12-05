@@ -414,21 +414,27 @@ const MYSQL: QueryDialect = {
       : mysqlDayFromIsoKey(mysqlIsoKey(col))
   },
   customFieldAggSql(extra) {
-    // 形态（M8/M9 实测）：JSON_TABLE 展开 customFiled 数组（CASE 守卫对坏 payload 返回
-    // NULL → 空集不抛）；元素是 JSON 字符串时 JSON_EXTRACT 返回 NULL（与 DuckDB/PG 一致，
-    // 不需 SQLite 式的 type 守卫）；JSON_ARRAYAGG 不支持 DISTINCT → 内层 DISTINCT 子查询
-    // （对 (sid, code, desc) 去重后，同会话同 code 只贡献一次；跨会话重复原文保留，
-    // label 取 min 在 JS，无影响）；外层按 code 单行聚合。
+    // 形态（M8/M9/M19 实测）：JSON_TABLE 展开 customFiled 数组（CASE 守卫对坏 payload /
+    // 非数组返回 NULL → `JSON_TABLE(NULL, …)` 在 8.0.19 与 8.4 上都实测为**空集不抛**，
+    // 所以 WHERE 里不再重复 JSON_VALID/JSON_TYPE 守卫 —— 每行两次完整 JSON 解析纯属
+    // 重复劳动，真库（12.7 万会话）单月实测 316s → 158s；元素是 JSON 字符串时
+    // JSON_EXTRACT 返回 NULL（与 DuckDB/PG 一致，不需 SQLite 式的 type 守卫）。
+    // ⚠️ descriptions 不能再用 JSON_ARRAYAGG：它把 NULL 也编进数组（8.0.19 与 8.4 实测，
+    // 与 SQLite json_group_array 同病），真库整月实测产出 637KB 全 null 数组、耗时 316s。
+    // 改用 GROUP_CONCAT(DISTINCT JSON_QUOTE(d))（MySQL 的 GROUP_CONCAT 原生跳过 NULL）
+    // + CAST AS JSON：同库实测 94s、descriptions 30 字节，且 (code, sessions) 与旧形态
+    // 逐项一致。max_len 在沙箱会话建立时抬高（默认 1024 字节会截断）；截断多落在
+    // JSON 串中段 → CAST AS JSON 报错（响亮失败），不会静默少算 label。
     const guardedItems = 'CASE WHEN JSON_VALID(s."payload") THEN CASE '
       + "WHEN JSON_TYPE(JSON_EXTRACT(s.\"payload\", '$.customFiled')) = 'ARRAY' "
       + "THEN JSON_EXTRACT(s.\"payload\", '$.customFiled') END END"
     const where = [
-      'JSON_VALID(s."payload")',
-      "JSON_TYPE(JSON_EXTRACT(s.\"payload\", '$.customFiled')) = 'ARRAY'",
       "JSON_UNQUOTE(JSON_EXTRACT(jt.v, '$.name')) = ?",
       ...extra,
     ].join(' AND ')
-    return `SELECT t.code AS code, JSON_ARRAYAGG(t.d) AS descriptions, COUNT(DISTINCT t.sid) AS sessions `
+    const descs = "CAST(CONCAT('[', COALESCE(GROUP_CONCAT(DISTINCT JSON_QUOTE(t.d) "
+      + "ORDER BY JSON_QUOTE(t.d) SEPARATOR ','), ''), ']') AS JSON)"
+    return `SELECT t.code AS code, ${descs} AS descriptions, COUNT(DISTINCT t.sid) AS sessions `
       + 'FROM (SELECT DISTINCT s."session_id" AS sid, '
       + "JSON_UNQUOTE(JSON_EXTRACT(jt.v, '$.value')) AS code, "
       + "CAST(JSON_EXTRACT(jt.v, '$.description') AS CHAR) AS d "

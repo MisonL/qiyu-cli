@@ -142,12 +142,18 @@ describe('MySQL 方言 SQL 形态', () => {
     expect(mysql.dayBucketExpr('"stat_date"', 'iso-day')).toContain('86400000000.0')
     expect(mysql.dayBucketExpr('"stat_date"', 'iso-day')).not.toContain('CONVERT_TZ')
   })
-  it('custom-field 用 JSON_TABLE + DISTINCT 子查询（无 JSON_ARRAYAGG DISTINCT）', () => {
+  it('custom-field 用 JSON_TABLE + DISTINCT 子查询；descriptions 走 GROUP_CONCAT(DISTINCT JSON_QUOTE)（跳过 NULL）', () => {
     const sql = mysql.customFieldAggSql(["\"s\".\"startTime\" >= '2026-10-01'"])
     expect(sql).toContain('JSON_TABLE')
     expect(sql).toContain('SELECT DISTINCT')
-    expect(sql).toContain('JSON_ARRAYAGG(t.d)')
-    expect(sql).not.toContain('JSON_ARRAYAGG(DISTINCT')
     expect(sql).toContain('COUNT(DISTINCT t.sid)')
+    // 回归钉（M19）：JSON_ARRAYAGG 会把 NULL 编进数组（真库整月实测 637KB 全 null），
+    // MySQL 的 GROUP_CONCAT 原生跳过 NULL —— 这条 SQL 不许再出现 JSON_ARRAYAGG。
+    expect(sql).not.toContain('JSON_ARRAYAGG')
+    expect(sql).toContain('GROUP_CONCAT(DISTINCT JSON_QUOTE(t.d)')
+    expect(sql).toContain('CAST(CONCAT(')
+    // 冗余外守卫已移除（JSON_TABLE(NULL) 空集不抛，8.0.19/8.4 实测）——守卫只在 CASE 里。
+    expect(sql).not.toContain('JSON_VALID(s."payload") AND')
+    expect(sql.match(/JSON_VALID\(s\."payload"\)/g)).toHaveLength(1)
   })
 })
