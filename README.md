@@ -196,7 +196,14 @@ shell 历史与 `ps` 输出里）。它把配置写到 `~/.config/qiyu/config.js
   （DDL 隐式提交）——第一道防线是语句白名单，最终边界是只读账号授权（见下方
   「MySQL 权限建议」）；MySQL 无法给内建函数加 schema 前缀，库内同名存储函数可遮盖
   （权限层兜底）。数值形态差异：`0x10`/`1_0`/前导空白在 MySQL 判脏值（PostgreSQL 接受）；
-  日分桶走纯算术（`CONVERT_TZ` 对 1970 前值实测不可靠，弃用）。结果集同样 32 MiB 字节上限。
+  日分桶走纯算术（`CONVERT_TZ` 对 1970 前值实测不可靠，弃用）。无冒号时区偏移
+  （`+0800`）先经 `REGEXP_REPLACE` 归一为 `+08:00` 再 `CAST`（MySQL 对前者直接给 NULL，
+  不归一该形态的行会被静默排除）。sessions/表一律以 `utf8mb4_0900_bin` 建表——键比较
+  大小写敏感、NO PAD，与 PostgreSQL/DuckDB 语义一致（库默认排序规则多为大小写不敏感，
+  `A`/`a` 会在唯一键上相撞、把两条业务行静默合并）。会话建立时剥掉
+  `NO_BACKSLASH_ESCAPES`（该模式会翻转方言正则的字面量语义）。结果集同样有 32 MiB
+  字节上限——但检查发生在**驱动收完整个结果之后**：单条返回数百 MiB 的查询可能在检查
+  前就耗尽进程内存（pg 通道同款边界，后续以流式读取改进）。
 - ⚠️ `profiles.<name>.store.options` 的内层键**不做未知键校验**（内容由消费方解释）：在它里面把
   `knowledgeRobotIds` 拼成 `knowledgeRobotId` 不会被拒绝，只会静默不生效。改这一块时请对照
   上面的示例逐字核对。
@@ -295,8 +302,14 @@ GRANT SELECT ON <库名>.* TO 'qiyu_ro'@'%';
 -- 之后新建的表：重新 GRANT 或按库级授权（上面即库级）
 ```
 
-非 TLS 连接下 `caching_sha2_password`（8.0 默认插件）需要公钥交换，CLI 已开启
-`allowPublicKeyRetrieval`（信任服务器公钥）；生产建议走 TLS（连接串 `?ssl=…` 透传给驱动）。
+非 TLS 连接下 `caching_sha2_password`（8.0 默认插件）需要公钥交换，CLI 默认开启
+`allowPublicKeyRetrieval`（信任服务器公钥）；连接串里显式写 `?allowPublicKeyRetrieval=false`
+会以你的设置为准（驱动合并时对象选项优先于 URI，CLI 已按 URI 是否显式指定决定是否注入）。
+生产建议走 TLS（连接串 `?ssl=…` 透传给驱动）。
+
+`store init` 建库时的 DDL 在 MySQL 上是**隐式提交**的：init 进程若被中途杀死，可能留下
+半建状态（如 v10 迁移的 `sync_gaps_v10` 中间表），重跑可能因残留对象失败。MySQL 后端自
+0.7.0 引入、不存在跨版本升级的存量库——恢复方式是删掉该库重新 `store init`。
 
 ### `auth whoami` 能看到什么
 

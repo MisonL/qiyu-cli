@@ -51,11 +51,18 @@ function redactUserinfoPassword(p: string): string {
 }
 
 /**
- * 查询参数里的密码：node-postgres 会把 `?password=…`（及 `sslpassword`）当连接配置，
- * 实测能直接连上（2026-12-04）；mysql2 的 `?password=` 同理（C2-mysql §二）。
+ * 查询参数里的密码键：node-postgres 认 `?password=…` / `?sslpassword=…`（2026-12-04
+ * 实测能直接连上）；mysql2 的 `ConnectionConfig.parseUrl` 认 `password2` / `password3`
+ * / `passwordSha1` 等认证因子（2026-12-06 实测 SEKRET 探针：password2/password3/
+ * passwordSha1 均被读入配置；password1 本版本不解析，仍按口令处理）。列表取并集并
+ * **默认拒绝**：任何键名以 `password` 开头或等于 `sslpassword` 都脱敏。
  * 只替换**值**，其余字节原样保留（键名按解码后比较，大小写不敏感 ——
  * `?%70assword=x` 与 `?PASSWORD=x` 同样按密码处理）。
  */
+function isPasswordQueryKey(k: string): boolean {
+  const lower = k.toLowerCase()
+  return lower === 'sslpassword' || lower.startsWith('password')
+}
 function redactQueryPasswords(p: string): string {
   const q = p.indexOf('?')
   if (q === -1) return p
@@ -68,9 +75,29 @@ function redactQueryPasswords(p: string): string {
     let key = rawKey
     try { key = decodeURIComponent(rawKey) } catch { /* 保留原样 */ }
     const k = key.toLowerCase()
-    return k === 'password' || k === 'sslpassword' ? `${rawKey}=***` : pair
+    return isPasswordQueryKey(k) ? `${rawKey}=***` : pair
   })
   return p.slice(0, q + 1) + parts.join('&') + p.slice(end)
+}
+
+/**
+ * 连接串的查询参数里是否显式出现了某个键（键名按解码后、大小写不敏感比较——与
+ * `redactQueryPasswords` 同一解析规则）。用途：驱动合并时**对象选项优先于 URI 参数**
+ * （mysql2 `ConnectionConfig`，2026-12-05 实测），凡「用户写过就以用户为准」的选项
+ * （如 `allowPublicKeyRetrieval`）在传对象选项前先问这里。
+ */
+export function uriHasQueryKey(p: string, key: string): boolean {
+  const q = p.indexOf('?')
+  if (q === -1) return false
+  const hash = p.indexOf('#', q)
+  const end = hash === -1 ? p.length : hash
+  return p.slice(q + 1, end).split('&').some((pair) => {
+    const eq = pair.indexOf('=')
+    const rawKey = eq === -1 ? pair : pair.slice(0, eq)
+    let k = rawKey
+    try { k = decodeURIComponent(rawKey) } catch { /* 保留原样 */ }
+    return k.toLowerCase() === key.toLowerCase()
+  })
 }
 
 /**

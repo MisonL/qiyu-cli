@@ -139,6 +139,8 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
       const r = await s.run('SELECT 1 AS n')
       expect(r.rows).toEqual([{ n: 1 }])
       for (const sql of ['SELECT 1; SELECT 2', 'EXPLAIN ANALYZE SELECT 1',
+        "SELECT 1 /*! INTO OUTFILE '/tmp/x' */",
+        'SELECT /*+ SET_VAR(max_execution_time=0) */ SLEEP(1)',
         "SELECT 1 INTO OUTFILE '/tmp/x'", 'DELETE FROM sessions']) {
         await expect(s.run(sql), sql).rejects.toMatchObject({ kind: 'usage' })
       }
@@ -181,6 +183,9 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
       ['s5', p({ customFiled: { entry: { name: 'f', value: 'BAD' } } })],
       // 与 s1 的 description 原文相同：DISTINCT 去重后只保留一份，sessions 不重复计。
       ['s6', p({ customFiled: [{ name: 'f', value: 'A', description: [{ text: 'A-alpha' }] }] })],
+      // 显式 JSON null（Codex 2026-12-06 P2）：CAST 会给 'null' 字符串，必须映射回
+      // SQL NULL —— descriptions 里不得出现 "null"。
+      ['s7', p({ customFiled: [{ name: 'f', value: 'A', description: null }] })],
     ]
     for (const [sid, payload] of rows) {
       await c.query({ sql: 'INSERT INTO `sessions` (`session_id`, `payload`) VALUES (?, ?)', values: [sid, payload] })
@@ -193,7 +198,7 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
       const r = await s.run(sql, { params: ['f'] })
       expect(r.rows.map((x) => String(x.code))).toEqual(['A', 'B'])
       const [a, b] = r.rows as Array<Record<string, unknown>>
-      expect(Number(a!.sessions)).toBe(3) // s1/s2/s6 —— 含无 description 的 s2
+      expect(Number(a!.sessions)).toBe(4) // s1/s2/s6/s7 —— 含无 description 的 s2 与 JSON null 的 s7
       expect(Number(b!.sessions)).toBe(1)
       const da = a!.descriptions as unknown[]
       expect(Array.isArray(da)).toBe(true)
@@ -201,6 +206,79 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
       expect(da.map((d) => JSON.parse(String(d)))).toEqual([[{ text: 'A-alpha' }]])
       expect(b!.descriptions).toEqual([])
     } finally { await s.close() }
+  })
+
+  it('query() 拒绝事务控制；fire-and-forget 写操作被拒绝提交（CodeRabbit 2026-12-05）', async () => {
+    const url = await fresh()
+    expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })
+    // batchSize=1 → 多批写；不 await 时后续批次原本会越过 COMMIT 以自动提交落库。
+    const s: Store = await createMysqlStore({ backend: 'mysql', path: url, readOnlyRetryMs: 30000, batchSize: 1 }, 'rw')
+    try {
+      await expect(s.query('COMMIT')).rejects.toMatchObject({ kind: 'usage' })
+      await expect(s.query('  /* x */ ROLLBACK')).rejects.toMatchObject({ kind: 'usage' })
+      await expect(s.query('start transaction')).rejects.toMatchObject({ kind: 'usage' })
+      // 注：store 直查整数文法是 LONGLONG → bigNumberStrings 下给 '1'；沙箱的 LIMIT
+      // 包裹会把派生表物化成 INT → 数字 1。断言与形态无关。
+      expect(Number((await s.query('SELECT 1 AS n')).rows[0]!['n'])).toBe(1)
+      const before = await s.count('schema_version')
+      await expect(s.transaction(async (tx) => {
+        void tx.upsert('schema_version', [{ version: 9101 }, { version: 9102 }, { version: 9103 }])
+        return 'early'
+      })).rejects.toMatchObject({ kind: 'internal' })
+      // 迟到续体必须自拒：给本机容器一个网络往返的余量后，库内不得出现任何新行。
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      expect(await s.count('schema_version')).toBe(before)
+    } finally { await s.close() }
+  })
+
+  it('表排序规则为二进制 NO PAD：A 与 a 是不同主键（CodeRabbit 2026-12-05）', async () => {
+    const url = await fresh()
+    expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })
+    const c = await admin(url)
+    await c.query({ sql: 'INSERT INTO `sessions` (`session_id`) VALUES (?)', values: ['A'] })
+    await c.query({ sql: 'INSERT INTO `sessions` (`session_id`) VALUES (?)', values: ['a'] })
+    await c.end()
+    const s: Store = await createMysqlStore({ backend: 'mysql', path: url, readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    try { expect(await s.count('sessions')).toBe(2) } finally { await s.close() }
+  })
+
+  it('GROUP_CONCAT 边界截断必须响亮报错，不静默少元素（Codex 2026-12-06 P2）', async () => {
+    const url = await fresh()
+    expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })
+    const c = await admin(url)
+    const rows = [
+      ['s1', JSON.stringify({ customFiled: [{ name: 'f', value: 'A', description: [{ text: '1' }] }] })],
+      ['s2', JSON.stringify({ customFiled: [{ name: 'f', value: 'A', description: [{ text: '2' }] }] })],
+      ['s3', JSON.stringify({ customFiled: [{ name: 'f', value: 'A', description: [{ text: '3' }] }] })],
+    ]
+    for (const [sid, payload] of rows) {
+      await c.query({ sql: 'INSERT INTO `sessions` (`session_id`, `payload`) VALUES (?, ?)', values: [sid, payload] })
+    }
+    // 方言 SQL 用双引号标识符：管理连接必须与 CLI 会话同款 sql_mode
+    await c.query("SET SESSION sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES')")
+    // 把 max_len 压到元素边界以下（沙箱会话是 16 MiB，这里直接管理连接制造截断）
+    await c.query('SET SESSION group_concat_max_len = 7')
+    await expect(c.query({
+      sql: dialectFor('mysql').customFieldAggSql([]), values: ['f'],
+    })).rejects.toThrow(/Invalid JSON text/)
+    await c.end()
+  })
+
+  it('init 不再把 MySQL URI 当文件路径（cwd 不得出现 mysql: 目录；Codex 2026-12-06 P1）', async () => {
+    const url = await fresh()
+    const { mkdtempSync, readdirSync, rmSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const dir = mkdtempSync(join(tmpdir(), 'qiyu-cwd-'))
+    const prev = process.cwd()
+    process.chdir(dir)
+    try {
+      expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })
+      expect(readdirSync(dir)).toEqual([])
+    } finally {
+      process.chdir(prev)
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('读沙箱词法纯函数（本文件也跑一遍，不依赖容器）', () => {

@@ -3,6 +3,8 @@
 import { describe, expect, it } from 'vitest'
 import { isMysqlUri, isPostgresUri, isSqlUri, redactConnString } from '../../src/core/db-uri.js'
 import { parseMysqlVersion, mysqlDdlFor, mysqlColumnType, mysqlUpsertSql, mysqlJsonSafe } from '../../src/store/mysql.js'
+import { uriHasQueryKey } from '../../src/core/db-uri.js'
+import { rawTxControlAtStart } from '../../src/store/tx-control.js'
 import { analyzeStatement } from '../../src/query/sandbox-mysql.js'
 import { dialectFor } from '../../src/query/dialect.js'
 import { TABLES, tableByName } from '../../src/store/schema.js'
@@ -49,6 +51,10 @@ describe('MySQL DDL 类型映射（spec D7）', () => {
     const ddl = mysqlDdlFor(tableByName('schema_version')!)
     expect(ddl).toContain('"version" INT NOT NULL')
     expect(ddl).toContain('PRIMARY KEY ("version")')
+    // 回归钉（CodeRabbit 2026-12-05 major）：表级排序规则必须钉死为二进制、NO PAD ——
+    // 否则继承库默认 ai_ci 后「A」与「a」在唯一键上相等，ON DUPLICATE KEY UPDATE 会把
+    // 两条不同业务行静默合并。
+    expect(ddl).toContain('COLLATE=utf8mb4_0900_bin')
     // 25 张声明表都能生成 DDL（无未映射类型）
     for (const t of TABLES) expect(mysqlDdlFor(t)).toMatch(/^CREATE TABLE IF NOT EXISTS/)
   })
@@ -97,6 +103,27 @@ describe('MySQL 只读沙箱词法（analyzeStatement）', () => {
     ]) {
       expect(() => analyzeStatement(sql), sql).toThrow(/只读沙箱只放行/)
     }
+  })
+  it('可执行注释 /*! … */ 一律拒绝（内容会被服务端执行；CodeRabbit 2026-12-05 major）', () => {
+    // 旧行为：当普通注释跳过 —— `SELECT 1 /*! INTO OUTFILE '/x' */` 会躲过 INTO 判据
+    // 却被服务端执行；尾部形态还会被 stripTrailingSemicolon 从重写后的 SQL 里剥掉。
+    for (const sql of ["SELECT 1 /*! INTO OUTFILE '/x' */", 'SELECT 1 /*!40101 + 1 */', 'SELECT /*! WHERE 0 */ 1']) {
+      expect(() => analyzeStatement(sql), sql).toThrow(/可执行注释/)
+    }
+    // 普通块注释不受影响
+    expect(() => analyzeStatement('SELECT 1 /* plain */')).not.toThrow()
+  })
+  it('改写执行预算/会话语义的优化器提示被拒（Codex 2026-12-06 P1：SET_VAR 实测可关掉超时）', () => {
+    for (const sql of [
+      'SELECT /*+ SET_VAR(max_execution_time=0) */ SLEEP(1)',
+      'SELECT /*+ set_var(MAX_EXECUTION_TIME = 0) */ 1',
+      'SELECT /*+ MAX_EXECUTION_TIME(99999999) */ 1',
+      "SELECT /*+ SET_VAR(sql_mode='') */ 1",
+    ]) {
+      expect(() => analyzeStatement(sql), sql).toThrow(/优化器提示/)
+    }
+    // 只影响计划的提示放行
+    expect(() => analyzeStatement('SELECT /*+ NO_INDEX_MERGE(t) */ 1 FROM t')).not.toThrow()
   })
   it('多语句（含引号/注释内的分号不算）按判据拒绝或放行', () => {
     expect(() => analyzeStatement('SELECT 1; SELECT 2')).toThrow(/一次只接受一条语句/)
@@ -155,5 +182,45 @@ describe('MySQL 方言 SQL 形态', () => {
     // 冗余外守卫已移除（JSON_TABLE(NULL) 空集不抛，8.0.19/8.4 实测）——守卫只在 CASE 里。
     expect(sql).not.toContain('JSON_VALID(s."payload") AND')
     expect(sql.match(/JSON_VALID\(s\."payload"\)/g)).toHaveLength(1)
+  })
+})
+
+describe('查询参数口令脱敏（mysql2 认证因子键；Codex 2026-12-06 P1）', () => {
+  it('password / password1-3 / passwordSha1 / sslpassword 一律脱敏，值不落回显', () => {
+    for (const k of ['password', 'password1', 'password2', 'password3', 'passwordSha1', 'sslpassword', 'PASSWORD2']) {
+      const out = redactConnString(`mysql://u:p@h:3306/db?${k}=SEKRET&other=1`)
+      expect(out, k).not.toContain('SEKRET')
+      expect(out, k).toContain(`${k}=***`)
+      expect(out, k).toContain('other=1')
+    }
+    // 非口令键不受影响
+    expect(redactConnString('mysql://u:p@h/db?connectTimeout=10')).toContain('connectTimeout=10')
+  })
+})
+
+describe('uriHasQueryKey（驱动合并优先级的前提判据）', () => {
+  it('大小写/百分号编码/无查询参数', () => {
+    expect(uriHasQueryKey('mysql://u:p@h/db?allowPublicKeyRetrieval=false', 'allowPublicKeyRetrieval')).toBe(true)
+    expect(uriHasQueryKey('mysql://u:p@h/db?ALLOWPUBLICKEYRETRIEVAL=1', 'allowPublicKeyRetrieval')).toBe(true)
+    expect(uriHasQueryKey('mysql://u:p@h/db?%61llowPublicKeyRetrieval=false', 'allowPublicKeyRetrieval')).toBe(true)
+    expect(uriHasQueryKey('mysql://u:p@h/db?ssl=true', 'allowPublicKeyRetrieval')).toBe(false)
+    expect(uriHasQueryKey('mysql://u:p@h/db', 'allowPublicKeyRetrieval')).toBe(false)
+    // 值里含 & 的其它参数不误判
+    expect(uriHasQueryKey('mysql://u:p@h/db?a=1&b=2#frag', 'a')).toBe(true)
+  })
+})
+
+describe('rawTxControlAtStart（store.query 的事务控制闸门）', () => {
+  it('放行普通查询与字面量/', () => {
+    for (const ok of ['SELECT 1', '  select * from t', 'WITH x AS (SELECT 1) SELECT * FROM x',
+      "SELECT 'COMMIT'", 'SELECT 1 -- trailing', '(SELECT 1)']) {
+      expect(rawTxControlAtStart(ok), ok).toBe(false)
+    }
+  })
+  it('拒绝事务控制（含前导注释/空白）', () => {
+    for (const bad of ['COMMIT', 'commit', '  ROLLBACK', 'BEGIN', 'START TRANSACTION',
+      '-- x\nCOMMIT', '/* x */ COMMIT', '# x\nROLLBACK', 'END', 'ABORT']) {
+      expect(rawTxControlAtStart(bad), bad).toBe(true)
+    }
   })
 })

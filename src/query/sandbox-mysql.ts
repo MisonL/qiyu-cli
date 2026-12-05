@@ -21,7 +21,7 @@ import { DEFAULT_TIMEOUT_HINT } from './session.js'
 import { sandboxError } from './sandbox-error.js'
 import { deduplicateNames } from './column-names.js'
 import { isModuleNotFound } from '../store/retry.js'
-import { redactConnString } from '../core/db-uri.js'
+import { redactConnString, uriHasQueryKey } from '../core/db-uri.js'
 import { MYSQL_DRIVER_SPEC } from '../store/mysql.js'
 
 const MYSQL_PACKAGE = 'mysql2/promise'
@@ -88,8 +88,34 @@ function scanTokens(sql: string): { words: string[]; statements: number } {
       if (next === undefined || /[\s\u0000-\u001f]/.test(next)) { i = skipToEol(i); continue }
     }
     if (ch === '/' && sql[i + 1] === '*') {
-      // MySQL 块注释不嵌套（PostgreSQL 可嵌套——两个扫描器不共用是刻意的）。
+      // ⚠️ `/*! … */` 是**可执行**注释：服务端把内容按 SQL 执行（`/*!40101 … */` 是
+      // dump 形态）。若当普通注释跳过，`SELECT 1 /*! INTO OUTFILE '/x' */` 会躲过
+      // INTO 判据却被执行；若它出现在语句尾部，stripTrailingSemicolon 还会把它当注释
+      // 从重写后的 SQL 里剥掉、静默改变语义（CodeRabbit 2026-12-05 major）。一律拒绝。
+      if (sql[i + 2] === '!') {
+        throw sandboxError('usage', 'MySQL 可执行注释 `/*! … */` 的内容会被服务端按 SQL 执行，只读沙箱不支持', {
+          code: 'sandbox_blocked',
+          hint: '把注释里的 SQL 直接写出来（去掉 `/*!` 与 `*/`）；版本条件注释 `/*!40101 … */` 请改写为普通语句',
+        })
+      }
       const close = sql.indexOf('*/', i + 2)
+      if (sql[i + 2] === '+') {
+        // 优化器提示 `/*+ … */`（Codex 2026-12-06 P1）。两种必须拒绝：
+        // · MAX_EXECUTION_TIME(n) 直接抬高本语句的预算；
+        // · SET_VAR(…) 可在语句内存改任意会话系统变量 —— 实测 `SET_VAR(max_execution_time=0)`
+        //   让 SLEEP 跑满、会话超时失效；`SET_VAR(sql_mode=…)` 还能翻转 ANSI_QUOTES
+        //   语义。其余提示（JOIN 顺序等）只影响计划，放行。
+        const body = sql.slice(i + 3, close === -1 ? len : close)
+        if (/\bSET_VAR\s*\(/i.test(body) || /\bMAX_EXECUTION_TIME\s*\(/i.test(body)) {
+          throw sandboxError('usage', '会改写执行预算或会话语义的优化器提示（SET_VAR / MAX_EXECUTION_TIME）已被只读沙箱拒绝', {
+            code: 'sandbox_blocked',
+            hint: '去掉该提示；超时由沙箱的 --timeout 控制，会话变量由 CLI 固定',
+          })
+        }
+        i = close === -1 ? len : close + 2
+        continue
+      }
+      // MySQL 块注释不嵌套（PostgreSQL 可嵌套——两个扫描器不共用是刻意的）。
       i = close === -1 ? len : close + 2
       continue
     }
@@ -318,7 +344,9 @@ export async function openMysqlSandbox(cfg: StoreConfig, deps: MysqlSandboxDeps 
         charset: 'utf8mb4',
         timezone: 'Z',
         connectTimeout: 15_000,
-        allowPublicKeyRetrieval: true,
+        // 用户显式在连接串里写了 ?allowPublicKeyRetrieval=… 时不得覆盖（对象选项优先于
+        // URI —— 2026-12-05 实测 ConnectionConfig；那可能是有意的防 MITM 选择）。
+        ...(uriHasQueryKey(cfg.path, 'allowPublicKeyRetrieval') ? {} : { allowPublicKeyRetrieval: true }),
       })
     } catch (e) { throw openError(e, shown) }
     c.on?.('error', () => {
@@ -328,10 +356,14 @@ export async function openMysqlSandbox(cfg: StoreConfig, deps: MysqlSandboxDeps 
     try {
       // 会话前提：UTC 墙钟（方言 CAST 语义）+ ANSI_QUOTES（双引号标识符）+ 默认只读。
       await c.query({ sql: "SET time_zone = '+00:00'" })
-      await c.query({ sql: "SET SESSION sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES')" })
+      // 同时剥掉 NO_BACKSLASH_ESCAPES（CodeRabbit 2026-12-05 major）：扫描器与
+      // mysqlRegexBody 都以「反斜杠是转义符」为前提；该模式开着会让 `\\.` 形态的
+      // 正则字面量语义翻转（8.0.19/8.4 实测分数秒时间值会被形态判据静默排除）。
+      await c.query({ sql: "SET SESSION sql_mode = CONCAT(REPLACE(@@sql_mode, 'NO_BACKSLASH_ESCAPES', ''), ',ANSI_QUOTES')" })
       // custom-field 的 descriptions 聚合用 GROUP_CONCAT（它原生跳过 NULL，JSON_ARRAYAGG
-      // 不跳）；默认 1024 字节会截断 —— 多数截断落在 JSON 串中段，CAST AS JSON 会报错
-      // 而不是静默少算，但仍把上限抬到远高于现实值（去重后的 description 原文条数）。
+      // 不跳）；默认 1024 字节会截断。上限抬到远高于现实值（去重后的 description 原文
+      // 条数）；截断本身不靠这条 SET 兜底 —— dialect 侧有「JSON 元素数 == DISTINCT 非空
+      // description 数」的校验，截断（哪怕恰好落在元素边界）会让服务端报无效 JSON。
       await c.query({ sql: 'SET SESSION group_concat_max_len = 16777216' })
       await c.query({ sql: 'SET SESSION TRANSACTION READ ONLY' })
     } catch (e) {

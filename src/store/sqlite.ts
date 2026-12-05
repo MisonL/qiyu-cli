@@ -43,6 +43,7 @@ import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from '.
 import { SQLITE_OBJECT_KINDS_SQL, SQLITE_SV_COLUMNS_SQL, mapSqliteKindRows } from './catalog.js'
 import { planUpsert, upsertSql, upsertParams, assertUpsertRows } from './upsert.js'
 import { isModuleNotFound } from './retry.js'
+import { rawTxControlAtStart } from './tx-control.js'
 import { assertSqliteNodeVersion, sqliteDepError, sqliteNotInitialized, SQLITE_DRIVER_SPEC } from './sqlite-runtime.js'
 import { DEFAULTS } from './config.js'
 import { storeInitCommand } from '../output.js'
@@ -670,6 +671,13 @@ export async function createSqliteStore(
     },
     transaction,
     async query(sql: string, params?: unknown[]): Promise<QueryResult> {
+      // 托管回调里 query('COMMIT') 会把写入提前提交、报错也撤不回（见 tx-control.ts）。
+      // ⚠️ doQuery 的 `stmt.readonly` 判据挡不住它：better-sqlite3 对 COMMIT/BEGIN/
+      // ROLLBACK 的 readonly 都是 true（2026-12-05 实测）——事务控制不是「写库」。
+      if (rawTxControlAtStart(sql)) {
+        throw usage('query() 不接受事务控制语句（BEGIN/COMMIT/ROLLBACK/START TRANSACTION）：'
+          + '事务只能由 store.transaction() 管理')
+      }
       return withDb(() => doQuery(sql, params ?? []))
     },
     async close(): Promise<void> {

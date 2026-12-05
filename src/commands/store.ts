@@ -1,5 +1,5 @@
 // src/commands/store.ts
-import { isPostgresUri, redactConnString } from '../core/db-uri.js'
+import { isSqlUri, redactConnString } from '../core/db-uri.js'
 import { lstatSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { resolveStoreConfig, currentStoreEnv } from '../store/config.js'
@@ -137,7 +137,7 @@ function schemaVersionNumber(raw: unknown): { value: number; warning?: string } 
 /**
  * `store init` 的文件前置检查（spec §7.1 步骤 2；验收 41）——**只对文件后端调用**。
  *
- * postgres 的 path 是连接串、不是文件，调用方必须先用 `isPostgresUri` 跳过本函数
+ * SQL 连接串（postgres / mysql）的 path 不是文件，调用方必须先用 `isSqlUri` 跳过本函数
  * （2026-12-04 发布后自查：漏跳过时 `mkdirSync(dirname(URI))` 会建出目录名含明文
  * 密码的目录）。返回 null = 通过；否则返回已经渲染好错误信封的退出码。
  */
@@ -265,11 +265,12 @@ export async function storeCommand(argv: string[]): Promise<number> {
   const { config, configPath, configExists, profileFlag, backendFlag } = resolved
 
   if (sub === 'init') {
-    // ⚠️ postgres 的 path 是连接串，**不是文件**：文件前置检查必须整体跳过。
-    // 此前未跳过：lstat 对 URI 报 ENOENT 被放行，随后 `mkdirSync(dirname(URI))` 在
-    // 当前工作目录建出 `postgres:/<user>:<password>@host:port/` 目录（2026-12-04
-    // 发布后自查实测，目录名里就是明文密码）。
-    if (!isPostgresUri(config.path)) {
+    // ⚠️ postgres / mysql 的 path 是连接串，**不是文件**：文件前置检查必须整体跳过。
+    // 此前按 isPostgresUri 判：postgres 修过（2026-12-04 实测 `mkdirSync(dirname(URI))`
+    // 会在 cwd 建出目录名含明文密码的 `postgres:/…`），但 mysql 漏了同一判据 ——
+    // 2026-12-06 Codex 评审抓出 `mysql:` 目录真的被集成测试建出来。判据必须问
+    // 「是不是任一 SQL 连接串」（isSqlUri），新增后端 scheme 时只改 db-uri.ts 一处。
+    if (!isSqlUri(config.path)) {
       const blocked = fileStoreInitPrecheck(config.path)
       if (blocked !== null) return blocked
     }

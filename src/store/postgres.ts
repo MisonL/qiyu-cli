@@ -21,6 +21,7 @@ import { planUpsert, upsertSql, upsertParams, assertUpsertRows } from './upsert.
 import { isModuleNotFound } from './retry.js'
 import { translatePlaceholders } from '../core/placeholders.js'
 import { redactConnString } from '../core/db-uri.js'
+import { rawTxControlAtStart } from './tx-control.js'
 import { storeInitCommand } from '../output.js'
 import type { QueryResult, Store, StoreConfig, StoreMode, WriteTx } from './types.js'
 
@@ -507,6 +508,11 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
     },
     transaction,
     async query(sql: string, params?: unknown[]): Promise<QueryResult> {
+      // 托管回调里 query('COMMIT') 会把写入提前提交、报错也撤不回（见 tx-control.ts）。
+      if (rawTxControlAtStart(sql)) {
+        throw usage('query() 不接受事务控制语句（BEGIN/COMMIT/ROLLBACK/START TRANSACTION）：'
+          + '事务只能由 store.transaction() 管理')
+      }
       return withDb(() => doQuery(sql, params ?? []))
     },
     async close(): Promise<void> {

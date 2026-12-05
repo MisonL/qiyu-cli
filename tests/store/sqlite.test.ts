@@ -196,6 +196,16 @@ describe.skipIf(!SQLITE_OK)('transaction', () => {
     await s.close()
   })
 
+  it("query('COMMIT') 被拒：readonly 判据挡不住事务控制（better-sqlite3 实测 readonly=true）", async () => {
+    const p = join(tmp(), 'q.db')
+    const s = await open(p); await s.init()
+    for (const sql of ['COMMIT', 'begin', '  /* x */ ROLLBACK', 'START TRANSACTION']) {
+      await expect(s.query(sql), sql).rejects.toMatchObject({ kind: 'usage' })
+    }
+    expect((await s.query('SELECT 1 AS n')).rows).toEqual([{ n: 1 }])
+    await s.close()
+  })
+
   it('嵌套 → usage', async () => {
     const p = join(tmp(), 'q.db')
     const s = await open(p); await s.init()

@@ -25,7 +25,8 @@ import { objectKinds, isBaseTable, sameObjectName, type ObjectKind } from './obj
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
 import { planUpsert, assertUpsertRows, type UpsertPlan } from './upsert.js'
 import { isModuleNotFound } from './retry.js'
-import { redactConnString } from '../core/db-uri.js'
+import { redactConnString, uriHasQueryKey } from '../core/db-uri.js'
+import { rawTxControlAtStart } from './tx-control.js'
 import type { QueryResult, Store, StoreConfig, StoreMode, WriteTx } from './types.js'
 
 /** `mysql2` 包版本写法：读路径（sandbox-mysql.ts）复用同一文案。 */
@@ -93,7 +94,7 @@ function openFailure(e: unknown, path: string): never {
   if (code === 'ER_ACCESS_DENIED_ERROR') {
     throw mysqlError(`MySQL 认证失败：${shown}`, 'store_not_initialized',
       '检查连接串里的用户名/密码；服务端 8.0+ 的 caching_sha2_password 在非 TLS 连接下需要 '
-      + 'allowPublicKeyRetrieval（本 CLI 已开启）或为账号改用 mysql_native_password')
+      + 'allowPublicKeyRetrieval（本 CLI 默认开启，连接串可显式覆盖）或为账号改用 mysql_native_password')
   }
   if (code === 'ER_BAD_DB_ERROR' || code === 'ER_DBACCESS_DENIED_ERROR') {
     throw mysqlError(`MySQL 数据库不存在或当前用户无权访问：${shown}`, 'store_not_initialized',
@@ -177,7 +178,13 @@ export function mysqlDdlFor(t: TableDef): string {
     .map((c) => `"${c.name}" ${mysqlColumnType(t, c.name, c.type)}${c.nullable ? '' : ' NOT NULL'}`)
     .join(', ')
   const pk = t.primaryKey.map((k) => `"${k}"`).join(', ')
-  return `CREATE TABLE IF NOT EXISTS "${t.name}" (${cols}, PRIMARY KEY (${pk}))`
+  // ⚠️ 表级 COLLATE 必须显式钉死（CodeRabbit 2026-12-05 major）：不写就继承服务器/库的
+  // 默认排序规则（常见 utf8mb4_0900_ai_ci —— 大小写不敏感、尾部空格 PAD）。那样
+  // 「A」与「a」在唯一键上相等，ON DUPLICATE KEY UPDATE 会把两条不同的业务行静默合并。
+  // 0900_bin 是二进制、NO PAD，与 PG/DuckDB 的键比较语义一致（8.0.19 与 8.4 实测
+  // A / a / "A " 三个键互不冲突）。
+  return `CREATE TABLE IF NOT EXISTS "${t.name}" (${cols}, PRIMARY KEY (${pk})) `
+    + 'ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin'
 }
 
 /**
@@ -249,8 +256,11 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
       charset: 'utf8mb4',
       timezone: 'Z',
       connectTimeout: 15_000,
-      // caching_sha2_password 在非 TLS 连接下取公钥（认证失败文案里已说明）。
-      allowPublicKeyRetrieval: true,
+      // caching_sha2_password 在非 TLS 连接下需要取公钥（认证失败文案里已说明）。
+      // 驱动合并时**对象选项优先于 URI 参数**（2026-12-05 实测 ConnectionConfig）——
+      // 用户显式在连接串里写了 ?allowPublicKeyRetrieval=… 时不得覆盖（那可能是有意的
+      // 防 MITM 选择：拒绝未固定的公钥交换）。
+      ...(uriHasQueryKey(cfg.path, 'allowPublicKeyRetrieval') ? {} : { allowPublicKeyRetrieval: true }),
     })
   } catch (e) { openFailure(e, cfg.path) }
   // 空闲连接被服务端断开时驱动会 emit 'error'；没有监听器 Node 会终止进程（同 PG 的理由）。
@@ -268,10 +278,14 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
   }
   let closed = false
   let broken: Error | null = null
-  let activeTx: symbol | undefined
-  let txPending: symbol | undefined
+  // 事务令牌。用**可变对象**而不是裸 Symbol：`ended` 在事务收尾时置位，批间检查
+  // （assertTxAlive）据此拒绝迟到批次 —— 回调里没 await 的写操作若在事务结束后继续
+  // 下发，会以自动提交写进库、回滚也撤不回（duckdb 店的 ended 令牌同语义）。
+  interface TxToken { ended: boolean }
+  let activeTx: TxToken | undefined
+  let txPending: TxToken | undefined
   let lockHeld = false
-  const als = new AsyncLocalStorage<symbol>()
+  const als = new AsyncLocalStorage<TxToken>()
 
   const displayPath = redactConnString(cfg.path)
   const assertNotClosed = (): void => {
@@ -328,7 +342,9 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
   }
 
   const assertTxAlive = (): void => {
-    if (activeTx !== undefined && broken !== null) throw broken
+    if (activeTx === undefined) return
+    if (activeTx.ended) throw txEndedError()
+    if (broken !== null) throw broken
   }
 
   const withDb = <T>(fn: () => Promise<T> | T): Promise<T> => {
@@ -367,9 +383,13 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
       .sort()
   }
 
-  const doUpsert = async (t: TableDef, rows: Record<string, unknown>[]): Promise<number> => {
+  const doUpsert = async (t: TableDef, rows: Record<string, unknown>[], alive?: () => void): Promise<number> => {
     if (rows.length === 0) return 0
     assertTxAlive()
+    // 事务内调用时按**令牌**复查（CodeRabbit 2026-12-05 major）：assertTxAlive 只在
+    // activeTx 存在时生效，事务收尾后 activeTx 已置空 —— 没被 await 的写操作若在收尾后
+    // 继续下发批次，会以自动提交写库、回滚撤不回。令牌的 ended 一旦置位不再复位。
+    alive?.()
     const plan = planUpsert(t, rows)
     const rowsPerStmt = Math.max(1, cfg.batchSize)
     const countDelta = plan.nonKey.length === 0
@@ -378,6 +398,7 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
     for (let i = 0; i < plan.uniq.length; i += rowsPerStmt) {
       const batch = plan.uniq.slice(i, i + rowsPerStmt)
       assertTxAlive()
+      alive?.()
       const params = batch.flatMap((r) => plan.cols.map((k) => r[k] ?? null))
       try {
         if (broken !== null) throw broken
@@ -399,7 +420,7 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
     } catch (e) { translate(e, cfg.path) }
   }
 
-  const makeTx = (token: symbol): WriteTx => {
+  const makeTx = (token: TxToken, trackWrite: <T>(p: Promise<T>) => Promise<T>): WriteTx => {
     const assertProjection = (): void => {
       assertNotClosed()
       if (!als.getStore() || als.getStore() !== token) throw txEndedError()
@@ -409,14 +430,16 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
     return {
       tables: async () => { assertProjection(); return doTables() },
       count: async (name: string) => { assertProjection(); return doCount(name) },
-      upsert: async (name: string, rows: Record<string, unknown>[]) => {
+      upsert: (name: string, rows: Record<string, unknown>[]) => {
         assertProjection()
         const t = assertTable(name)
         assertUpsertRows(t, rows)
-        return doUpsert(t, rows)
+        return trackWrite(doUpsert(t, rows, () => {
+          if (token.ended) throw txEndedError()
+        }))
       },
-      delete: async (name: string, where: string, params?: unknown[]) => {
-        assertProjection(); return doDelete(name, where, params ?? [])
+      delete: (name: string, where: string, params?: unknown[]) => {
+        assertProjection(); return trackWrite(doDelete(name, where, params ?? []))
       },
       transaction: async () => { assertProjection(); throw usage('不得嵌套事务') },
     }
@@ -430,7 +453,20 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
       throw concurrentError()
     }
     if (txPending !== undefined) throw concurrentError()
-    const token = Symbol('tx')
+    const token: TxToken = { ended: false }
+    // 写操作的在途计数（CodeRabbit 2026-12-05 major）：回调里 fire-and-forget 的
+    // `tx.upsert(...)`（没 await）会在回调返回后才下发后续批次 —— 若照常 COMMIT，
+    // 那些批次会排在 COMMIT 之后、以自动提交落到库里，回滚也撤不回。判据：
+    // 回调返回时仍有在途写 → 拒绝提交；事务收尾把 token.ended 置位，迟到批次在
+    // 批间检查处被拒。若调用方从未 await 那个 Promise，它的拒绝由 trackWrite 预挂的
+    // 空 catch 消费，避免 unhandledRejection 把进程带走（真实错误已由这里统一报出）。
+    let inflight = 0
+    const trackWrite = <T>(p: Promise<T>): Promise<T> => {
+      inflight++
+      const settled = p.finally(() => { inflight-- })
+      void settled.catch(() => { /* 见上：可能被丢弃的 Promise，错误由事务收尾统一报出 */ })
+      return settled
+    }
     txPending = token
     try {
       return await runExclusive(async () => {
@@ -439,11 +475,21 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
           return await als.run(token, async () => {
             await doExec('START TRANSACTION', true)
             try {
-              const r = await fn(makeTx(token))
+              const r = await fn(makeTx(token, trackWrite))
               assertTxAlive()
+              if (inflight > 0) {
+                throw mysqlError(
+                  '事务回调返回时仍有未 await 的写操作 —— 已拒绝提交并回滚',
+                  'internal',
+                  '在事务回调里 await 每个写操作；不要 fire-and-forget（写操作会继续下发批次，'
+                    + '越过事务边界以自动提交落库）')
+              }
               await doExec('COMMIT', true)
               return r
             } catch (e) {
+              // 先置 ended 再 ROLLBACK：迟到批次若在回滚之后才被下发，必须被拒绝
+              // （ROLLBACK 之前的已下发批次仍在事务内，回滚会一并撤销）。
+              token.ended = true
               markBroken(e)
               try { await doExec('ROLLBACK', true) } catch (rollbackErr) {
                 markBroken(rollbackErr)
@@ -458,6 +504,7 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
         }
       })
     } finally {
+      token.ended = true
       txPending = undefined
     }
   }
@@ -578,6 +625,11 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
     },
     transaction,
     async query(sql: string, params?: unknown[]): Promise<QueryResult> {
+      // 托管回调里 query('COMMIT') 会把写入提前提交、报错也撤不回（见 tx-control.ts）。
+      if (rawTxControlAtStart(sql)) {
+        throw usage('query() 不接受事务控制语句（BEGIN/COMMIT/ROLLBACK/START TRANSACTION）：'
+          + '事务只能由 store.transaction() 管理')
+      }
       return withDb(() => doQuery(sql, params ?? []))
     },
     async close(): Promise<void> {
@@ -602,7 +654,10 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
     // ⚠️ 顺序敏感：CAST AS DATETIME 的 Z/偏移归一依赖会话时区为 UTC（spec M10）。
     await doExec("SET time_zone = '+00:00'", true)
     // 共享 SQL 的双引号标识符语义（spec M17）；dirty 时保留原 sql_mode 追加。
-    await doExec("SET SESSION sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES')", true)
+    // ⚠️ 同时剥掉 NO_BACKSLASH_ESCAPES：驱动的值转义恒按「反斜杠是转义符」生成，
+    // 该模式开着会让写入值里的反斜杠变成两个、方言正则里的 `\\.` 语义翻转
+    // （CodeRabbit 2026-12-05 major；8.0.19 与 8.4 实测剥离后设置可接受）。
+    await doExec("SET SESSION sql_mode = CONCAT(REPLACE(@@sql_mode, 'NO_BACKSLASH_ESCAPES', ''), ',ANSI_QUOTES')", true)
     if (mode === 'ro') {
       // 只读会话的第二道防线（同 PG）：默认事务只读；显式 START TRANSACTION READ WRITE
       // 仍可翻转，故它只是纵深防御的一层。

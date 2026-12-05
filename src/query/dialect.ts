@@ -348,7 +348,11 @@ const mysqlEpochKey = (col: string): string =>
   + `THEN ROUND(CAST(${col} AS DECIMAL(38,10))) END)`
 
 /** iso 键：会话 time_zone='+00:00' 下 CAST 把 Z/偏移归一为 UTC 墙钟（M10）。 */
-const mysqlIsoKey = (col: string): string => `CAST(${col} AS DATETIME(6))`
+// ⚠️ 无冒号的时区偏移（`+0800`，ISO_SHAPES 接受、DuckDB/PG 都能解析）在 MySQL 的
+// CAST 里是 NULL（8.0.19 与 8.4 实测）—— 不归一它，该形态的行会被形态判据**静默排除**。
+// 先 REGEXP_REPLACE 把行尾 ±HHMM 补成 ±HH:MM（无匹配原样通过；$1/$2 反引用两版本可用）。
+const mysqlIsoKey = (col: string): string =>
+  `CAST(REGEXP_REPLACE(${col}, '([+-][0-9]{2})([0-9]{2})$', '$1:$2') AS DATETIME(6))`
 
 /** 上海自然日索引（自比较键）：纯算术，pre-1970 也正确（M11 实测：-1/0/边界逐毫秒对）。 */
 const mysqlDayFromIsoKey = (key: string): string =>
@@ -423,8 +427,8 @@ const MYSQL: QueryDialect = {
     // 与 SQLite json_group_array 同病），真库整月实测产出 637KB 全 null 数组、耗时 316s。
     // 改用 GROUP_CONCAT(DISTINCT JSON_QUOTE(d))（MySQL 的 GROUP_CONCAT 原生跳过 NULL）
     // + CAST AS JSON：同库实测 94s、descriptions 30 字节，且 (code, sessions) 与旧形态
-    // 逐项一致。max_len 在沙箱会话建立时抬高（默认 1024 字节会截断）；截断多落在
-    // JSON 串中段 → CAST AS JSON 报错（响亮失败），不会静默少算 label。
+    // 逐项一致。max_len 在沙箱会话建立时抬高（默认 1024 字节会截断）；截断的检测见
+    // 下方 d_count 校验 —— 不能依赖「截断会产出非法 JSON」：落在元素边界时它是合法的。
     const guardedItems = 'CASE WHEN JSON_VALID(s."payload") THEN CASE '
       + "WHEN JSON_TYPE(JSON_EXTRACT(s.\"payload\", '$.customFiled')) = 'ARRAY' "
       + "THEN JSON_EXTRACT(s.\"payload\", '$.customFiled') END END"
@@ -432,15 +436,31 @@ const MYSQL: QueryDialect = {
       "JSON_UNQUOTE(JSON_EXTRACT(jt.v, '$.name')) = ?",
       ...extra,
     ].join(' AND ')
+    // ⚠️ 显式 JSON null 的 description 不能走 CAST：`CAST(JSON null AS CHAR)` 得到
+    // 4 个字符的 'null' 字符串，会被当成一份真实原文进 descriptions（Codex
+    // 2026-12-06 P2 实测）。按 JSON_TYPE='NULL' 映射回 SQL NULL（缺失路径本来就是
+    // SQL NULL，JSON_TYPE(NULL)=NULL 不走 THEN 分支，也被 GROUP_CONCAT 跳过）。
+    const d = "CASE WHEN JSON_TYPE(JSON_EXTRACT(jt.v, '$.description')) = 'NULL' THEN NULL "
+      + "ELSE CAST(JSON_EXTRACT(jt.v, '$.description') AS CHAR) END"
     const descs = "CAST(CONCAT('[', COALESCE(GROUP_CONCAT(DISTINCT JSON_QUOTE(t.d) "
       + "ORDER BY JSON_QUOTE(t.d) SEPARATOR ','), ''), ']') AS JSON)"
-    return `SELECT t.code AS code, ${descs} AS descriptions, COUNT(DISTINCT t.sid) AS sessions `
+    // ⚠️ GROUP_CONCAT 截断可能是**静默**的：max_len 恰落在元素边界时产出的仍是合法
+    // JSON、只是少元素（Codex 2026-12-06 P2 实测：max_len=7 时 ['a','b'] 全丢第三项）。
+    // 外层按「元素个数 == DISTINCT 非空 d 的个数」校验；不等就 CAST 一段非法 JSON
+    // 让服务端报错（响亮失败，不静默少算 label）。
+    return 'SELECT x.code AS code, '
+      + 'CASE WHEN JSON_LENGTH(x.descriptions) = x.d_count THEN x.descriptions '
+      + "ELSE CAST('group_concat truncated' AS JSON) END AS descriptions, "
+      + 'x.sessions AS sessions '
+      + 'FROM ('
+      + `SELECT t.code AS code, ${descs} AS descriptions, `
+      + 'COUNT(DISTINCT t.d) AS d_count, COUNT(DISTINCT t.sid) AS sessions '
       + 'FROM (SELECT DISTINCT s."session_id" AS sid, '
       + "JSON_UNQUOTE(JSON_EXTRACT(jt.v, '$.value')) AS code, "
-      + "CAST(JSON_EXTRACT(jt.v, '$.description') AS CHAR) AS d "
+      + `${d} AS d `
       + `FROM "sessions" AS s, JSON_TABLE(${guardedItems}, '$[*]' COLUMNS (v JSON PATH '$')) AS jt `
       + `WHERE ${where}) t `
-      + 'GROUP BY t.code ORDER BY t.code'
+      + 'GROUP BY t.code) x ORDER BY x.code'
   },
 }
 

@@ -25,6 +25,44 @@
 
 ### 修复
 
+- MySQL 后端的评审修正（CodeRabbit 2026-12-05 一轮，逐条实测核实后修复）：
+  - 只读沙箱拒绝 MySQL 可执行注释 `/*! … */`：其内容会被服务端按 SQL 执行——此前
+    `SELECT … /*! INTO OUTFILE … */` 能躲过 INTO 判据，语句尾部的可执行注释还会被
+    重写逻辑剥掉、静默改变语义。
+  - 会话建立时剥离 `NO_BACKSLASH_ESCAPES`：该模式开着会让方言正则字面量语义翻转
+    （分数秒时间值被静默排除），驱动的值转义也会失真（写者连接一并修正）。
+  - 建表钉死 `utf8mb4_0900_bin`：库默认排序规则多为大小写不敏感，`A`/`a` 在唯一键上
+    相等会让 `ON DUPLICATE KEY UPDATE` 静默合并两条业务行。
+  - 无冒号时区偏移（`+0800`）先归一再 `CAST`（MySQL 对前者直接给 NULL，该形态的行
+    此前会被时间过滤静默排除）。
+  - `store.query()` 拒绝原始事务控制语句（BEGIN/COMMIT/ROLLBACK/START TRANSACTION，
+    含前导注释形态）——托管事务回调里的 `COMMIT` 会把写入提前提交且回滚撤不回。
+    PostgreSQL 与 SQLite 店补上同一道闸门（`src/store/tx-control.ts` 唯一实现点；
+    better-sqlite3 对 COMMIT 的 `readonly` 实测为 true，原判据挡不住）。
+  - 事务回调里未 `await` 的写操作会使提交被拒绝并回滚（迟到批次按令牌拒绝下发，
+    不再越过事务边界以自动提交落库）。
+  - 连接串显式写了 `?allowPublicKeyRetrieval=…` 时不再被 CLI 的默认值覆盖
+    （对象选项优先于 URI 参数，实测确认后按「用户写过以用户为准」处理）。
+  - 删除 read-path-parity 里一段从未被引用的模块级 MySQL 辅助函数副本。
+- MySQL 后端第二轮评审修正（Codex 2026-12-06 独立报告，逐条实测核实后修复）：
+  - `store init` 的文件前置检查此前只按 `isPostgresUri` 跳过——MySQL URI 会进入
+    `mkdirSync(dirname(URI))`，在当前工作目录建出名字含**明文密码**的 `mysql:` 目录
+    （集成测试实测复现）。判据改为 `isSqlUri`（新增 scheme 只改 db-uri.ts 一处），
+    新增「空 cwd 下 init 后目录为空」回归。
+  - 只读沙箱拒绝会改写执行预算/会话语义的优化器提示（`SET_VAR(…)`、
+    `MAX_EXECUTION_TIME(…)`）：实测 `SET_VAR(max_execution_time=0)` 让 SLEEP 跑满、
+    会话超时失效（8.0.19 探针）。`SET_VAR(sql_mode=…)` 还能翻转 ANSI_QUOTES 语义。
+  - 查询参数口令脱敏扩到 mysql2 的认证因子键：`password1/2/3`、`passwordSha1`
+    （实测 SEKRET 探针确认 password2/password3/passwordSha1 会被驱动读入），
+    按「以 password 开头或 sslpassword」默认拒绝。
+  - custom-field 聚合：显式 JSON null 的 description 此前经 CAST 变成字符串
+    `"null"` 混入 descriptions——现按 `JSON_TYPE='NULL'` 映射回 SQL NULL；
+    GROUP_CONCAT 截断恰落在元素边界时此前会静默少元素——现按「JSON 元素数 ==
+    DISTINCT 非空描述数」校验，不等则让服务端报无效 JSON（响亮失败）。
+  - read-path-parity 的 MySQL 臂拆成独立 describe：不再被 better-sqlite3 的
+    Node 22 门槛遮蔽（CI 的 Node 20 job 也真跑），也不受前置臂断言失败短路。
+  - 设计稿 D7 的 PK 宽度与实现对齐（VARCHAR(191)，utf8mb4 下标索引前缀限制内）。
+
 - `queryObjectKinds` 在 postgres 后端误用了 DuckDB 的 `table_schema='main'` 目录 SQL
   （C2-mysql 工作期间发现的既有缺陷：PG 上的非基表漂移告警从未触发过）。现按后端选择
   目录 SQL（`current_schema()` / `DATABASE()`）。
