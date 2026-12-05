@@ -5,6 +5,40 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.7.0] - 2026-12-05
+
+### 新增
+
+- **MySQL 后端**（`--backend mysql` / `QIYU_STORE_BACKEND=mysql` / 配置 `store.backend`）：
+  写路径（`store init/status`、`sync` 全族）与读路径（`query` / `db` / `stats` / `resolve`
+  与 ticket 名字解析）全命令面。连接串 `mysql://user:pass@host:3306/db`；要求
+  **MySQL ≥ 8.0.19**（读路径依赖 `JSON_TABLE` 与 `INSERT … AS new`）。写者排他走连接级
+  命名锁 `GET_LOCK('qiyu:<库名>')`（第二个写者立即 `store_locked`，连接断开随服务端释放）；
+  读沙箱在 `START TRANSACTION READ ONLY` 内执行、服务端 `MAX_EXECUTION_TIME` 超时后可继续用。
+  方言层新增 MySQL 分支：时间键 `CAST(… AS DATETIME(6))` 在会话 UTC 下归一 Z/±偏移、
+  epoch-ms 严格正则守卫、日分桶纯算术（`CONVERT_TZ` 对 1970 前值实测不可靠，弃用）；
+  custom-field 走 `JSON_TABLE` + DISTINCT 子查询 + `JSON_ARRAYAGG`（MySQL 不支持聚合内
+  DISTINCT）。`stats fields` 的观测/形态 SQL 补 MySQL 支（键名经 `JSON_QUOTE` 拼成员段，
+  `a"b`/`x\y` 等特殊键实测可取）。skill 契约 8 → 9。
+- CI 增加 `mysql:8.4` service 跑集成批；`QIYU_TEST_MYSQL_URL` 开关，未设置时该批 skip 并注明。
+
+### 修复
+
+- `queryObjectKinds` 在 postgres 后端误用了 DuckDB 的 `table_schema='main'` 目录 SQL
+  （C2-mysql 工作期间发现的既有缺陷：PG 上的非基表漂移告警从未触发过）。现按后端选择
+  目录 SQL（`current_schema()` / `DATABASE()`）。
+
+### 测试
+
+- 新增 `tests/store/mysql-config.test.ts`：URI 判定与双处脱敏、版本下限、DDL 类型映射、
+  upsert 两种形态（no-op / `AS new`）、值归一、沙箱词法矩阵（转义/注释/OUTFILE/EXPLAIN
+  ANALYZE/多语句）、方言 SQL 形态。
+- 新增 `tests/store/mysql-integration.test.ts`（真 MySQL 8.4，`QIYU_TEST_MYSQL_URL`）：
+  init/status/db tables、upsert 收敛与事务原子、他人库指纹、沙箱拒绝集与超时后连接可继续、
+  空库上的 coverage/query 端到端。
+- `tests/parity/read-path-parity.test.ts` 扩为四方（duckdb / sqlite / postgres / mysql，
+  后两者按环境变量开关）；能力闸门测试改为四后端全放行 + 闭集外拒绝。
+
 ## [0.6.0] - 2026-12-04
 
 > 2026-12-04 发布：tag `v0.6.0`（指向 main `c9f806d`，ED25519 签名验证通过，双远端）

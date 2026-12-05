@@ -1977,7 +1977,7 @@ describe('duckdb —— 事务', () => {
     // 多语句守卫现在与关键字初筛无关地对**每次** execSql 生效；迁移若在**一次** exec 调用里
     // 塞两条 DDL，init 会把它拒掉、回滚、版本不推进（症状是「新库迁移到某一版就失败」）。
     // 判据：逐条交给真实驱动的 extractStatements，语句数必须为 1。
-    const { MIGRATIONS } = await import('../../src/store/schema.js')
+    const { MIGRATIONS, ddlFor } = await import('../../src/store/schema.js')
     const real = await import('@duckdb/node-api')
     const inst = await (real.DuckDBInstance.create as (...x: unknown[]) => Promise<{ connect: () => Promise<{ extractStatements: (s: string) => Promise<{ count: number }>; run: (s: string) => Promise<unknown>; closeSync?: () => void }>; closeSync?: () => void }>)(join(dir, 'mig.db'))
     const c = await inst.connect()
@@ -1985,9 +1985,12 @@ describe('duckdb —— 事务', () => {
     for (const m of MIGRATIONS) {
       const sqls: string[] = []
       await m.up(Object.assign(async (sql: string) => { sqls.push(sql); return undefined },
-        { addColumnIfMissing: async (table: string, column: string, type: string) => {
+        {
+          ddl: async (t: import('../../src/store/schema.js').TableDef) => { sqls.push(ddlFor(t)) },
+          addColumnIfMissing: async (table: string, column: string, type: string) => {
             sqls.push(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${type}`)
-        } }))
+          },
+        }))
       for (const sql of sqls) {
         const ex = await c.extractStatements(sql)
         if (ex.count !== 1) bad.push({ version: m.version, count: ex.count, sql: sql.slice(0, 80) })

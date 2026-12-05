@@ -70,7 +70,7 @@
      ——真持锁的写者会让 `sync status` 先退避等待，读到 `true` 说明是上一轮被强杀留下的
      残留章，重跑 `sync run` 即可；sqlite 后端上读者不被写者挡住，`true` 也可能就是正在
      进行的同步（对照 `range_status: pending` 与 `last_synced_at`），确认没有 qiyu 进程在
-     跑后仍是 `true` 才是残留章；postgres 后端上读者同样不被写者挡住（写者排他由会话级咨询锁
+     跑后仍是 `true` 才是残留章；postgres 后端上读者同样不被写者挡住（写者排他由咨询锁，mysql 后端同理由连接级 `GET_LOCK` 命名锁
      实现，第二个写者立即 `store_locked`），`true` 的读法同 sqlite。
 3. **真的没有数据**。
 

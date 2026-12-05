@@ -29,8 +29,8 @@
 | `kind: network` | 网络层故障（退出码 3）。检查网络后退避重试 |
 | `kind: unknown` | 未分类错误。按 message 判断，不要盲目重试 |
 | `kind: needs_confirmation` | 危险操作等待确认（退出码 4）。**停下**，向人类复述该操作及其目标；**绝不自动追加 `--yes`**。工单写族（`qiyu ticket create` 等 10 条子命令）在本错误里带 `error.preview`——那是**将要发送**的完整请求体，复述它并得到人类许可后才可重试；拿到 `ok:true` 后也要用只读接口复核工单状态（写端点信封从未实测） |
-| `kind: store_locked` | 本地库正被其他进程持有（同步进行中，或另一个只读会话；DuckDB 与 SQLite 的读者都会挡住写者的提交；postgres 后端上是**同一数据库**已有另一个写者——会话级咨询锁立即失败、不排队，读者不受影响）。退避后重试；期间可以先用已有数据做分析 |
-| `kind: store_not_initialized` | 本地库不可用（文件不存在 / 缺表 / 不是本 CLI 的库 / 文件已损坏 / 依赖未安装；postgres 后端另含连接失败：认证失败、库不存在、主机不可达）。**按 `hint` 行动**：只有 hint 指向 `qiyu store init` 时才跑它，再跑 `qiyu sync run`；**文件已损坏**时 hint 要求先备份该文件、再用 `--db` 指向新路径重建（对损坏文件原地跑 `store init` 修不好）；其余成因换 `--db`（文件后端换路径、postgres 换连接串）或按 hint 安装依赖，原样重跑 `store init` 无效 |
+| `kind: store_locked` | 本地库正被其他进程持有（同步进行中，或另一个只读会话；DuckDB 与 SQLite 的读者都会挡住写者的提交；postgres / mysql 后端上是**同一数据库**已有另一个写者——咨询锁/命名锁立即失败、不排队，读者不受影响）。退避后重试；期间可以先用已有数据做分析 |
+| `kind: store_not_initialized` | 本地库不可用（文件不存在 / 缺表 / 不是本 CLI 的库 / 文件已损坏 / 依赖未安装；postgres / mysql 后端另含连接失败：认证失败、库不存在或无权访问、主机不可达；mysql 另有版本过低 ≥8.0.19）。**按 `hint` 行动**：只有 hint 指向 `qiyu store init` 时才跑它，再跑 `qiyu sync run`；**文件已损坏**时 hint 要求先备份该文件、再用 `--db` 指向新路径重建（对损坏文件原地跑 `store init` 修不好）；其余成因换 `--db`（文件后端换路径、postgres 换连接串）或按 hint 安装依赖，原样重跑 `store init` 无效 |
 | `kind: query_timeout` | 查询超时。缩小时间窗口、减少分组列或降低 `--limit` 后重试 |
 | `kind: sync_not_run` | 还没有成功同步过。这个 kind **只由 `sync install` 的前置探测产出**（`sync status` 不产出它，水位全为 null 时按 `SKILL.md` 的开场协议处理）：先跑一次 `qiyu sync run` 让至少一个任务真正同步成功，再装调度 |
 

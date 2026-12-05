@@ -16,7 +16,7 @@ import { statsCommand } from '../../src/commands/stats.js'
 import { resolveCommand } from '../../src/commands/resolve.js'
 import { DB_ARG_REPLACE_NOTE } from '../../src/output.js'
 import type { BackendName } from '../../src/store/types.js'
-import { redactConnString } from '../../src/core/pg-uri.js'
+import { redactConnString } from '../../src/core/db-uri.js'
 
 vi.setConfig({ testTimeout: 120_000 })
 
@@ -144,8 +144,28 @@ describe.skipIf(!NODE_OK)('读路径跨后端 parity（duckdb / sqlite / postgre
   // PG 臂在独立数据库里建数据：写者咨询锁按数据库名加锁，schema 级隔离在分片并行时会
   // 互相 store_locked（2026-12-04 实测 2/4 片失败）；需要 QIYU_TEST_PG_URL 的用户有 CREATEDB。
   const PG_URL = process.env['QIYU_TEST_PG_URL']
-  const PG_PACKAGE = 'pg'
+  const MYSQL_URL = process.env['QIYU_TEST_MYSQL_URL']
+  const MYSQL_PACKAGE = 'mysql2/promise'
+
+/** MySQL 臂的数据装载/管理（参数化，值只来自测试夹具）。 */
+async function mysqlQuery(cs: string, sql: string, params: unknown[]): Promise<void> {
+  const mod = await import(MYSQL_PACKAGE) as { default?: { createConnection: (o: unknown) => Promise<unknown> }; createConnection?: (o: unknown) => Promise<unknown> }
+  const create = (mod.default as { createConnection: (o: unknown) => Promise<unknown> } | undefined)?.createConnection ?? mod.createConnection!
+  const c = await create({ uri: cs, allowPublicKeyRetrieval: true }) as {
+    query(o: { sql: string; values?: unknown[] }): Promise<unknown>
+    end(): Promise<void>
+  }
+  await c.query({ sql, values: params })
+  await c.end()
+}
+
+async function mysqlAdmin(cs: string, sql: string): Promise<void> {
+  await mysqlQuery(cs, sql, [])
+}
+
+const PG_PACKAGE = 'pg'
   const pgDatabases: string[] = []
+  const mysqlDatabases: string[] = []
   async function pgAdmin(sql: string): Promise<void> {
     const mod = await import(PG_PACKAGE) as { default?: { Client: new (cfg: unknown) => never }; Client?: new (cfg: unknown) => never }
     const Client = (mod.default as { Client: new (cfg: unknown) => never } | undefined)?.Client ?? mod.Client!
@@ -159,6 +179,9 @@ describe.skipIf(!NODE_OK)('读路径跨后端 parity（duckdb / sqlite / postgre
   afterEach(async () => {
     while (pgDatabases.length > 0) {
       try { await pgAdmin(`DROP DATABASE IF EXISTS ${pgDatabases.pop()!} WITH (FORCE)`) } catch { /* 清理不掩盖断言 */ }
+    }
+    while (mysqlDatabases.length > 0) {
+      try { await mysqlAdmin(MYSQL_URL!, `DROP DATABASE IF EXISTS \`${mysqlDatabases.pop()!}\``) } catch { /* 清理不掩盖断言 */ }
     }
   })
 
@@ -226,6 +249,48 @@ describe.skipIf(!NODE_OK)('读路径跨后端 parity（duckdb / sqlite / postgre
     expect(resolved.sqlite.code).toBe(resolved.duck.code)
     expect(norm(resolved.sqlite.json, 'sqlite', sqlite)).toEqual(norm(resolved.duck.json, 'duckdb', duck))
 
+    if (MYSQL_URL === undefined) return
+    // MySQL 臂（C2-mysql）：独立 database + 同夹具 + 与 duckdb 逐字段比对。
+    const myDb = `qiyu_parity_${process.pid}_${Date.now()}`.toLowerCase()
+    await mysqlAdmin(MYSQL_URL, `CREATE DATABASE \`${myDb}\``)
+    mysqlDatabases.push(myDb)
+    const myUrl = new URL(MYSQL_URL)
+    myUrl.pathname = '/' + myDb
+    const my = myUrl.toString()
+    const myStoreCode = await run(storeCommand, ['init', '--backend', 'mysql', '--db', my])
+    expect(myStoreCode.code, 'store init mysql').toBe(0)
+    for (const r of DAILY) {
+      await mysqlQuery(my, 'INSERT INTO `daily_overview` (`stat_date`,`payload`) VALUES (?,?)', [r.d, r.payload])
+    }
+    for (const r of SESSIONS) {
+      await mysqlQuery(my, 'INSERT INTO `sessions` (`session_id`,`userPhone`,`userName`,`startTime`,`session_type`,`payload`) VALUES (?,?,?,?,?,?)', [r.id, r.phone, r.name, r.start, r.type, r.payload])
+    }
+    for (const r of ATTENDANCE) {
+      await mysqlQuery(my, 'INSERT INTO `staff_attendance` (`staff_id`,`hour_ts`,`stat_date`) VALUES (?,?,?)', [r.staff, r.hour, r.hour.slice(0, 10)])
+    }
+    await mysqlQuery(my, 'INSERT INTO `staff` (`id`,`realname`,`status`) VALUES (?,?,?)', ['1001', '张三', '1'])
+    await mysqlQuery(my, 'INSERT INTO `tags` (`id`,`name`,`color`) VALUES (?,?,?)', ['t1', '标签', '#fff'])
+
+    const myTables = await run(dbCommand, ['tables', '--backend', 'mysql', '--db', my])
+    expect(myTables.code).toBe(0)
+    expect(norm(myTables.json, 'mysql', my, redactConnString(my))).toEqual(norm(tables.duck.json, 'duckdb', duck))
+    for (const table of ['daily_overview', 'sessions', 'staff']) {
+      const d = await run(dbCommand, ['describe', table, ...loc('duckdb', duck)])
+      const m = await run(dbCommand, ['describe', table, '--backend', 'mysql', '--db', my])
+      expect(norm(m.json, 'mysql', my, redactConnString(my)), table).toEqual(norm(d.json, 'duckdb', duck))
+    }
+    const qMy = await run(queryCommand, ['--table', 'daily_overview', ...since, '--backend', 'mysql', '--db', my])
+    expect(norm(qMy.json, 'mysql', my, redactConnString(my))).toEqual(norm(qDaily.duck.json, 'duckdb', duck))
+    const qMy2 = await run(queryCommand, ['--table', 'sessions', ...since, '--backend', 'mysql', '--db', my])
+    expect(norm(qMy2.json, 'mysql', my, redactConnString(my))).toEqual(norm(qSessions.duck.json, 'duckdb', duck))
+    const groupedMy = await run(queryCommand, ['--table', 'sessions', ...since, '--group-by', 'session_type', '--backend', 'mysql', '--db', my])
+    expect(norm(groupedMy.json, 'mysql', my, redactConnString(my))).toEqual(norm(grouped.duck.json, 'duckdb', duck))
+    const groupedTextMy = await run(queryCommand, ['--table', 'staff_attendance', '--group-by', 'staff_id', '--backend', 'mysql', '--db', my])
+    expect(norm(groupedTextMy.json, 'mysql', my, redactConnString(my))).toEqual(norm(groupedText.duck.json, 'duckdb', duck))
+    const statsMy = await run(statsCommand, ['fields', 'daily_overview', '--backend', 'mysql', '--db', my])
+    expect(norm(statsMy.json, 'mysql', my, redactConnString(my))).toEqual(norm(stats.duck.json, 'duckdb', duck))
+    const resolvedMy = await run(resolveCommand, ['--name', '张三', '--backend', 'mysql', '--db', my])
+    expect(norm(resolvedMy.json, 'mysql', my, redactConnString(my))).toEqual(norm(resolved.duck.json, 'duckdb', duck))
     if (PG_URL === undefined) return
     // PG 臂：与 duckdb 逐字段比对（norm() 把连接串/后端字样归一）。
     // 独立数据库（写者咨询锁按数据库名加锁；schema 级隔离在分片并行时会互相 store_locked）。
@@ -269,8 +334,27 @@ describe.skipIf(!NODE_OK)('读路径跨后端 parity（duckdb / sqlite / postgre
     expect(norm(statsPg.json, 'postgres', pg, redactConnString(pg))).toEqual(norm(stats.duck.json, 'duckdb', duck))
     const resolvedPg = await run(resolveCommand, ['--name', '张三', '--backend', 'postgres', '--db', pg])
     expect(norm(resolvedPg.json, 'postgres', pg, redactConnString(pg))).toEqual(norm(resolved.duck.json, 'duckdb', duck))
+
   })
 })
+
+const MYSQL_PACKAGE = 'mysql2/promise'
+
+/** MySQL 臂的数据装载/管理（参数化，值只来自测试夹具）。 */
+async function mysqlQuery(cs: string, sql: string, params: unknown[]): Promise<void> {
+  const mod = await import(MYSQL_PACKAGE) as { default?: { createConnection: (o: unknown) => Promise<unknown> }; createConnection?: (o: unknown) => Promise<unknown> }
+  const create = (mod.default as { createConnection: (o: unknown) => Promise<unknown> } | undefined)?.createConnection ?? mod.createConnection!
+  const c = await create({ uri: cs, allowPublicKeyRetrieval: true }) as {
+    query(o: { sql: string; values?: unknown[] }): Promise<unknown>
+    end(): Promise<void>
+  }
+  await c.query({ sql, values: params })
+  await c.end()
+}
+
+async function mysqlAdmin(cs: string, sql: string): Promise<void> {
+  await mysqlQuery(cs, sql, [])
+}
 
 const PG_PACKAGE = 'pg'
 

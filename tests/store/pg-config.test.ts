@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach } from 'vitest'
 import { resolveStoreConfig } from '../../src/store/config.js'
-import { isPostgresUri, redactConnString } from '../../src/core/pg-uri.js'
+import { isPostgresUri, redactConnString } from '../../src/core/db-uri.js'
 import { storeLocationOf, storeLocationFromFlags, storeInitCommand, syncRunCommand, dbTablesCommand } from '../../src/output.js'
 import { statGuard } from '../../src/commands/store-precheck.js'
 

@@ -135,6 +135,12 @@ describe('skill 文档', () => {
         file: 'protocols.md',
         pattern: /## 6\. 按月取数（月报）与覆盖自检/,
       },
+      {
+        since: 9,
+        name: 'C2-mysql：mysql 后端的 locked / store_not_initialized 语义（GET_LOCK，读者不被挡）',
+        file: 'protocols.md',
+        pattern: /mysql 后端同理由连接级 `GET_LOCK` 命名锁/,
+      },
     ]
 
     it('标记条数 == 契约号 - 1（版本 1 为初版，无标记）', () => {

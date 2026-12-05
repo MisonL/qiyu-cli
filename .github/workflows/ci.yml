@@ -28,6 +28,19 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres -d qiyu_ci"
           --health-interval 5s --health-timeout 5s --health-retries 10
+      # C2-mysql：集成批需要真 MySQL ≥8.0.19；job 内合成口令，无真实凭据。
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci_probe_pw
+          MYSQL_DATABASE: qiyu_ci
+          MYSQL_USER: qiyu_ci_user
+          MYSQL_PASSWORD: ci_probe_pw
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -u root -pci_probe_pw"
+          --health-interval 10s --health-timeout 5s --health-retries 12
     strategy:
       fail-fast: false
       matrix:
@@ -65,6 +78,7 @@ jobs:
         env:
           QIYU_TEST_SHARDS: 1
           QIYU_TEST_PG_URL: postgres://postgres:ci_probe_pw@127.0.0.1:5432/qiyu_ci
+          QIYU_TEST_MYSQL_URL: mysql://qiyu_ci_user:ci_probe_pw@127.0.0.1:3306/qiyu_ci
 
   # Windows 专用最小 job（0.2.4）：读面三态探测与写序的**纯函数层**在 Windows 上也要绿。
   # 只跑 win-acl 三个文件（含一个真实执行 PowerShell 写序的 e2e）——其余用例含 POSIX

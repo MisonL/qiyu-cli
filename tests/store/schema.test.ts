@@ -149,10 +149,16 @@ describe('ddlFor —— 生成建表语句', () => {
 
 const execRec = (sink: string[]) => Object.assign(
   async (sql: string) => { sink.push(sql) },
-  { addColumnIfMissing: async (table: string, column: string, type: string) => {
-      // DuckDB 方言的等价 SQL —— 本文件只断言迁移正文的语义序列。
+  {
+    // DuckDB 方言的等价 SQL —— 本文件只断言迁移正文的语义序列。
+    ddl: async (t: { name: string; columns: Array<{ name: string; type: string; nullable: boolean }>; primaryKey: string[] }) => {
+      const cols = t.columns.map((c) => `"${c.name}" ${c.type}${c.nullable ? '' : ' NOT NULL'}`).join(', ')
+      sink.push(`CREATE TABLE IF NOT EXISTS "${t.name}" (${cols}, PRIMARY KEY (${t.primaryKey.map((k) => `"${k}"`).join(', ')}))`)
+    },
+    addColumnIfMissing: async (table: string, column: string, type: string) => {
       sink.push(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${type}`)
-  } },
+    },
+  },
 )
 
 describe('MIGRATIONS —— 迁移', () => {
@@ -199,7 +205,7 @@ describe('MIGRATIONS —— 迁移', () => {
     const ran: string[] = []
     const m10 = MIGRATIONS.find((m) => m.version === 10)!
     await m10.up(execRec(ran))
-    expect(ran[0]).toMatch(/CREATE TABLE "sync_gaps_v10"[\s\S]*"reason" VARCHAR NOT NULL/)
+    expect(ran[0]).toMatch(/CREATE TABLE IF NOT EXISTS "sync_gaps_v10"[\s\S]*"reason" VARCHAR NOT NULL/)
     expect(ran[1]).toMatch(/COALESCE\("reason", 'unknown'\)/)
     expect(ran[2]).toMatch(/DROP TABLE "sync_gaps"/)
     expect(ran[3]).toMatch(/ALTER TABLE "sync_gaps_v10" RENAME TO "sync_gaps"/)

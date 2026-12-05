@@ -65,7 +65,7 @@ describe('dialectFor · SQLite 输出形态', () => {
   })
 
   it('闭集外的后端直接报错（读路径闸门之外的代码 bug）', () => {
-    expect(() => dialectFor('mysql' as never)).toThrow(/没有 mysql 的 SQL 方言/)
+    expect(() => dialectFor('oracle' as never)).toThrow(/没有 oracle 的 SQL 方言/)
   })
 })
 

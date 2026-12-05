@@ -37,26 +37,26 @@ afterEach(() => {
 })
 const errorOf = (): Record<string, unknown> => (JSON.parse(out) as { error: Record<string, unknown> }).error
 
-describe('能力闸门：闭集内放行、闭集外拒绝', () => {
-  it('duckdb / sqlite / postgres 都在放行集里', () => {
-    expect([...READ_SANDBOX_BACKENDS].sort()).toEqual(['duckdb', 'postgres', 'sqlite'])
-    for (const backend of ['duckdb', 'sqlite', 'postgres'] as const) {
+describe('能力闸门：C2 收口后 BackendName 闭集 = 全集，全部放行', () => {
+  it('duckdb / sqlite / postgres / mysql 都在放行集里', () => {
+    expect([...READ_SANDBOX_BACKENDS].sort()).toEqual(['duckdb', 'mysql', 'postgres', 'sqlite'])
+    for (const backend of ['duckdb', 'sqlite', 'postgres', 'mysql'] as const) {
       expect(() => assertReadPathBackend(
         { backend, path: '/tmp/x', readOnlyRetryMs: 30000, batchSize: 1000 }, 'query',
       )).not.toThrow()
     }
   })
 
-  it('闭集外后端（C2-mysql 未交付）：usage + 点名后端与两条出路', () => {
+  it('闭集外（未实现的后端名）：usage + 点名后端与两条出路', () => {
     let caught: unknown
     try {
       assertReadPathBackend(
-        { backend: 'mysql' as never, path: 'conn', readOnlyRetryMs: 30000, batchSize: 1000 }, 'db',
+        { backend: 'oracle' as never, path: 'conn', readOnlyRetryMs: 30000, batchSize: 1000 }, 'db',
       )
     } catch (e) { caught = e }
     const e = caught as { kind?: string; message?: string; hint?: string }
     expect(e.kind).toBe('usage')
-    expect(String(e.message)).toContain('mysql')
+    expect(String(e.message)).toContain('oracle')
     expect(String(e.message)).toContain('db')
     expect(String(e.hint)).toContain('--backend duckdb')
     expect(String(e.hint)).toContain('--backend sqlite')

@@ -161,7 +161,7 @@ shell 历史与 `ps` 输出里）。它把配置写到 `~/.config/qiyu/config.js
   `store` 内只认上面那五个键。**没有 `store` 这一层之外的简写** —— 例如
   `knowledgeRobotIds` 必须在 `profiles.<name>.store.options` 里，放到 `profiles.<name>` 下会被拒绝。
 - **存储后端**：`profiles.<name>.store.backend`（或 `--backend` / `QIYU_STORE_BACKEND`）取
-  `duckdb`（默认）、`sqlite` 或 `postgres`。sqlite 后端把同一个 `Store` 契约落到一个 SQLite 文件上（默认
+  `duckdb`（默认）、`sqlite`、`postgres` 或 `mysql`。sqlite 后端把同一个 `Store` 契约落到一个 SQLite 文件上（默认
   `~/.qiyu/sqlite/qiyu.sqlite`，`--db` / `profiles.<name>.store.path` 照常可覆盖；后端
   **不按文件后缀推断**，只认这三层配置）。
   ⚠️ `sqlite` 后端要求 **Node ≥ 22**（驱动 `better-sqlite3` 13.x 的 engines 下限；它在
@@ -186,6 +186,17 @@ shell 历史与 `ps` 输出里）。它把配置写到 `~/.config/qiyu/config.js
   护栏；本护栏在结果缓冲后检查，行数已被 LIMIT 限制，单行极大值仍可能先占内存）；
   `json/jsonb` 列（仅 `--sql` 通道）按对象返回（DuckDB 为字符串形态）。
 
+- **MySQL 后端**：`--db` / `profiles.<name>.store.path` 直接写连接串
+  （`mysql://user:pass@host:3306/db`），不是文件路径；要求 **MySQL ≥ 8.0.19**（读路径依赖
+  `JSON_TABLE` 与 `INSERT … AS new`）。写路径靠连接级命名锁 `GET_LOCK('qiyu:<库名>')`——同一
+  数据库的第二个写者立即报 `store_locked`（不排队），进程退出/被杀时锁随连接释放；读者不受
+  写者影响。读路径经三层只读沙箱：每次查询在 `START TRANSACTION READ ONLY` 事务里执行、
+  语句白名单与其余后端相同（另含 `INTO OUTFILE`/`INTO DUMPFILE` 拒绝）、超时由服务端
+  `MAX_EXECUTION_TIME` 取消（连接随后仍可用）。⚠️ **诚实边界**：MySQL 的只读事务挡不住 DDL
+  （DDL 隐式提交）——第一道防线是语句白名单，最终边界是只读账号授权（见下方
+  「MySQL 权限建议」）；MySQL 无法给内建函数加 schema 前缀，库内同名存储函数可遮盖
+  （权限层兜底）。数值形态差异：`0x10`/`1_0`/前导空白在 MySQL 判脏值（PostgreSQL 接受）；
+  日分桶走纯算术（`CONVERT_TZ` 对 1970 前值实测不可靠，弃用）。结果集同样 32 MiB 字节上限。
 - ⚠️ `profiles.<name>.store.options` 的内层键**不做未知键校验**（内容由消费方解释）：在它里面把
   `knowledgeRobotIds` 拼成 `knowledgeRobotId` 不会被拒绝，只会静默不生效。改这一块时请对照
   上面的示例逐字核对。
@@ -271,6 +282,22 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO qiyu_ro;
 使用的完整连接串。无密码的连接串（密码走 `PGPASSWORD` / `.pgpass`）原样回显，可直接执行。
 `sync install` 写出的调度条目一律 `0600`（条目里可能嵌入连接串密码）。
 
+### MySQL 权限建议
+
+只读命令应使用**只有 SELECT 权限的账号**：语句白名单与只读事务是第一、二道防线，权限是最终
+边界（MySQL 的只读事务**挡不住 DDL**，见上方后端说明；高权限账号仍可读服务器文件）。
+写路径（`store init` / `sync`）用单独账号，授予目标库的建表与读写权限。最小只读账号示例
+（库名按实际替换）：
+
+```sql
+CREATE USER 'qiyu_ro'@'%' IDENTIFIED BY '<密码>';
+GRANT SELECT ON <库名>.* TO 'qiyu_ro'@'%';
+-- 之后新建的表：重新 GRANT 或按库级授权（上面即库级）
+```
+
+非 TLS 连接下 `caching_sha2_password`（8.0 默认插件）需要公钥交换，CLI 已开启
+`allowPublicKeyRetrieval`（信任服务器公钥）；生产建议走 TLS（连接串 `?ssl=…` 透传给驱动）。
+
 ### `auth whoami` 能看到什么
 
 > ⚠️ `whoami` **只检查凭证是否存在**，不校验它是否有效——一个拼错的 AppKey 同样返回
@@ -317,7 +344,7 @@ qiyu api call <id> [--body <JSON>] [--yes] [--no-validate] [--strict]
                                      调用接口
 qiyu api schema <id>                 查看接口参数表与响应形状
 qiyu store init [--db <path>] [--profile <name>] [--backend <name>]
-                                     初始化本地数据库（默认 duckdb，可用 --backend sqlite / postgres）
+                                     初始化本地数据库（默认 duckdb，可用 --backend sqlite / postgres / mysql）
 qiyu store status [--db <path>] [--profile <name>] [--backend <name>]
                                      查看数据库状态与各表行数
 qiyu sync tasks                      列出全部同步任务（含敏感列清单）与不支持的数据集
