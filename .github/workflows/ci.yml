@@ -59,6 +59,13 @@ jobs:
       # npm ci 会执行 prepare（= npm run build），构建失败在此暴露。
       - run: npm ci
 
+      # 测试按独立 database 隔离；service 默认只授予应用账号单库权限 —— 像 PG 的
+      # CREATEDB 一样补授权（脚本见 scripts/ci-mysql-grant.mjs，口令为 job 内合成值）。
+      - name: grant mysql test user database rights
+        env:
+          CI_MYSQL_ROOT_PASSWORD: ci_probe_pw
+        run: node scripts/ci-mysql-grant.mjs
+
       - run: npm run typecheck
 
       # 发布产物门禁（gap 5 / [42]）：npm test 直接 import src/**，构建脚本退化时
