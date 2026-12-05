@@ -210,22 +210,36 @@ describe('uriHasQueryKey（驱动合并优先级的前提判据）', () => {
   })
 })
 
-describe('rawTxControlAtStart（store.query 的事务控制闸门）', () => {
+describe('rawTxControlAtStart（store.query 的事务控制闸门；注释语义按方言）', () => {
   it('放行普通查询与字面量/', () => {
     for (const ok of ['SELECT 1', '  select * from t', 'WITH x AS (SELECT 1) SELECT * FROM x',
       "SELECT 'COMMIT'", 'SELECT 1 -- trailing', '(SELECT 1)']) {
-      expect(rawTxControlAtStart(ok), ok).toBe(false)
+      for (const d of ['postgres', 'mysql', 'sqlite'] as const) {
+        expect(rawTxControlAtStart(ok, d), `${d}: ${ok}`).toBe(false)
+      }
     }
   })
   it('拒绝事务控制（含前导注释/空白）', () => {
     for (const bad of ['COMMIT', 'commit', '  ROLLBACK', 'BEGIN', 'START TRANSACTION',
-      '-- x\nCOMMIT', '/* x */ COMMIT', '# x\nROLLBACK', 'END', 'ABORT',
-      // 回归钉（复评 2026-12-06 P1）：MySQL 块注释**不嵌套** —— 第一个 */ 就结束，
-      // 后面的 COMMIT 会被执行。按 PG 嵌套语义扫描会把它当注释内容漏判。
-      '/* outer /* inner */ COMMIT', '/* a /* b /* c */ COMMIT']) {
-      expect(rawTxControlAtStart(bad), bad).toBe(true)
+      '-- x\nCOMMIT', '/* x */ COMMIT', '# x\nROLLBACK', 'END', 'ABORT']) {
+      for (const d of ['postgres', 'mysql', 'sqlite'] as const) {
+        expect(rawTxControlAtStart(bad, d), `${d}: ${bad}`).toBe(true)
+      }
     }
-    // 注释后不是事务控制照常放行
-    expect(rawTxControlAtStart('/* outer /* inner */ SELECT 1')).toBe(false)
+  })
+  it('MySQL/SQLite 非嵌套：`/* a /* b */ COMMIT` 的 COMMIT 会被执行（复评 P1）', () => {
+    for (const d of ['mysql', 'sqlite'] as const) {
+      expect(rawTxControlAtStart('/* outer /* inner */ COMMIT', d), d).toBe(true)
+      expect(rawTxControlAtStart('/* a /* b /* c */ COMMIT', d), d).toBe(true)
+      expect(rawTxControlAtStart('/* outer /* inner */ SELECT 1', d), d).toBe(false)
+    }
+  })
+  it('PostgreSQL 可嵌套：`/* a /* b */ */ COMMIT` 须拒绝，嵌套未闭合则整条是注释（复评 P1）', () => {
+    // 合法 PG：外层注释完整闭合后才是 COMMIT（真实 PG 15 容器执行成功）
+    expect(rawTxControlAtStart('/* outer /* inner */ */ COMMIT', 'postgres')).toBe(true)
+    // `/* a /* b */ COMMIT` 在 PG 里外层未闭合（COMMIT 在注释内）→ 不是事务控制
+    expect(rawTxControlAtStart('/* outer /* inner */ COMMIT', 'postgres')).toBe(false)
+    // 同一串在 MySQL 语义下是 COMMIT —— 两侧语义确实相反
+    expect(rawTxControlAtStart('/* outer /* inner */ COMMIT', 'mysql')).toBe(true)
   })
 })

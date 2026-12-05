@@ -71,6 +71,12 @@
   - custom-field 截断哨兵的 d_count 改用 `COUNT(DISTINCT JSON_QUOTE(t.d))` 与
     GROUP_CONCAT 同一 binary 判据：`COUNT(DISTINCT t.d)` 走连接 ci 排序规则会把
     仅大小写不同的合法 description（x/X）合成一个、被哨兵误报成截断（实测复现）。
+- 复评三追加（Codex 2026-12-06 第三轮：同一修复在 PG 侧的反向回归）：
+  - 事务闸门的块注释嵌套语义按**方言分开**：MySQL/SQLite 不嵌套（第一个 `*/`
+    结束）、PostgreSQL 可嵌套。上一轮统一成非嵌套后，PG 的合法形态
+    `/* a /* b */ */ COMMIT` 会留下一段 `*/ COMMIT` 匹配不上、闸门放行
+    （真实 PG 容器执行成功，复评实测）——`rawTxControlAtStart` 现要求显式传
+    方言，三家店的调用点各自传入；PG 与 MySQL 各有真实回归钉。
 
 - `queryObjectKinds` 在 postgres 后端误用了 DuckDB 的 `table_schema='main'` 目录 SQL
   （C2-mysql 工作期间发现的既有缺陷：PG 上的非基表漂移告警从未触发过）。现按后端选择

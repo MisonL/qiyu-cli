@@ -106,6 +106,21 @@ describePg('PostgreSQL Store 写路径', () => {
     expect(await s.count('tags')).toBe(0)
   })
 
+  it('query() 拒绝事务控制；PG 嵌套注释形态不得漏判（复评 2026-12-06 P1）', async () => {
+    const { cfg } = await setup()
+    const s = await open(cfg)
+    await s.init()
+    for (const sql of [
+      'COMMIT', 'begin', '  /* x */ ROLLBACK',
+      // PG 块注释**可嵌套**：第一个 */ 只是内层结束，外层闭合后才是 COMMIT。
+      // 真实 PG 15 容器执行该串成功（复评实测）——闸门必须按嵌套语义判。
+      '/* outer /* inner */ */ COMMIT',
+    ]) {
+      await expect(s.query(sql), sql).rejects.toMatchObject({ kind: 'usage' })
+    }
+    expect((await s.query('SELECT 1 AS n')).rows).toEqual([{ n: 1 }])
+  })
+
   it('事务回调吞掉语句错误 → COMMIT 实为 ROLLBACK，transaction 必须拒绝', async () => {
     const { cfg } = await setup()
     const s = await open(cfg)

@@ -626,7 +626,7 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
     transaction,
     async query(sql: string, params?: unknown[]): Promise<QueryResult> {
       // 托管回调里 query('COMMIT') 会把写入提前提交、报错也撤不回（见 tx-control.ts）。
-      if (rawTxControlAtStart(sql)) {
+      if (rawTxControlAtStart(sql, 'mysql')) {
         throw usage('query() 不接受事务控制语句（BEGIN/COMMIT/ROLLBACK/START TRANSACTION）：'
           + '事务只能由 store.transaction() 管理')
       }

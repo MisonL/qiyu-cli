@@ -8,15 +8,20 @@
 //
 // 判据按**语句骨架**：跳过前导空白与注释后，第一个词是否事务控制关键字。跳过注释是因为
 // `-- x\nCOMMIT` / `/* x */ COMMIT` 在引擎看来就是 COMMIT。
-// ⚠️ 块注释按 **MySQL 的非嵌套语义**扫描（第一个 `*/` 结束）：MySQL 不嵌套，`/* a /* b */
-// COMMIT` 的 COMMIT 会被**执行**（2026-12-06 实测 `SELECT 1 /* outer /* inner */ + 41` → 42）。
-// 早前版本按 PG 的嵌套语义跳过，会把这个 COMMIT 当成注释内容漏判 —— Store 事务里执行它
-// 会提前提交、回调报错也撤不回（复评 P1 实测复现）。代价是 PG 上一条「嵌套注释包住全文」
-// 的怪写法会被过拒 —— 安全方向上的误杀，可接受。
+// ⚠️ 块注释的嵌套语义**按方言分开**（复评 2026-12-06 两轮 P1）：
+//   · MySQL / SQLite：不嵌套，第一个 `*/` 结束 —— `/* a /* b */ COMMIT` 的 COMMIT 会被
+//     **执行**（MySQL 实测 `SELECT 1 /* outer /* inner */ + 41` → 42）。按嵌套语义跳过
+//     会把它当注释内容漏判，Store 事务里执行即提前提交。
+//   · PostgreSQL：**可嵌套** —— `/* a /* b */ */ COMMIT` 是「嵌套注释 + COMMIT」，
+//     真实 PG 15 容器执行成功。按非嵌套跳过会留下 `*/ COMMIT` 匹配不上、闸门放行。
+// 两者方向相反，同一个扫描器同时服务两种语义必有一侧漏判，因此由调用方显式传方言。
+
+/** 支持的事务闸门方言：决定块注释是否可嵌套。 */
+export type TxControlDialect = 'postgres' | 'mysql' | 'sqlite'
 
 /** 前导注释/空白之后的第一个词是否原始事务控制（BEGIN/COMMIT/ROLLBACK/END/ABORT/
  *  START TRANSACTION）。`END` 在 MySQL 里等价 COMMIT，`ABORT` 等价 ROLLBACK。 */
-export function rawTxControlAtStart(sql: string): boolean {
+export function rawTxControlAtStart(sql: string, dialect: TxControlDialect): boolean {
   let i = 0
   const len = sql.length
   const skipLine = (from: number): number => {
@@ -28,7 +33,18 @@ export function rawTxControlAtStart(sql: string): boolean {
     if (sql[i] === '-' && sql[i + 1] === '-') { i = skipLine(i); continue }
     if (sql[i] === '#') { i = skipLine(i); continue }
     if (sql[i] === '/' && sql[i + 1] === '*') {
-      // 非嵌套：第一个 `*/` 即注释结束（MySQL 语义；见文件头）。
+      if (dialect === 'postgres') {
+        // 可嵌套：深度归零才结束（见文件头）。
+        let depth = 1
+        i += 2
+        while (i < len && depth > 0) {
+          if (sql[i] === '/' && sql[i + 1] === '*') { depth++; i += 2; continue }
+          if (sql[i] === '*' && sql[i + 1] === '/') { depth--; i += 2; continue }
+          i++
+        }
+        continue
+      }
+      // MySQL / SQLite：非嵌套，第一个 `*/` 即注释结束。
       const close = sql.indexOf('*/', i + 2)
       i = close === -1 ? len : close + 2
       continue

@@ -674,7 +674,7 @@ export async function createSqliteStore(
       // 托管回调里 query('COMMIT') 会把写入提前提交、报错也撤不回（见 tx-control.ts）。
       // ⚠️ doQuery 的 `stmt.readonly` 判据挡不住它：better-sqlite3 对 COMMIT/BEGIN/
       // ROLLBACK 的 readonly 都是 true（2026-12-05 实测）——事务控制不是「写库」。
-      if (rawTxControlAtStart(sql)) {
+      if (rawTxControlAtStart(sql, 'sqlite')) {
         throw usage('query() 不接受事务控制语句（BEGIN/COMMIT/ROLLBACK/START TRANSACTION）：'
           + '事务只能由 store.transaction() 管理')
       }
