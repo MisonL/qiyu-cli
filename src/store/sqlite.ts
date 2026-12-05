@@ -37,7 +37,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { realpathSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { MIGRATIONS, tableByName, type MigrationExec, type TableDef } from './schema.js'
+import { MIGRATIONS, ddlFor, tableByName, type MigrationExec, type TableDef } from './schema.js'
 import { objectKinds, isBaseTable, sameObjectName, type ObjectKind } from './object-kinds.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
 import { SQLITE_OBJECT_KINDS_SQL, SQLITE_SV_COLUMNS_SQL, mapSqliteKindRows } from './catalog.js'
@@ -574,6 +574,7 @@ export async function createSqliteStore(
   const migrationExec = (): MigrationExec => Object.assign(
     async (sql: string) => { doExec(sql) },
     {
+      ddl: async (t: TableDef) => { doExec(ddlFor(t)) },
       addColumnIfMissing: async (table: string, column: string, type: 'VARCHAR' | 'INTEGER') => {
         // SQLite 的 `ALTER TABLE … ADD COLUMN` 没有 IF NOT EXISTS —— 先查列再补。
         // 用 table_xinfo（含生成列/隐藏列）：生成列同名时不能再 ADD（duplicate column）。

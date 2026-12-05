@@ -12,7 +12,7 @@
 // D-T11 追加：src/sync/tasks/knowledge.ts 常量 SELECT 1 处
 //（knowledge.categories 的驱动序 SELECT DISTINCT robot_id），不在上述 9 处内。
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { MIGRATIONS, TABLES, tableByName, type TableDef } from './schema.js'
+import { MIGRATIONS, TABLES, ddlFor, tableByName, type TableDef } from './schema.js'
 import { objectKinds, isBaseTable, sameObjectName, type ObjectKind } from './object-kinds.js'
 import { planUpsert, upsertSql, upsertParams } from './upsert.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
@@ -1462,6 +1462,7 @@ export async function createDuckDbStore(cfg: StoreConfig, mode: StoreMode, deps:
           const exec = Object.assign(
             (sql: string) => store.execSql(sql).then(() => undefined),
             {
+              ddl: (t: TableDef) => store.execSql(ddlFor(t)).then(() => undefined),
               addColumnIfMissing: (table: string, column: string, type: 'VARCHAR' | 'INTEGER') =>
                 store.execSql(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${type}`)
                   .then(() => undefined),

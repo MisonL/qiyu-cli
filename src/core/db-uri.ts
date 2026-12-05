@@ -1,16 +1,33 @@
-// src/core/pg-uri.ts —— PostgreSQL 连接串的判定与脱敏（唯一实现点）。
+// src/core/db-uri.ts —— SQL 连接串（postgres / mysql）的判定与脱敏（唯一实现点）。
 //
-// C2-pg D2：`store.path` 在后端为 postgres 时承载连接串。密码属于凭证：
-// **任何输出**（正常/错误/hint/field_notes/日志）都不得出现，连末四位也不出现。
-// 脱敏只在本文件实现；调用方（storeLocationOf、store/sync 直接输出的 path）不得各写一份。
+// C2-pg D2 起 `store.path` 在后端为 postgres 时承载连接串；C2-mysql D2 泛化为
+// postgres(ql):// 与 mysql:// 两种 scheme。密码属于凭证：**任何输出**（正常/错误/
+// hint/field_notes/日志）都不得出现，连末四位也不出现。脱敏只在本文件实现；
+// 调用方（storeLocationOf、store/sync 直接输出的 path）不得各写一份。
 
 /** 是否是 PostgreSQL 连接串（`postgres://` / `postgresql://`，大小写不敏感）。 */
 export function isPostgresUri(p: string): boolean {
   return /^postgres(?:ql)?:\/\//i.test(p)
 }
 
+/** 是否是 MySQL 连接串（`mysql://`，大小写不敏感）。 */
+export function isMysqlUri(p: string): boolean {
+  return /^mysql:\/\//i.test(p)
+}
+
 /**
- * 脱敏连接串里的密码：`postgres://user:secret@host:5432/db` → `postgres://user:***@host:5432/db`。
+ * 是否是任一 SQL 连接串（非文件存储）。凡「path 是文件」的判据（stat、前置检查、
+ * 展示形态）都必须先问它——新增后端 scheme 时在这里加一行，调用点不再各写一套。
+ */
+export function isSqlUri(p: string): boolean {
+  return isPostgresUri(p) || isMysqlUri(p)
+}
+
+/** 连接串 scheme 的 userinfo 头（脱敏时保留 scheme 与用户名）。 */
+const URI_HEAD = /^((?:postgres(?:ql)?|mysql):\/\/)/i
+
+/**
+ * 脱敏连接串里的密码：`…://user:secret@host:5432/db` → `…://user:***@host:5432/db`。
  * 非 URI（文件路径）原样返回。无密码（无 userinfo 冒号）也原样返回。
  *
  * 只替换 userinfo 里第一个 `:` 到 `@` 之间的部分：URI 中密码里的 `@` 必须百分号编码，
@@ -18,13 +35,13 @@ export function isPostgresUri(p: string): boolean {
  * 原始形态，且会把特殊字符重编码，回显就不再是用户写的那串）。
  */
 export function redactConnString(p: string): string {
-  if (!isPostgresUri(p)) return p
+  if (!isSqlUri(p)) return p
   return redactQueryPasswords(redactUserinfoPassword(p))
 }
 
-/** userinfo 里的密码：`postgres://user:secret@host/db` → `postgres://user:***@host/db`。 */
+/** userinfo 里的密码：`scheme://user:secret@host/db` → `scheme://user:***@host/db`。 */
 function redactUserinfoPassword(p: string): string {
-  const m = /^(postgres(?:ql)?:\/\/)([^/]*)@/i.exec(p)
+  const m = /^((?:postgres(?:ql)?|mysql):\/\/)([^/]*)@/i.exec(p)
   if (m === null) return p
   const head = m[1]!
   const userinfo = m[2]!
@@ -35,8 +52,9 @@ function redactUserinfoPassword(p: string): string {
 
 /**
  * 查询参数里的密码：node-postgres 会把 `?password=…`（及 `sslpassword`）当连接配置，
- * 实测能直接连上（2026-12-04）。只替换**值**，其余字节原样保留（键名按解码后比较，
- * 大小写不敏感 —— `?%70assword=x` 与 `?PASSWORD=x` 同样按密码处理）。
+ * 实测能直接连上（2026-12-04）；mysql2 的 `?password=` 同理（C2-mysql §二）。
+ * 只替换**值**，其余字节原样保留（键名按解码后比较，大小写不敏感 ——
+ * `?%70assword=x` 与 `?PASSWORD=x` 同样按密码处理）。
  */
 function redactQueryPasswords(p: string): string {
   const q = p.indexOf('?')

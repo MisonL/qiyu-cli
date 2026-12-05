@@ -14,13 +14,13 @@
 // tx 投影不受队列约束（AsyncLocalStorage 令牌），迟到续体与并发链一律拒绝。
 
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { MIGRATIONS, tableByName, type MigrationExec, type TableDef } from './schema.js'
+import { MIGRATIONS, ddlFor, tableByName, type MigrationExec, type TableDef } from './schema.js'
 import { objectKinds, isBaseTable, sameObjectName, type ObjectKind } from './object-kinds.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
 import { planUpsert, upsertSql, upsertParams, assertUpsertRows } from './upsert.js'
 import { isModuleNotFound } from './retry.js'
 import { translatePlaceholders } from '../core/placeholders.js'
-import { redactConnString } from '../core/pg-uri.js'
+import { redactConnString } from '../core/db-uri.js'
 import { storeInitCommand } from '../output.js'
 import type { QueryResult, Store, StoreConfig, StoreMode, WriteTx } from './types.js'
 
@@ -421,6 +421,7 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
   const migrationExec = (): MigrationExec => Object.assign(
     async (sql: string) => { await doExec(sql) },
     {
+      ddl: async (t: TableDef) => { await doExec(ddlFor(t)) },
       addColumnIfMissing: async (table: string, column: string, type: 'VARCHAR' | 'INTEGER') => {
         // PostgreSQL 原生支持 IF NOT EXISTS（与 DuckDB 同款）。
         await doExec(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${type}`)

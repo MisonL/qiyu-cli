@@ -13,7 +13,7 @@ import { join, isAbsolute } from 'node:path'
 import type { BackendName, StoreConfig } from './types.js'
 import { configPathFor, loadConfigFile, checkPermissions, configHasCredentials, insecureConfigError, nonEmptyValue, resolveProfileName } from '../core/config.js'
 import type { ProfileBlock } from '../core/config.js'
-import { isPostgresUri } from '../core/pg-uri.js'
+import { isMysqlUri, isPostgresUri } from '../core/db-uri.js'
 
 export interface StoreEnv { QIYU_DB_PATH?: string; QIYU_STORE_BACKEND?: string; QIYU_PROFILE?: string }
 export interface StoreFlags { db?: string; backend?: string; profile?: string }
@@ -29,7 +29,7 @@ export const DEFAULTS = {
 } as const
 
 /** 后端取值闭集（C2-core）。未知值在 resolveStoreConfig 里点名来源层拒绝。 */
-export const BACKEND_NAMES: readonly BackendName[] = ['duckdb', 'sqlite', 'postgres']
+export const BACKEND_NAMES: readonly BackendName[] = ['duckdb', 'sqlite', 'postgres', 'mysql']
 
 /**
  * 按后端取内置默认库路径 —— **唯一渲染点**（C2-core D3）。
@@ -283,6 +283,17 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
         + '不接受文件路径与 key=value 形态（密码脱敏只覆盖 URI）')
     }
   }
+  // C2-mysql D2：mysql 与 postgres 同一模型（连接串承载，不做文件路径处理）。
+  if (rawBackend === 'mysql') {
+    if (path.source === '内置默认') {
+      throw new Error('mysql 后端必须提供连接串：--db / QIYU_DB_PATH / 配置文件 store.path 三选一'
+        + '（形如 mysql://user:password@host:3306/dbname）')
+    }
+    if (!isMysqlUri(rawPath)) {
+      throw new Error(`mysql 后端的连接串必须以 mysql:// 开头（来自 ${path.source}）；`
+        + '不接受文件路径与 key=value 形态（密码脱敏只覆盖 URI）')
+    }
+  }
   // ⚠️ 逆守卫（2026-12-04 独立评审 P1，实测复现）：URI 只有在 postgres 后端下才是
   // 连接串。漏带 `--backend postgres`（或配置默认 duckdb）时，旧行为把 URI 当相对
   // 路径拼到 home 下（expandHome/join），前缀不再是 `postgres://` —— 后续所有脱敏
@@ -297,6 +308,12 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
       + '连接串不是文件路径：请加 --backend postgres（或设 QIYU_STORE_BACKEND=postgres）；'
       + '若确实要用文件后端，请换普通文件路径')
   }
+  // C2-mysql D2 逆守卫：mysql 连接串出现在非 mysql 后端，同样在解析点拒绝。
+  if (rawBackend !== 'mysql' && isMysqlUri(rawPath.trim())) {
+    throw new Error(`数据库路径是 MySQL 连接串（来自 ${path.source}），但当前后端是 ${rawBackend}。`
+      + '连接串不是文件路径：请加 --backend mysql（或设 QIYU_STORE_BACKEND=mysql）；'
+      + '若确实要用文件后端，请换普通文件路径')
+  }
 
   // 相对路径（内置默认 relPath）按 home 解析；~ 前缀展开为 home（M-6）
   // ⚠️ 刻意不按 cwd 解析（2026-11-07 审查）：`--db` 的值会被固化进**调度条目**
@@ -305,7 +322,7 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
   // 所以各命令的 --help 必须写明这一点（`DB_PATH_FLAG_HELP`），否则 Agent 会以为
   // `--db data/q.db` 指向当前目录，实际建到了 ~/data/q.db。
   const expanded = expandHome(rawPath, home)
-  const finalPath = rawBackend === 'postgres'
+  const finalPath = rawBackend === 'postgres' || rawBackend === 'mysql'
     ? rawPath
     : isAbsolute(expanded) ? expanded : join(home, expanded)
 

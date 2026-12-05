@@ -389,7 +389,13 @@ export function ddlFor(t: TableDef): string {
  */
 export interface MigrationExec {
   (sql: string): Promise<void>
-  /** 幂等补列：DuckDB 用 `ADD COLUMN IF NOT EXISTS`；SQLite 先查 `pragma_table_info`。 */
+  /**
+   * 建表（按 TableDef 的唯一建表出口）。DuckDB/SQLite/PG 直接执行共享 `ddlFor`；
+   * MySQL 用后端类型映射（PK 列 VARCHAR(191)、其余 VARCHAR→MEDIUMTEXT、INTEGER→INT，
+   * 见 C2-mysql D7）——迁移正文不再自己拼 `ddlFor`，否则类型映射无处安放。
+   */
+  ddl(t: TableDef): Promise<void>
+  /** 幂等补列：DuckDB/PG 用 `ADD COLUMN IF NOT EXISTS`；SQLite 查 `pragma_table_info`；MySQL 查 `information_schema.columns`。 */
   addColumnIfMissing(table: string, column: string, type: 'VARCHAR' | 'INTEGER'): Promise<void>
 }
 
@@ -400,7 +406,7 @@ export const MIGRATIONS: Migration[] = [
   {
     version: 1,
     up: async (exec) => {
-      for (const t of TABLES.filter((x) => V1_TABLES.includes(x.name))) await exec(ddlFor(t))
+      for (const t of TABLES.filter((x) => V1_TABLES.includes(x.name))) await exec.ddl(t)
     },
   },
   // D-T3 迁移：为已有 C1 库补 sync_state.last_synced_at 与 sync_gaps.detail 两列。
@@ -428,7 +434,7 @@ export const MIGRATIONS: Migration[] = [
     up: async (exec) => {
       for (const name of ['staff', 'staff_groups', 'staff_group_members',
         'ticket_categories', 'ticket_templates', 'ticket_template_fields']) {
-        await exec(ddlFor(tableByName(name)!))
+        await exec.ddl(tableByName(name)!)
       }
     },
   },
@@ -439,7 +445,7 @@ export const MIGRATIONS: Migration[] = [
       for (const name of ['daily_overview', 'staff_workload', 'staff_quality',
         'staff_satisfaction', 'staff_attendance', 'order_performance',
         'staff_salary_detail', 'robot_summary', 'transfer_human']) {
-        await exec(ddlFor(tableByName(name)!))
+        await exec.ddl(tableByName(name)!)
       }
     },
   },
@@ -448,7 +454,7 @@ export const MIGRATIONS: Migration[] = [
     version: 6,
     up: async (exec) => {
       for (const name of ['tickets', 'ticket_logs']) {
-        await exec(ddlFor(tableByName(name)!))
+        await exec.ddl(tableByName(name)!)
       }
     },
   },
@@ -456,7 +462,7 @@ export const MIGRATIONS: Migration[] = [
   {
     version: 7,
     up: async (exec) => {
-      await exec(ddlFor(tableByName('sessions')!))
+      await exec.ddl(tableByName('sessions')!)
     },
   },
   // D-T11 迁移：知识库 3 表（knowledge_items/knowledge_points/knowledge_categories）。
@@ -464,7 +470,7 @@ export const MIGRATIONS: Migration[] = [
     version: 8,
     up: async (exec) => {
       for (const name of ['knowledge_items', 'knowledge_points', 'knowledge_categories']) {
-        await exec(ddlFor(tableByName(name)!))
+        await exec.ddl(tableByName(name)!)
       }
     },
   },
@@ -489,10 +495,9 @@ export const MIGRATIONS: Migration[] = [
   {
     version: 10,
     up: async (exec) => {
-      await exec(`CREATE TABLE "sync_gaps_v10" (
-        "dataset" VARCHAR NOT NULL, "range_start" VARCHAR NOT NULL, "range_end" VARCHAR,
-        "reason" VARCHAR NOT NULL, "recorded_at" VARCHAR, "detail" VARCHAR,
-        PRIMARY KEY ("dataset", "range_start", "reason"))`)
+      // ⚠️ C2-mysql：新建临时表走 exec.ddl（类型映射按后端），不再内联裸 VARCHAR DDL。
+      // 现行 sync_gaps 定义（TABLES）已是 v10 主键；这里只是把同一份定义换个名字建出来。
+      await exec.ddl({ ...tableByName('sync_gaps')!, name: 'sync_gaps_v10' })
       await exec(`INSERT INTO "sync_gaps_v10" ("dataset", "range_start", "range_end", "reason", "recorded_at", "detail")
         SELECT "dataset", "range_start", "range_end", COALESCE("reason", 'unknown'), "recorded_at", "detail"
         FROM "sync_gaps"`)

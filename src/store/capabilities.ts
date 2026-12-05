@@ -1,10 +1,10 @@
 // src/store/capabilities.ts —— 后端能力闸门（C2-core D8，**唯一实现点**）。
 //
 // 读路径命令（query / db / stats / resolve，以及 ticket 族的名字解析）依赖只读查询
-// 沙箱。C2-read 交付后 duckdb 与 sqlite 都有实现；C2-pg 交付后 postgres 也有实现（`query/sandbox.ts` 分派到
-// `query/sandbox-sqlite.ts`；postgres 见 `query/sandbox-postgres.ts`）；仍留在闭集外的后端（C2-mysql）必须在**触库之前**
-// 说清楚：不闸住的话，`--backend mysql` 会走到「按 DuckDB 打开一个不存在的路径」，
-// 产出底层报文或假能力 —— 两条都违反契约诚实性。
+// 沙箱。C2-read 交付后 duckdb 与 sqlite 都有实现；C2-pg 交付 postgres、C2-mysql 交付
+// mysql（`query/sandbox.ts` 分派到 `sandbox-sqlite.ts` / `sandbox-postgres.ts` /
+// `sandbox-mysql.ts`）——C2 段收口后 `BackendName` 闭集即全集，本闸门对闭集内后端恒放行；
+// 保留函数本体是防线：将来若新增后端而未交付沙箱，这里仍是**触库之前**的唯一拒绝点。
 //
 // ⚠️ 为什么挂在 `openGuardedSession`：它是读路径的**唯一收口**（query/db/stats/
 // resolve/ticket 全经它打开会话）。闸门放在那里，新增读路径时不重走这个函数就不可能读库；
@@ -16,8 +16,8 @@ import type { BackendName, StoreConfig } from './types.js'
 
 export type ReadPathPurpose = 'query' | 'db' | 'stats' | 'resolve' | 'ticket-name-resolution'
 
-/** 有只读沙箱实现的后端（C2-read 起含 sqlite；C2-pg 起含 postgres）。 */
-export const READ_SANDBOX_BACKENDS: ReadonlySet<BackendName> = new Set<BackendName>(['duckdb', 'sqlite', 'postgres'])
+/** 有只读沙箱实现的后端（C2-read 起含 sqlite；C2-pg 起含 postgres；C2-mysql 起含 mysql）。 */
+export const READ_SANDBOX_BACKENDS: ReadonlySet<BackendName> = new Set<BackendName>(['duckdb', 'sqlite', 'postgres', 'mysql'])
 
 const PURPOSE_LABEL: Record<ReadPathPurpose, string> = {
   query: 'qiyu query（只读查询沙箱）',
@@ -34,8 +34,8 @@ const PURPOSE_LABEL: Record<ReadPathPurpose, string> = {
 export function assertReadPathBackend(cfg: StoreConfig, purpose: ReadPathPurpose): void {
   if (READ_SANDBOX_BACKENDS.has(cfg.backend)) return
   const err = new Error(
-    `${PURPOSE_LABEL[purpose]} 目前只支持 duckdb / sqlite / postgres 后端，不支持 ${cfg.backend}：`
-    + '该后端没有只读查询沙箱实现（C2-mysql 未交付）。')
+    `${PURPOSE_LABEL[purpose]} 目前只支持 duckdb / sqlite / postgres / mysql 后端，不支持 ${cfg.backend}：`
+    + '该后端没有只读查询沙箱实现。')
   ;(err as { kind?: string }).kind = 'usage'
   // ⚠️ 只改 `--backend` 不够（CodeRabbit 2026-12-02）：本次很可能还带着 `--db xxx.sqlite`，
   // 换后端不换路径会让 DuckDB 去打开那个 SQLite 文件。出路必须同时点名**库路径**。

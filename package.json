@@ -1,6 +1,6 @@
 {
   "name": "qiyu-cli",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "网易七鱼开放 API 的命令行封装，主要用户是 AI Agent：默认输出机器可读 JSON，用退出码表达意图，危险操作有硬门禁",
   "type": "module",
   "license": "MIT",
@@ -42,16 +42,17 @@
     "typecheck": "tsc -p tsconfig.test.json"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "9.6.0",
     "@types/node": "^22.0.0",
     "fflate": "^0.8.3",
     "typescript": "^5.6.0",
     "vitest": "^2.1.0",
-    "yaml": "2.9.1",
-    "@types/better-sqlite3": "9.6.0"
+    "yaml": "2.9.1"
   },
   "optionalDependencies": {
     "@duckdb/node-api": "1.5.6-r.1",
     "better-sqlite3": "13.2.0",
+    "mysql2": "^3.26.1",
     "pg": "^8.16.3"
   },
   "allowScripts": {

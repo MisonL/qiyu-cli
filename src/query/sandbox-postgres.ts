@@ -17,7 +17,7 @@ import { DEFAULT_TIMEOUT_HINT } from './session.js'
 import { sandboxError } from './sandbox-error.js'
 import { deduplicateNames } from './column-names.js'
 import { isModuleNotFound } from '../store/retry.js'
-import { redactConnString } from '../core/pg-uri.js'
+import { redactConnString } from '../core/db-uri.js'
 import { translatePlaceholders } from '../core/placeholders.js'
 import { PG_DRIVER_SPEC } from '../store/postgres.js'
 

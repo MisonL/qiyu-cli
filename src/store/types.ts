@@ -5,7 +5,7 @@
 // C2-read（2026-12-02）：读路径沙箱的 sqlite 实现（`query/sandbox-sqlite.ts`）交付，
 // `store/capabilities.ts` 的闸门继续挡住未交付的后端（C2-pg/mysql）。
 
-export type BackendName = 'duckdb' | 'sqlite' | 'postgres'
+export type BackendName = 'duckdb' | 'sqlite' | 'postgres' | 'mysql'
 export type StoreMode = 'ro' | 'rw'
 
 export interface StoreConfig {

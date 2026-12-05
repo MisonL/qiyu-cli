@@ -1,5 +1,5 @@
 // src/commands/store.ts
-import { isPostgresUri, redactConnString } from '../core/pg-uri.js'
+import { isPostgresUri, redactConnString } from '../core/db-uri.js'
 import { lstatSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { resolveStoreConfig, currentStoreEnv } from '../store/config.js'

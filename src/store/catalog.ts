@@ -15,6 +15,16 @@ import type { BackendName, Store } from './types.js'
 export const DUCKDB_OBJECT_KINDS_SQL =
   "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema='main'"
 
+/** MySQL：当前库的表清单（`DATABASE()` 跟随连接选中的库）。 */
+export const MYSQL_OBJECT_KINDS_SQL =
+  'SELECT TABLE_NAME AS table_name, TABLE_TYPE AS table_type FROM information_schema.tables '
+  + "WHERE table_schema = DATABASE() AND table_type IN ('BASE TABLE', 'VIEW')"
+
+/** MySQL：schema_version 的列名（当前库；表名匹配交给解析器的大小写不敏感规则）。 */
+export const MYSQL_SV_COLUMNS_SQL =
+  'SELECT COLUMN_NAME AS column_name FROM information_schema.columns '
+  + "WHERE table_schema = DATABASE() AND table_name = 'schema_version' ORDER BY ordinal_position"
+
 /** PostgreSQL：当前 schema 的表清单（`current_schema()` 跟随连接的 search_path）。 */
 export const PG_OBJECT_KINDS_SQL =
   "SELECT table_name, table_type FROM information_schema.tables "
@@ -67,13 +77,17 @@ export function mapSqliteKindRows(
 
 /** 全库对象（`{table_name, table_type}` 行；SQLite 原样 type，调用方过 `mapSqliteKindRows`）。 */
 export function readObjectsSql(backend: BackendName): string {
-  return backend === 'postgres' ? PG_OBJECT_KINDS_SQL
-    : backend === 'sqlite' ? SQLITE_OBJECT_KINDS_SQL : DUCKDB_OBJECT_KINDS_SQL
+  if (backend === 'postgres') return PG_OBJECT_KINDS_SQL
+  if (backend === 'mysql') return MYSQL_OBJECT_KINDS_SQL
+  return backend === 'sqlite' ? SQLITE_OBJECT_KINDS_SQL : DUCKDB_OBJECT_KINDS_SQL
 }
 
 /** 全库表名（`{table_name}` 行；包含 view —— 与 `information_schema.tables` 同口径）。 */
 export function readTableNamesSql(backend: BackendName): string {
   if (backend === 'postgres') return PG_OBJECT_KINDS_SQL
+  if (backend === 'mysql') {
+    return 'SELECT TABLE_NAME AS table_name FROM information_schema.tables WHERE table_schema = DATABASE()'
+  }
   return backend === 'sqlite'
     // 复用对象清单（含 view/virtual/shadow），列名与 DuckDB 侧一致。
     ? SQLITE_OBJECT_KINDS_SQL
@@ -114,6 +128,12 @@ export function readColumnsSql(
       ? { sql: `SELECT table_name, column_name FROM information_schema.columns WHERE ${scope}`, params: [] }
       : { sql: `SELECT column_name FROM information_schema.columns WHERE ${scope} AND table_name=?`, params: [table] }
   }
+  if (backend === 'mysql') {
+    const scope = 'table_schema = DATABASE()'
+    return table === undefined
+      ? { sql: `SELECT TABLE_NAME AS table_name, COLUMN_NAME AS column_name FROM information_schema.columns WHERE ${scope}`, params: [] }
+      : { sql: `SELECT COLUMN_NAME AS column_name FROM information_schema.columns WHERE ${scope} AND table_name=?`, params: [table] }
+  }
   if (table === undefined) {
     return {
       sql: "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema='main'",
@@ -128,8 +148,9 @@ export function readColumnsSql(
 
 /** `schema_version` 的列名（两个后端同形：`{column_name}` 行）。 */
 export function readSvColumnsSql(backend: BackendName): string {
-  return backend === 'postgres' ? PG_SV_COLUMNS_SQL
-    : backend === 'sqlite' ? SQLITE_SV_COLUMNS_SQL : DUCKDB_SV_COLUMNS_SQL
+  if (backend === 'postgres') return PG_SV_COLUMNS_SQL
+  if (backend === 'mysql') return MYSQL_SV_COLUMNS_SQL
+  return backend === 'sqlite' ? SQLITE_SV_COLUMNS_SQL : DUCKDB_SV_COLUMNS_SQL
 }
 
 /** 全库对象（`{table_name, table_type}` 行；两个后端同形）。 */
@@ -139,6 +160,8 @@ export async function queryObjectKinds(
   if (backend === 'sqlite') {
     return mapSqliteKindRows((await store.query(SQLITE_OBJECT_KINDS_SQL)).rows)
   }
+  if (backend === 'postgres') return (await store.query(PG_OBJECT_KINDS_SQL)).rows
+  if (backend === 'mysql') return (await store.query(MYSQL_OBJECT_KINDS_SQL)).rows
   return (await store.query(DUCKDB_OBJECT_KINDS_SQL)).rows
 }
 
@@ -147,6 +170,7 @@ export async function querySchemaVersionColumns(
   store: Store, backend: BackendName,
 ): Promise<string[]> {
   const sql = backend === 'postgres' ? PG_SV_COLUMNS_SQL
-    : backend === 'sqlite' ? SQLITE_SV_COLUMNS_SQL : DUCKDB_SV_COLUMNS_SQL
+    : backend === 'mysql' ? MYSQL_SV_COLUMNS_SQL
+      : backend === 'sqlite' ? SQLITE_SV_COLUMNS_SQL : DUCKDB_SV_COLUMNS_SQL
   return (await store.query(sql)).rows.map((r) => String(r['column_name']))
 }

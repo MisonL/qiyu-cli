@@ -362,7 +362,7 @@ export function metadataTimeoutHint(loc?: StoreLocation): string {
     + '0 = 不限时；' + SQL_ARG_REPLACE_NOTE + '）'
 }
 
-import { redactConnString } from './core/pg-uri.js'
+import { redactConnString } from './core/db-uri.js'
 import { shellArg } from './core/shell.js'
 export { shellArg }
 
