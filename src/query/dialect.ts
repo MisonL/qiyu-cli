@@ -454,7 +454,11 @@ const MYSQL: QueryDialect = {
       + 'x.sessions AS sessions '
       + 'FROM ('
       + `SELECT t.code AS code, ${descs} AS descriptions, `
-      + 'COUNT(DISTINCT t.d) AS d_count, COUNT(DISTINCT t.sid) AS sessions '
+      // ⚠️ d_count 必须与 GROUP_CONCAT 的 DISTINCT 用**同一判据**（复评 2026-12-06 P1）：
+      // `COUNT(DISTINCT t.d)` 走 CAST 结果列的连接排序规则（实测 utf8mb4_unicode_ci），
+      // x/X 被合并成一个；而 GROUP_CONCAT 的输入是 JSON_QUOTE(t.d)（实测 utf8mb4_bin），
+      // 两项都保留 —— 合法的仅大小写不同的 description 会被哨兵误报成截断。
+      + 'COUNT(DISTINCT JSON_QUOTE(t.d)) AS d_count, COUNT(DISTINCT t.sid) AS sessions '
       + 'FROM (SELECT DISTINCT s."session_id" AS sid, '
       + "JSON_UNQUOTE(JSON_EXTRACT(jt.v, '$.value')) AS code, "
       + `${d} AS d `

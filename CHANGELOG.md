@@ -62,6 +62,15 @@
   - read-path-parity 的 MySQL 臂拆成独立 describe：不再被 better-sqlite3 的
     Node 22 门槛遮蔽（CI 的 Node 20 job 也真跑），也不受前置臂断言失败短路。
   - 设计稿 D7 的 PK 宽度与实现对齐（VARCHAR(191)，utf8mb4 下标索引前缀限制内）。
+- 复评追加修正（Codex 2026-12-06 第二轮 scoped re-review，两条 P1）：
+  - 共享事务闸门的块注释改按 **MySQL 非嵌套语义**扫描（第一个 `*/` 结束）：
+    `/* a /* b */ COMMIT` 的 COMMIT 会被 MySQL 执行（实测 `SELECT 1 /* outer /*
+    inner */ + 41` → 42），旧实现按 PG 嵌套语义跳过、漏判为注释内容——Store 事务里
+    执行它会提前提交且回滚撤不回（真实复现）。代价是 PG 上「嵌套注释包住全文」的
+    怪写法会被过拒，属安全方向的误杀。
+  - custom-field 截断哨兵的 d_count 改用 `COUNT(DISTINCT JSON_QUOTE(t.d))` 与
+    GROUP_CONCAT 同一 binary 判据：`COUNT(DISTINCT t.d)` 走连接 ci 排序规则会把
+    仅大小写不同的合法 description（x/X）合成一个、被哨兵误报成截断（实测复现）。
 
 - `queryObjectKinds` 在 postgres 后端误用了 DuckDB 的 `table_schema='main'` 目录 SQL
   （C2-mysql 工作期间发现的既有缺陷：PG 上的非基表漂移告警从未触发过）。现按后端选择

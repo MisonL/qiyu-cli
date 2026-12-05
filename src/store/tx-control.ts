@@ -7,8 +7,12 @@
 // duckdb 店有内联词法判据；本模块给 postgres / mysql 两店的 `query()` 补上同一道闸门。
 //
 // 判据按**语句骨架**：跳过前导空白与注释后，第一个词是否事务控制关键字。跳过注释是因为
-// `-- x\nCOMMIT` / `/* x */ COMMIT` 在引擎看来就是 COMMIT。PG 的块注释可嵌套、MySQL
-// 不可——这里按嵌套跳过对两边都安全（只会多跳过、不会漏跳过注释）。
+// `-- x\nCOMMIT` / `/* x */ COMMIT` 在引擎看来就是 COMMIT。
+// ⚠️ 块注释按 **MySQL 的非嵌套语义**扫描（第一个 `*/` 结束）：MySQL 不嵌套，`/* a /* b */
+// COMMIT` 的 COMMIT 会被**执行**（2026-12-06 实测 `SELECT 1 /* outer /* inner */ + 41` → 42）。
+// 早前版本按 PG 的嵌套语义跳过，会把这个 COMMIT 当成注释内容漏判 —— Store 事务里执行它
+// 会提前提交、回调报错也撤不回（复评 P1 实测复现）。代价是 PG 上一条「嵌套注释包住全文」
+// 的怪写法会被过拒 —— 安全方向上的误杀，可接受。
 
 /** 前导注释/空白之后的第一个词是否原始事务控制（BEGIN/COMMIT/ROLLBACK/END/ABORT/
  *  START TRANSACTION）。`END` 在 MySQL 里等价 COMMIT，`ABORT` 等价 ROLLBACK。 */
@@ -24,13 +28,9 @@ export function rawTxControlAtStart(sql: string): boolean {
     if (sql[i] === '-' && sql[i + 1] === '-') { i = skipLine(i); continue }
     if (sql[i] === '#') { i = skipLine(i); continue }
     if (sql[i] === '/' && sql[i + 1] === '*') {
-      let depth = 1
-      i += 2
-      while (i < len && depth > 0) {
-        if (sql[i] === '/' && sql[i + 1] === '*') { depth++; i += 2; continue }
-        if (sql[i] === '*' && sql[i + 1] === '/') { depth--; i += 2; continue }
-        i++
-      }
+      // 非嵌套：第一个 `*/` 即注释结束（MySQL 语义；见文件头）。
+      const close = sql.indexOf('*/', i + 2)
+      i = close === -1 ? len : close + 2
       continue
     }
     break

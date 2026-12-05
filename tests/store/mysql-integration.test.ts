@@ -217,6 +217,9 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
       await expect(s.query('COMMIT')).rejects.toMatchObject({ kind: 'usage' })
       await expect(s.query('  /* x */ ROLLBACK')).rejects.toMatchObject({ kind: 'usage' })
       await expect(s.query('start transaction')).rejects.toMatchObject({ kind: 'usage' })
+      // 复评 2026-12-06 P1 实测形态：MySQL 块注释不嵌套，COMMIT 在第一个 */ 之后执行 ——
+      // 闸门必须按非嵌套语义判（旧实现按 PG 嵌套语义把它漏成注释内容）。
+      await expect(s.query('/* outer /* inner */ COMMIT')).rejects.toMatchObject({ kind: 'usage' })
       // 注：store 直查整数文法是 LONGLONG → bigNumberStrings 下给 '1'；沙箱的 LIMIT
       // 包裹会把派生表物化成 INT → 数字 1。断言与形态无关。
       expect(Number((await s.query('SELECT 1 AS n')).rows[0]!['n'])).toBe(1)
@@ -256,6 +259,17 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
     }
     // 方言 SQL 用双引号标识符：管理连接必须与 CLI 会话同款 sql_mode
     await c.query("SET SESSION sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES')")
+    // 阳性对照（复评 2026-12-06 P1）：仅大小写不同的合法 description ——
+    // COUNT(DISTINCT t.d) 会按连接 ci 排序规则把 x/X 合成一个、哨兵误报截断；
+    // d_count 必须与 GROUP_CONCAT 的 JSON_QUOTE（binary）同一判据。
+    const c2 = await admin(url)
+    await c2.query("SET SESSION sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES')")
+    for (const [sid, text] of [['x1', 'x'], ['x2', 'X']] as const) {
+      await c2.query({ sql: 'INSERT INTO `sessions` (`session_id`, `payload`) VALUES (?, ?)', values: [sid, JSON.stringify({ customFiled: [{ name: 'g', value: 'C', description: [{ text }] }] })] })
+    }
+    const [okRows] = await c2.query({ sql: dialectFor('mysql').customFieldAggSql([]), values: ['g'] }) as unknown as [Array<Record<string, unknown>>]
+    expect((okRows[0]!.descriptions as unknown[]).map((d) => JSON.parse(String(d)))).toEqual([{ text: 'X' }, { text: 'x' }].map((x) => [x]).sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1)))
+    await c2.end()
     // 把 max_len 压到元素边界以下（沙箱会话是 16 MiB，这里直接管理连接制造截断）
     await c.query('SET SESSION group_concat_max_len = 7')
     await expect(c.query({

@@ -219,8 +219,13 @@ describe('rawTxControlAtStart（store.query 的事务控制闸门）', () => {
   })
   it('拒绝事务控制（含前导注释/空白）', () => {
     for (const bad of ['COMMIT', 'commit', '  ROLLBACK', 'BEGIN', 'START TRANSACTION',
-      '-- x\nCOMMIT', '/* x */ COMMIT', '# x\nROLLBACK', 'END', 'ABORT']) {
+      '-- x\nCOMMIT', '/* x */ COMMIT', '# x\nROLLBACK', 'END', 'ABORT',
+      // 回归钉（复评 2026-12-06 P1）：MySQL 块注释**不嵌套** —— 第一个 */ 就结束，
+      // 后面的 COMMIT 会被执行。按 PG 嵌套语义扫描会把它当注释内容漏判。
+      '/* outer /* inner */ COMMIT', '/* a /* b /* c */ COMMIT']) {
       expect(rawTxControlAtStart(bad), bad).toBe(true)
     }
+    // 注释后不是事务控制照常放行
+    expect(rawTxControlAtStart('/* outer /* inner */ SELECT 1')).toBe(false)
   })
 })
