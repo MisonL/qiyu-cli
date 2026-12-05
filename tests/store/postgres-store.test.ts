@@ -147,6 +147,21 @@ describePg('PostgreSQL Store 写路径', () => {
     expect(await s.count('tags')).toBe(1)
   })
 
+  it('事务回调里未 await 的写操作 → 拒绝提交并回滚，迟到批次不落库（与 mysql 店同契约）', async () => {
+    const { cfg } = await setup()
+    // batchSize=1 → 三行拆成三批；不 await 时后续批次原本会越过 COMMIT 以自动提交落库。
+    const s = await open({ ...cfg, batchSize: 1 })
+    await s.init()
+    const before = await s.count('schema_version')
+    await expect(s.transaction(async (tx) => {
+      void tx.upsert('schema_version', [{ version: 9101 }, { version: 9102 }, { version: 9103 }])
+      return 'early'
+    })).rejects.toMatchObject({ kind: 'internal' })
+    // 迟到续体必须自拒：给本机容器一个网络往返的余量后，库内不得出现任何新行。
+    await new Promise((resolve) => setTimeout(resolve, 1000))
+    expect(await s.count('schema_version')).toBe(before)
+  })
+
   it('ro Store 的会话默认只读：写语句被服务端拒绝', async () => {
     const { cfg } = await setup()
     const rw = await open(cfg)

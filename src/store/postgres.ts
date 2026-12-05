@@ -190,10 +190,13 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
   }
   let closed = false
   let broken: Error | null = null
-  let activeTx: symbol | undefined
-  let txPending: symbol | undefined
+  // 事务令牌（与 mysql 店同契约）：ended 一旦置位不再复位。回调里没 await 的
+  // 写操作会带着令牌继续下发批次，靠令牌判据（assertTxAlive）与在途计数拒绝。
+  interface TxToken { ended: boolean }
+  let activeTx: TxToken | undefined
+  let txPending: TxToken | undefined
   let lockHeld = false
-  const als = new AsyncLocalStorage<symbol>()
+  const als = new AsyncLocalStorage<TxToken>()
 
   const displayPath = redactConnString(cfg.path)
   const assertNotClosed = (): void => {
@@ -251,7 +254,9 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
 
   /** 事务存活判据：事务已结束但令牌仍在 → 迟到续体。 */
   const assertTxAlive = (): void => {
-    if (activeTx !== undefined && broken !== null) throw broken
+    if (activeTx === undefined) return
+    if (activeTx.ended) throw txEndedError()
+    if (broken !== null) throw broken
   }
 
   const withDb = <T>(fn: () => Promise<T> | T): Promise<T> => {
@@ -290,9 +295,13 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
       .sort()
   }
 
-  const doUpsert = async (t: TableDef, rows: Record<string, unknown>[]): Promise<number> => {
+  const doUpsert = async (t: TableDef, rows: Record<string, unknown>[], alive?: () => void): Promise<number> => {
     if (rows.length === 0) return 0
     assertTxAlive()
+    // 事务内调用时按**令牌**复查（与 mysql 店同判据）：assertTxAlive 只看 activeTx，
+    // 事务收尾后 activeTx 已置空 —— 没被 await 的写操作若在收尾后继续下发批次，
+    // 会以自动提交写库、回滚撤不回。令牌的 ended 一旦置位不再复位。
+    alive?.()
     const plan = planUpsert(t, rows)
     // PG 单条语句参数上限 65535；按列数折算每批行数（cfg.batchSize 再夹一次）。
     const hardCap = Math.max(1, Math.floor(65_535 / plan.cols.length))
@@ -303,6 +312,7 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
     for (let i = 0; i < plan.uniq.length; i += rowsPerStmt) {
       const batch = plan.uniq.slice(i, i + rowsPerStmt)
       assertTxAlive()
+      alive?.()
       try {
         await client.query({ text: translatePlaceholders(upsertSql(t, plan, batch.length)), values: pgParams(upsertParams(plan, batch)) })
       } catch (e) { translate(e, cfg.path) }
@@ -323,7 +333,7 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
     } catch (e) { translate(e, cfg.path) }
   }
 
-  const makeTx = (token: symbol): WriteTx => {
+  const makeTx = (token: TxToken, trackWrite: <T>(p: Promise<T>) => Promise<T>): WriteTx => {
     const assertProjection = (): void => {
       assertNotClosed()
       if (!als.getStore() || als.getStore() !== token) throw txEndedError()
@@ -336,14 +346,16 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
     return {
       tables: async () => { assertProjection(); return doTables() },
       count: async (name: string) => { assertProjection(); return doCount(name) },
-      upsert: async (name: string, rows: Record<string, unknown>[]) => {
+      upsert: (name: string, rows: Record<string, unknown>[]) => {
         assertProjection()
         const t = assertTable(name)
         assertUpsertRows(t, rows)
-        return doUpsert(t, rows)
+        return trackWrite(doUpsert(t, rows, () => {
+          if (token.ended) throw txEndedError()
+        }))
       },
       delete: async (name: string, where: string, params?: unknown[]) => {
-        assertProjection(); return doDelete(name, where, params ?? [])
+        assertProjection(); return trackWrite(doDelete(name, where, params ?? []))
       },
       transaction: async () => { assertProjection(); throw usage('不得嵌套事务') },
     }
@@ -357,7 +369,20 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
       throw concurrentError()
     }
     if (txPending !== undefined) throw concurrentError()
-    const token = Symbol('tx')
+    const token: TxToken = { ended: false }
+    // 写操作的在途计数（与 mysql 店同契约，CodeRabbit 2026-12-05 major）：回调里
+    // fire-and-forget 的 `tx.upsert(...)`（没 await）会在回调返回后才下发后续批次 ——
+    // 若照常 COMMIT，那些批次会排在 COMMIT 之后、以自动提交落到库里，回滚也撤不回。
+    // 判据：回调返回时仍有在途写 → 拒绝提交；事务收尾把 token.ended 置位，迟到批次
+    // 在批间检查处被拒。若调用方从未 await 那个 Promise，它的拒绝由 trackWrite 预挂
+    // 的空 catch 消费，避免 unhandledRejection 把进程带走（真实错误已由这里统一报出）。
+    let inflight = 0
+    const trackWrite = <T>(p: Promise<T>): Promise<T> => {
+      inflight++
+      const settled = p.finally(() => { inflight-- })
+      void settled.catch(() => { /* 见上：可能被丢弃的 Promise，错误由事务收尾统一报出 */ })
+      return settled
+    }
     txPending = token
     try {
       return await runExclusive(async () => {
@@ -366,8 +391,15 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
           return await als.run(token, async () => {
             await doExec('BEGIN', true)
             try {
-              const r = await fn(makeTx(token))
+              const r = await fn(makeTx(token, trackWrite))
               assertTxAlive()
+              if (inflight > 0) {
+                throw pgError(
+                  '事务回调返回时仍有未 await 的写操作 —— 已拒绝提交并回滚',
+                  'internal',
+                  '在事务回调里 await 每个写操作；不要 fire-and-forget（写操作会继续下发批次，'
+                    + '越过事务边界以自动提交落库）')
+              }
               const committed = await doExec('COMMIT', true)
               // 中止状态的事务上 COMMIT 返回的完成标记是 ROLLBACK（2026-12-04 实测）：
               // 回调吞掉了事务内的语句错误时必须如实报「已回滚」，不能静默成功。
@@ -377,6 +409,9 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
               }
               return r
             } catch (e) {
+              // 先置 ended 再 ROLLBACK：迟到批次若在回滚之后才被下发，必须被拒绝
+              // （ROLLBACK 之前的已下发批次仍在事务内，回滚会一并撤销）。
+              token.ended = true
               markBroken(e)
               try { await doExec('ROLLBACK', true) } catch (rollbackErr) {
                 markBroken(rollbackErr)
@@ -392,6 +427,7 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
         }
       })
     } finally {
+      token.ended = true
       txPending = undefined
     }
   }

@@ -508,6 +508,10 @@ export async function createSqliteStore(
   }
 
   const transaction = async <T>(fn: (tx: WriteTx) => Promise<T>): Promise<T> => {
+    // 与 mysql/postgres 店不同，本店**不需要**「未 await 写操作」的在途计数守卫：
+    // 驱动方 better-sqlite3 是同步的，tx.upsert() 在被调用的同一微任务里就把批次
+    // 写完了（返回的 Promise 只是 async 外壳），回调返回时不可能还有未完成的下发；
+    // 令牌型 activeTx 在这里只承担「迟到续体+并发」判据。
     assertNotClosed()
     // 事务已结束、但调用方仍带着旧令牌的异步上下文 → 迟到的续体：绝不能另开事务
     //（与 withDb 同一条判据；CodeRabbit 2026-12-02 major：此前只有 withDb 挡，transaction

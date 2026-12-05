@@ -5,6 +5,15 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 修复
+
+- PostgreSQL 店补齐「事务回调里未 `await` 的写操作」守卫（与 MySQL 店同契约）：
+  回调返回时仍有在途写 → 拒绝提交并回滚；事务收尾置令牌 `ended`，迟到批次在批间
+  检查处被拒，不会越过事务边界以自动提交落库。SQLite 店为同步驱动，天然无此竞态
+  （代码注释已说明）。
+
 ## [0.7.0] - 2026-12-05
 
 > 发布注（2026-12-06 回写，实测值）：签名 tag `v0.7.0` → `8e487ab`（ED25519 验签通过，
