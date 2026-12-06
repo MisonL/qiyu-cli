@@ -234,6 +234,29 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
     } finally { await s.close() }
   })
 
+  it('事务回调里经 Store 公共入口的 fire-and-forget 写同样被拒（CodeRabbit 2026-12-06）', async () => {
+    const url = await fresh()
+    expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })
+    const s: Store = await createMysqlStore({ backend: 'mysql', path: url, readOnlyRetryMs: 30000, batchSize: 1 }, 'rw')
+    try {
+      await expect(s.transaction(async (tx) => {
+        // s.upsert / s.query 走 Store 公共入口（非 tx 视图），必须与 tx.* 同一本在途账。
+        void s.upsert('tags', [
+          { id: 'q1', name: 'a', color: '#111' },
+          { id: 'q2', name: 'b', color: '#222' },
+          { id: 'q3', name: 'c', color: '#333' },
+        ])
+        void s.query("INSERT INTO `tags` (`id`, `name`) VALUES ('q4', 'd')")
+        // 丢弃的 tx.delete 携 SQL 错误：若交回的是 async 包装（adopting）Promise，
+        // 这层拒绝就是 unhandledRejection —— vitest 会把整轮判失败，语句本身就是判据。
+        void tx.delete('tags', 'no_such_column = ?', [1])
+        return 'early'
+      })).rejects.toMatchObject({ kind: 'internal' })
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      expect(await s.count('tags')).toBe(0)
+    } finally { await s.close() }
+  })
+
   it('表排序规则为二进制 NO PAD：A 与 a 是不同主键（CodeRabbit 2026-12-05）', async () => {
     const url = await fresh()
     expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })

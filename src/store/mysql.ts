@@ -281,7 +281,8 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
   // 事务令牌。用**可变对象**而不是裸 Symbol：`ended` 在事务收尾时置位，批间检查
   // （assertTxAlive）据此拒绝迟到批次 —— 回调里没 await 的写操作若在事务结束后继续
   // 下发，会以自动提交写进库、回滚也撤不回（duckdb 店的 ended 令牌同语义）。
-  interface TxToken { ended: boolean }
+  // `inflight` 是在途写计数（按令牌分账，跨事务不串账），回调返回时 > 0 即拒绝提交。
+  interface TxToken { ended: boolean; inflight: number }
   let activeTx: TxToken | undefined
   let txPending: TxToken | undefined
   let lockHeld = false
@@ -347,18 +348,43 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
     if (broken !== null) throw broken
   }
 
-  const withDb = <T>(fn: () => Promise<T> | T): Promise<T> => {
+  const withDb = <T>(fn: () => Promise<T> | T, track = false): Promise<T> => {
     assertNotClosed()
     if (activeTx === undefined && als.getStore() !== undefined) throw txEndedError()
     if (activeTx !== undefined) {
       if (als.getStore() !== activeTx) throw concurrentError()
-      return Promise.resolve(fn())
+      const tok = activeTx
+      const r = Promise.resolve(fn())
+      // 写类公共入口（upsert/delete/query）在事务内同样计入在途写（CodeRabbit
+      // 2026-12-06 major）：`void s.upsert(...)` 与 `void tx.upsert(...)` 是同一个洞。
+      return track ? trackWrite(tok, r) : r
     }
     if (txPending !== undefined) throw concurrentError()
     return runExclusive(async () => {
       assertNotClosed()
       return fn()
     })
+  }
+
+  // 写操作的在途计数（CodeRabbit 2026-12-05 major）：回调里 fire-and-forget 的
+  // 写操作（没 await）会在回调返回后才下发后续批次 —— 若照常 COMMIT，那些批次会排在
+  // COMMIT 之后、以自动提交落到库里，回滚也撤不回。判据：回调返回时本令牌仍有在途写
+  // → 拒绝提交；事务收尾把 token.ended 置位，迟到批次在批间检查处被拒。若调用方从未
+  // await 那个 Promise，它的拒绝由这里预挂的空 catch 消费，避免 unhandledRejection
+  // 把进程带走（真实错误已由事务收尾统一报出）。
+  const trackWrite = <T>(token: TxToken, p: Promise<T>): Promise<T> => {
+    token.inflight++
+    const settled = p.finally(() => { token.inflight-- })
+    void settled.catch(() => { /* 见上：可能被丢弃的 Promise，错误由事务收尾统一报出 */ })
+    return settled
+  }
+
+  // 非 async 的入口要自己维持「Promise 拒绝」契约（awaited/.rejects 调用方行为不变）；
+  // 预挂 catch 让被丢弃的拒绝不产生 unhandledRejection（等方仍收到原错误）。
+  const rejectSilently = <T>(e: unknown): Promise<T> => {
+    const p = Promise.reject(e)
+    void p.catch(() => { /* 丢弃的调用不另行告警 */ })
+    return p
   }
 
   const assertTable = (name: string): TableDef => {
@@ -420,7 +446,8 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
     } catch (e) { translate(e, cfg.path) }
   }
 
-  const makeTx = (token: TxToken, trackWrite: <T>(p: Promise<T>) => Promise<T>): WriteTx => {
+  const makeTx = (token: TxToken): WriteTx => {
+    const track = <T>(p: Promise<T>): Promise<T> => trackWrite(token, p)
     const assertProjection = (): void => {
       assertNotClosed()
       if (!als.getStore() || als.getStore() !== token) throw txEndedError()
@@ -431,15 +458,22 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
       tables: async () => { assertProjection(); return doTables() },
       count: async (name: string) => { assertProjection(); return doCount(name) },
       upsert: (name: string, rows: Record<string, unknown>[]) => {
-        assertProjection()
-        const t = assertTable(name)
-        assertUpsertRows(t, rows)
-        return trackWrite(doUpsert(t, rows, () => {
-          if (token.ended) throw txEndedError()
-        }))
+        try {
+          assertProjection()
+          const t = assertTable(name)
+          assertUpsertRows(t, rows)
+          return track(doUpsert(t, rows, () => {
+            if (token.ended) throw txEndedError()
+          }))
+        } catch (e) { return rejectSilently(e) }
       },
+      // 非 async 的理由同公共入口（trackWrite 交回的 Promise 才有预挂 catch；
+      // 同步判据抛错转成 rejected Promise，保持 awaited 调用方收到拒绝的契约）。
       delete: (name: string, where: string, params?: unknown[]) => {
-        assertProjection(); return trackWrite(doDelete(name, where, params ?? []))
+        try {
+          assertProjection()
+          return track(doDelete(name, where, params ?? []))
+        } catch (e) { return rejectSilently(e) }
       },
       transaction: async () => { assertProjection(); throw usage('不得嵌套事务') },
     }
@@ -453,20 +487,7 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
       throw concurrentError()
     }
     if (txPending !== undefined) throw concurrentError()
-    const token: TxToken = { ended: false }
-    // 写操作的在途计数（CodeRabbit 2026-12-05 major）：回调里 fire-and-forget 的
-    // `tx.upsert(...)`（没 await）会在回调返回后才下发后续批次 —— 若照常 COMMIT，
-    // 那些批次会排在 COMMIT 之后、以自动提交落到库里，回滚也撤不回。判据：
-    // 回调返回时仍有在途写 → 拒绝提交；事务收尾把 token.ended 置位，迟到批次在
-    // 批间检查处被拒。若调用方从未 await 那个 Promise，它的拒绝由 trackWrite 预挂的
-    // 空 catch 消费，避免 unhandledRejection 把进程带走（真实错误已由这里统一报出）。
-    let inflight = 0
-    const trackWrite = <T>(p: Promise<T>): Promise<T> => {
-      inflight++
-      const settled = p.finally(() => { inflight-- })
-      void settled.catch(() => { /* 见上：可能被丢弃的 Promise，错误由事务收尾统一报出 */ })
-      return settled
-    }
+    const token: TxToken = { ended: false, inflight: 0 }
     txPending = token
     try {
       return await runExclusive(async () => {
@@ -475,14 +496,14 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
           return await als.run(token, async () => {
             await doExec('START TRANSACTION', true)
             try {
-              const r = await fn(makeTx(token, trackWrite))
+              const r = await fn(makeTx(token))
               assertTxAlive()
-              if (inflight > 0) {
+              if (token.inflight > 0) {
                 throw mysqlError(
                   '事务回调返回时仍有未 await 的写操作 —— 已拒绝提交并回滚',
                   'internal',
-                  '在事务回调里 await 每个写操作；不要 fire-and-forget（写操作会继续下发批次，'
-                    + '越过事务边界以自动提交落库）')
+                  '在事务回调里 await 每个写操作（tx.upsert/delete 或 store.upsert/delete/query）；'
+                    + '不要 fire-and-forget（写操作会继续下发批次，越过事务边界以自动提交落库）')
               }
               await doExec('COMMIT', true)
               return r
@@ -582,55 +603,73 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
     async count(table: string): Promise<number> {
       return withDb(() => doCount(table))
     },
-    async upsert(table: string, rows: Record<string, unknown>[]): Promise<number> {
-      const t = assertTable(table)
-      assertUpsertRows(t, rows)
-      return withDb(async () => {
-        if (activeTx !== undefined) return doUpsert(t, rows)
-        await doExec('START TRANSACTION', true)
-        try {
-          const n = await doUpsert(t, rows)
-          await doExec('COMMIT', true)
-          return n
-        } catch (e) {
-          markBroken(e)
-          try { await doExec('ROLLBACK', true) } catch (rollbackErr) {
-            markBroken(rollbackErr)
-            broken ??= mysqlError('事务回滚失败，连接状态不可信；请重新运行命令', 'internal')
-            throw broken
+    // 非 async（CodeRabbit 2026-12-06 major）：交回给调用方的就是 trackWrite 预挂过
+    // catch 的那个 Promise；async 包装会多出一层无 handler 的 adopting Promise，
+    // 事务回调里 fire-and-forget 时拒绝照样把进程带走。同步判据抛错转成 rejected
+    // Promise，保持「awaited 调用方收到的是拒绝」这一契约。
+    upsert(table: string, rows: Record<string, unknown>[]): Promise<number> {
+      try {
+        const t = assertTable(table)
+        assertUpsertRows(t, rows)
+        return withDb(async () => {
+          if (activeTx !== undefined) {
+            return doUpsert(t, rows, () => {
+              const tok = als.getStore()
+              if (tok !== undefined && tok.ended) throw txEndedError()
+            })
           }
-          throw e
-        }
-      })
+          await doExec('START TRANSACTION', true)
+          try {
+            const n = await doUpsert(t, rows)
+            await doExec('COMMIT', true)
+            return n
+          } catch (e) {
+            markBroken(e)
+            try { await doExec('ROLLBACK', true) } catch (rollbackErr) {
+              markBroken(rollbackErr)
+              broken ??= mysqlError('事务回滚失败，连接状态不可信；请重新运行命令', 'internal')
+              throw broken
+            }
+            throw e
+          }
+        }, true)
+      } catch (e) { return rejectSilently(e) }
     },
-    async delete(table: string, where: string, params?: unknown[]): Promise<number> {
-      assertTable(table)
-      return withDb(async () => {
-        if (activeTx !== undefined) return doDelete(table, where, params ?? [])
-        await doExec('START TRANSACTION', true)
-        try {
-          const n = await doDelete(table, where, params ?? [])
-          await doExec('COMMIT', true)
-          return n
-        } catch (e) {
-          markBroken(e)
-          try { await doExec('ROLLBACK', true) } catch (rollbackErr) {
-            markBroken(rollbackErr)
-            broken ??= mysqlError('事务回滚失败，连接状态不可信；请重新运行命令', 'internal')
-            throw broken
+    // 非 async 的理由同 upsert。
+    delete(table: string, where: string, params?: unknown[]): Promise<number> {
+      try {
+        assertTable(table)
+        return withDb(async () => {
+          if (activeTx !== undefined) return doDelete(table, where, params ?? [])
+          await doExec('START TRANSACTION', true)
+          try {
+            const n = await doDelete(table, where, params ?? [])
+            await doExec('COMMIT', true)
+            return n
+          } catch (e) {
+            markBroken(e)
+            try { await doExec('ROLLBACK', true) } catch (rollbackErr) {
+              markBroken(rollbackErr)
+              broken ??= mysqlError('事务回滚失败，连接状态不可信；请重新运行命令', 'internal')
+              throw broken
+            }
+            throw e
           }
-          throw e
-        }
-      })
+        }, true)
+      } catch (e) { return rejectSilently(e) }
     },
     transaction,
-    async query(sql: string, params?: unknown[]): Promise<QueryResult> {
-      // 托管回调里 query('COMMIT') 会把写入提前提交、报错也撤不回（见 tx-control.ts）。
-      if (rawTxControlAtStart(sql, 'mysql')) {
-        throw usage('query() 不接受事务控制语句（BEGIN/COMMIT/ROLLBACK/START TRANSACTION）：'
-          + '事务只能由 store.transaction() 管理')
-      }
-      return withDb(() => doQuery(sql, params ?? []))
+    // 非 async 的理由同 upsert；事务内同样计入在途语句（query 是任意语句的载体，
+    // 无法区分读写，统一按写对待）。
+    query(sql: string, params?: unknown[]): Promise<QueryResult> {
+      try {
+        // 托管回调里 query('COMMIT') 会把写入提前提交、报错也撤不回（见 tx-control.ts）。
+        if (rawTxControlAtStart(sql, 'mysql')) {
+          throw usage('query() 不接受事务控制语句（BEGIN/COMMIT/ROLLBACK/START TRANSACTION）：'
+            + '事务只能由 store.transaction() 管理')
+        }
+        return withDb(() => doQuery(sql, params ?? []), true)
+      } catch (e) { return rejectSilently(e) }
     },
     async close(): Promise<void> {
       if (closed) return

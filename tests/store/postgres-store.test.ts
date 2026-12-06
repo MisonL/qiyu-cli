@@ -162,6 +162,28 @@ describePg('PostgreSQL Store 写路径', () => {
     expect(await s.count('schema_version')).toBe(before)
   })
 
+  it('事务回调里经 Store 公共入口的 fire-and-forget 写同样被拒（CodeRabbit 2026-12-06）', async () => {
+    const { cfg } = await setup()
+    // tags 无「计数列」→ doUpsert 在回调返回前就下发第一批；batchSize=1 → 共三批。
+    const s = await open({ ...cfg, batchSize: 1 })
+    await s.init()
+    await expect(s.transaction(async (tx) => {
+      // s.upsert / s.query 走 Store 公共入口（非 tx 视图），必须与 tx.* 同一本在途账。
+      void s.upsert('tags', [
+        { id: 'q1', name: 'a', color: '#111' },
+        { id: 'q2', name: 'b', color: '#222' },
+        { id: 'q3', name: 'c', color: '#333' },
+      ])
+      void s.query("INSERT INTO \"tags\" (\"id\", \"name\") VALUES ('q4', 'd')")
+      // 丢弃的 tx.delete 携 SQL 错误：若交回的是 async 包装（adopting）Promise，
+      // 这层拒绝就是 unhandledRejection —— vitest 会把整轮判失败，语句本身就是判据。
+      void tx.delete('tags', 'no_such_column = ?', [1])
+      return 'early'
+    })).rejects.toMatchObject({ kind: 'internal' })
+    await new Promise((resolve) => setTimeout(resolve, 1000))
+    expect(await s.count('tags')).toBe(0)
+  })
+
   it('ro Store 的会话默认只读：写语句被服务端拒绝', async () => {
     const { cfg } = await setup()
     const rw = await open(cfg)
