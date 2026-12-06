@@ -446,13 +446,15 @@ qiyu query --custom-field '<问题类型字段名>' --month 2026-10
   相交记录，包括成功窗上的业务提示类 reason（窗口数据已提交，但可能个别行没落库或
   只是筛选未命中，判读按 reason 分档，见「sync 命令的输出」的 gaps 图例）；
   `false` 时对同一区间重跑 `sync run` 补齐再复查。
-- **大月容量提示**（2026-12-05 真数据实测，12.7 万会话/月）：单条 `query --custom-field`
-  在 DuckDB 上可能触及读沙箱 1GB 内存上限（OOM）—— 整月跑不动时按周用
-  `--since`/`--until` 分片，各 code 的 `sessions` 逐周求和即整月值（每个会话只落在唯一
-  窗口；边界时刻差 1ms 的极端情形可忽略，需要精确可在分片后核对会话总数）。在慢盘容器化
-  的 MySQL 上整月单条实测约 94s（已去除重复 JSON 解析与 NULL 数组构建），配
-  `--timeout 240` 可一次跑完；更慢的盘上同样建议分周。`sync coverage` 的内部预算已按
-  真库实测放宽到 300s（整月日分桶在该环境实测 89s）。
+- **大月容量提示**（2026-12-05 真数据实测，12.7 万会话/月；2026-12-06 复核）：DuckDB 读
+  沙箱已把 `threads` 封顶 4（默认值等于机器核数，8+ 线程下大查询的每线程缓冲会撞穿
+  1GB）——12.7 万会话整月单条 `query --custom-field` 本机实测约 60–80s 跑完，结果与
+  分周求和逐项一致。数据量更大或机器更慢时仍可用 `--since`/`--until` 按周分片，各 code
+  的 `sessions` 逐周求和即整月值（每个会话只落在唯一窗口；边界时刻差 1ms 的极端情形可
+  忽略，需要精确可在分片后核对会话总数）。在慢盘容器化的 MySQL 上整月单条实测约 94s
+  （已去除重复 JSON 解析与 NULL 数组构建），配 `--timeout 240` 可一次跑完；更慢的盘上
+  同样建议分周。`sync coverage` 的内部预算已按真库实测放宽到 300s（整月日分桶在该环境
+  实测 89s）。
 - `query --custom-field` 只输出 code / label / 会话数，payload 不落输出；
   label 匹配不到为 `null`（不猜）；字段与选项表的关系以真实返回为准
   （用 `qiyu query --sql` 抽查一行 payload 可确认字段名）。
@@ -958,7 +960,10 @@ body 分级校验：`api call` 的 `--body` 与注册表参数表比对——缺
   形态都放行（`SELECT` / `DESCRIBE` / `SHOW` / `EXPLAIN` / `PRAGMA` 查询 / `VALUES` /
   `TABLE <表>` / `FROM <表>`；实测 2026-11-09），拒绝的是非只读类型（写操作、`SET`/`CALL`
   之类的实例配置、`PRAGMA x='y'` 这类解析成 SET 的赋值）；每实例首次连接时
-  `enable_external_access=false` + `lock_configuration=true`，实例 `access_mode=READ_ONLY`。
+  `enable_external_access=false` + `threads=4` + `memory_limit=1GB` +
+  `lock_configuration=true`，实例 `access_mode=READ_ONLY`（threads 封顶是 2026-12-06
+  的内存修复：默认值等于机器核数，8+ 线程下大查询的每线程缓冲会撞穿 1GB；封顶后同查询
+  逐项结果不变）。
   文件读写、网络、`ATTACH`、`COPY TO`、多语句全部被拦；`EXPLAIN ANALYZE` 也拒（它会真正
   执行内层语句）。SQLite 上的等效形态：只读打开 + `PRAGMA query_only=ON` + 语句白名单
   `SELECT` / `WITH` / `VALUES` / `EXPLAIN`（`stmt.readonly` 对 `ATTACH`/`PRAGMA` 也返回

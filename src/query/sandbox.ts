@@ -47,17 +47,24 @@ const defaultImporter: () => Promise<unknown> = () => import('@duckdb/node-api')
 const HARDENING_SQL = [
   "SET TimeZone='Asia/Shanghai'",
   "SET memory_limit='1GB'",
+  // threads 封顶（2026-12-06 实测）：默认 threads = 机器核数（本机 16），JSON/聚合
+  // 算子的每线程缓冲随并行度放大 —— 127k 会话整月 custom-field 在 8+ 线程下撞穿
+  // 1GB（OOM 实测 953.6MiB），封顶 4 后同一查询 28–45s 通过。普通小查询本来也
+  // 并行不起来，几乎不受影响。
+  'SET threads=4',
   'SET enable_external_access=false',
   'SET lock_configuration=true',
 ] as const
 
 // 加固自检（spec §5.2 第 7 步）：防 DuckDB 未来改名导致 layer2 静默失效。
 // 含 memory_limit —— 只读 ea/lc 时「删除 memory_limit 加固行」不会有任何测试/自检
-// 变红（审查 I-5）；它同样是 spec §5.2 声明的加固项，必须自证生效。
+// 变红（审查 I-5）；它同样是 spec §5.2 声明的加固项，必须自证生效。threads 同理
+// （删掉封顶行后默认值是核数，>4 时这里必红）。
 const SELF_CHECK_SQL =
   "SELECT current_setting('enable_external_access') AS ea, " +
   "current_setting('lock_configuration') AS lc, " +
-  "current_setting('memory_limit') AS ml"
+  "current_setting('memory_limit') AS ml, " +
+  "current_setting('threads') AS th"
 
 /**
  * DuckDB 的 memory_limit 回显 → 字节数（实测格式 `953.6 MiB` / `51.1 GiB` / `1.0 GiB`）。
@@ -480,11 +487,16 @@ export async function openSandbox(cfg: StoreConfig, deps: SandboxDeps = {}): Pro
     // 默认值本就接近加固值，漏判无害）。解析失败返回 0 必须算失败（fail-closed，
     // 复审 I-5 残留）：否则 DuckDB 改回显格式时静默放行一个没封顶的会话。
     const mlBytes = memoryLimitBytes(row.ml)
-    if (row.ea !== false || row.lc !== true || mlBytes === 0 || mlBytes > 1024 ** 3) {
+    // threads 的回显是配置值字符串（实测 `SET threads=4` → "4"）；解析失败/非正数
+    // 一律 fail-closed，>4 视为封顶失效（删 HARDENING 行后默认值是机器核数）。
+    const th = Number(row.th)
+    if (row.ea !== false || row.lc !== true || mlBytes === 0 || mlBytes > 1024 ** 3
+      || !Number.isFinite(th) || th <= 0 || th > 4) {
       throw sandboxError(
         'internal',
         `只读沙箱自检失败：enable_external_access=${String(row.ea)}，`
-          + `lock_configuration=${String(row.lc)}，memory_limit=${String(row.ml)}`,
+          + `lock_configuration=${String(row.lc)}，memory_limit=${String(row.ml)}，`
+          + `threads=${String(row.th)}`,
         { hint: '当前 DuckDB 版本的配置项可能已改名；请报告此问题，不要在此状态下查询' },
       )
     }

@@ -357,8 +357,13 @@ describe('加固自检与顺序', () => {
         "SELECT current_setting('enable_external_access') AS ea, " +
         "current_setting('lock_configuration') AS lc, " +
         "current_setting('TimeZone') AS tz, " +
-        "current_setting('memory_limit') AS ml")
+        "current_setting('memory_limit') AS ml, " +
+        "current_setting('threads') AS th")
       expect(r.rows[0]).toMatchObject({ ea: false, lc: true, tz: 'Asia/Shanghai' })
+      // threads 封顶（2026-12-06）：默认值是机器核数（本机 16），8+ 线程下 127k 会话
+      // 整月 custom-field 撞穿 1GB。删掉 HARDENING 的 threads 行后默认值 > 4 → 必红。
+      expect(Number(r.rows[0].th)).toBeGreaterThan(0)
+      expect(Number(r.rows[0].th)).toBeLessThanOrEqual(4)
       // 审查 I-5：memory_limit 是 spec §5.2 声明的加固项，但此前无任何测试观测 ——
       // 删掉 HARDENING_SQL 里那行仍全绿。加固是**封顶**，故断言上限（≤ 1 GiB）：
       // 未加固时回显是机器内存的 80%（本机 51.1 GiB），删行后这条必红。
@@ -391,7 +396,7 @@ describe('加固自检与顺序', () => {
       const conn = await inst.connect()
       try {
         for (const sql of [
-          "SET TimeZone='Asia/Shanghai'", "SET memory_limit='1GB'",
+          "SET TimeZone='Asia/Shanghai'", "SET memory_limit='1GB'", 'SET threads=4',
           'SET enable_external_access=false', 'SET lock_configuration=true',
         ]) await conn.run(sql)
         await expect(conn.run("SET TimeZone='UTC'")).rejects.toThrow(/configuration has been locked/)
@@ -411,7 +416,7 @@ describe('加固自检与顺序', () => {
       const c1 = await inst.connect()
       try {
         for (const sql of [
-          "SET TimeZone='Asia/Shanghai'", "SET memory_limit='1GB'",
+          "SET TimeZone='Asia/Shanghai'", "SET memory_limit='1GB'", 'SET threads=4',
           'SET enable_external_access=false', 'SET lock_configuration=true',
         ]) await c1.run(sql)
       } finally {
@@ -587,7 +592,7 @@ describe('白名单与截断', () => {
           connect: async () => ({
             run: async () => ({}),
             runAndReadAll: async () => ({
-              getRowObjectsJson: () => [{ ea: false, lc: true, ml: '953.6 MiB' }],
+              getRowObjectsJson: () => [{ ea: false, lc: true, ml: '953.6 MiB', th: '4' }],
               columnNames: () => [] as string[],
             }),
             extractStatements: async () => ({
@@ -736,7 +741,7 @@ describe('openSandbox 的错误路径', () => {
           connect: async () => ({
             run: async () => ({}),
             runAndReadAll: async () => ({
-              getRowObjectsJson: () => [{ ea: false, lc: true, ml: "953.6 MiB" }],
+              getRowObjectsJson: () => [{ ea: false, lc: true, ml: "953.6 MiB", th: "4" }],
               columnNames: () => [] as string[],
             }),
             extractStatements: async () => ({
@@ -773,7 +778,7 @@ describe('openSandbox 的错误路径', () => {
           connect: async () => ({
             run: async () => ({}),
             runAndReadAll: async () => ({
-              getRowObjectsJson: () => [{ ea: false, lc: true, ml: "953.6 MiB" }],
+              getRowObjectsJson: () => [{ ea: false, lc: true, ml: "953.6 MiB", th: "4" }],
               columnNames: () => ['x'],
             }),
             extractStatements: async () => ({
@@ -806,16 +811,16 @@ describe('openSandbox 的错误路径', () => {
     }
   })
 
-  it('加固自检 fail-closed：memory_limit 回显无法解析 / 超过上限 → 拒绝服务（复审 I-5 残留）', async () => {
-    // 解析失败（未来 DuckDB 改格式）或未加固（回显机器内存 80%）都必须拒服务，
-    // 而不是静默放行一个没封顶的会话。fake importer 让自检回显难以解析的值。
-    const makeMod = (ml: string) => ({
+  it('加固自检 fail-closed：memory_limit / threads 回显不合规 → 拒绝服务（复审 I-5 残留）', async () => {
+    // 解析失败（未来 DuckDB 改格式）或未加固（回显机器内存 80%、线程数为核数）都必须
+    // 拒服务，而不是静默放行一个没封顶的会话。fake importer 让自检回显难以解析的值。
+    const makeMod = (ml: string, th: string) => ({
       DuckDBInstance: {
         create: async () => ({
           connect: async () => ({
             run: async () => ({}),
             runAndReadAll: async () => ({
-              getRowObjectsJson: () => [{ ea: false, lc: true, ml }],
+              getRowObjectsJson: () => [{ ea: false, lc: true, ml, th }],
               columnNames: () => ['x'],
             }),
             interrupt: () => {},
@@ -827,14 +832,22 @@ describe('openSandbox 的错误路径', () => {
       StatementType: {},
     })
     for (const ml of ['unlimited', '51.1 GiB', '']) {
-      const importer = async (): Promise<unknown> => makeMod(ml)
+      const importer = async (): Promise<unknown> => makeMod(ml, '4')
       const e = await expectReject(openSandbox(cfgFor('/nonexistent/q.db'), { importer }), {
         kind: 'internal', match: /只读沙箱自检失败/,
       })
       expect(e.message, ml).toContain('memory_limit=')
     }
-    // 正例：加固值（953.6 MiB）通过 —— 上面的拒绝不是「一律拒」的退化行为
-    const importer = async (): Promise<unknown> => makeMod('953.6 MiB')
+    // threads：超上限（封顶行被删时默认值是核数）、解析失败、非正数都拒
+    for (const th of ['16', 'many', '0', '']) {
+      const importer = async (): Promise<unknown> => makeMod('953.6 MiB', th)
+      const e = await expectReject(openSandbox(cfgFor('/nonexistent/q.db'), { importer }), {
+        kind: 'internal', match: /只读沙箱自检失败/,
+      })
+      expect(e.message, th).toContain('threads=')
+    }
+    // 正例：加固值（953.6 MiB + threads=4）通过 —— 上面的拒绝不是「一律拒」的退化行为
+    const importer = async (): Promise<unknown> => makeMod('953.6 MiB', '4')
     const s = await openSandbox(cfgFor('/nonexistent/q.db'), { importer })
     await s.close()
   })
