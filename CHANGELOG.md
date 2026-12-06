@@ -7,6 +7,14 @@
 
 ## [0.7.1] - 2026-12-06
 
+> 发布注（2026-12-06 实测）：签名 tag `v0.7.1` → `d8fcbaa`（ED25519 验签通过，
+> 双远端）；npm latest=0.7.1（shasum `df3a47a31f47bca9b0f03f37697fc774a92c3890`，
+> 271 文件，解包 2,595,532 字节）；GitHub Release `v0.7.1`；CI（Node 20.12/22/24 +
+> Windows，含 mysql:8.4 service）全绿；registry 沙箱冒烟：`--version`=0.7.1（契约 9）、
+> duckdb + mysql 双后端 init 各 25 表、status schema_version=10、空库 query 正常、
+> 口令零泄漏、`skill check` 0 违规。评审：CodeRabbit 9 轮（末三轮 0 条）+ Codex
+> 独立评审 5 轮，终审 P0/P1/P2 清零。
+
 ### 修复
 
 - PostgreSQL 店补齐「事务回调里未 `await` 的写操作」守卫（与 MySQL 店同契约）：
