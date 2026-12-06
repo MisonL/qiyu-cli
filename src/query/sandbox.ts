@@ -40,10 +40,12 @@ export interface SandboxDeps {
 const defaultImporter: () => Promise<unknown> = () => import('@duckdb/node-api')
 
 // —— 加固序列（⚠️ 顺序敏感，spec §5.2 探针 3/6/10）——
-// TimeZone / memory_limit 必须在 lock_configuration 之前设：lock 之后连
+// TimeZone / memory_limit / threads 必须在 lock_configuration 之前设：lock 之后连
 // `SET TimeZone='UTC'` 都报 `configuration has been locked`。
-// memory_limit='1GB' 是硬编码常量（YAGNI，不设配置项）：128MB 下大排序实测 OOM，
-// 1GB 足以覆盖本库任何表，同时防跑飞。
+// memory_limit='1GB' 是硬编码常量（YAGNI，不设配置项）：128MB 下大排序实测 OOM。
+// 1GB 是**单实例上限**而不是无条件容量保证：2026-12-06 实测 127,460 会话整月
+// custom-field 在默认并行度下撞穿它（见下方 threads 注释）；数据规模更大时仍可能
+// OOM，按时间窗口分片是兜底手段。
 const HARDENING_SQL = [
   "SET TimeZone='Asia/Shanghai'",
   "SET memory_limit='1GB'",

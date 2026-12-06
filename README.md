@@ -434,7 +434,8 @@ qiyu sync coverage --table sessions --month 2026-10
 
 # 3. 问题类型分布：把会话自定义字段的取值（code）聚合成会话数，label 由选项表本地解析
 #    （字段名以你企业 payload.customFiled[].name 的实际取值为准，大小写敏感）
-qiyu query --custom-field '<问题类型字段名>' --month 2026-10
+#    大月整月单条在 DuckDB 实测 60–80s，建议放宽超时（默认 30s 会超时）
+qiyu query --custom-field '<问题类型字段名>' --month 2026-10 --timeout 300
 ```
 
 判读要点：
@@ -449,12 +450,12 @@ qiyu query --custom-field '<问题类型字段名>' --month 2026-10
 - **大月容量提示**（2026-12-05 真数据实测，12.7 万会话/月；2026-12-06 复核）：DuckDB 读
   沙箱已把 `threads` 封顶 4（默认值等于机器核数，8+ 线程下大查询的每线程缓冲会撞穿
   1GB）——12.7 万会话整月单条 `query --custom-field` 本机实测约 60–80s 跑完，结果与
-  分周求和逐项一致。数据量更大或机器更慢时仍可用 `--since`/`--until` 按周分片，各 code
-  的 `sessions` 逐周求和即整月值（每个会话只落在唯一窗口；边界时刻差 1ms 的极端情形可
-  忽略，需要精确可在分片后核对会话总数）。在慢盘容器化的 MySQL 上整月单条实测约 94s
-  （已去除重复 JSON 解析与 NULL 数组构建），配 `--timeout 240` 可一次跑完；更慢的盘上
-  同样建议分周。`sync coverage` 的内部预算已按真库实测放宽到 300s（整月日分桶在该环境
-  实测 89s）。
+  分周求和逐项一致。**该时长超过默认超时 30s，整月查询请带 `--timeout 300`。** 数据量
+  更大或机器更慢时仍可用 `--since`/`--until` 按周分片，各 code 的 `sessions` 逐周求和
+  即整月值（每个会话只落在唯一窗口；边界时刻差 1ms 的极端情形可忽略，需要精确可在
+  分片后核对会话总数）。在慢盘容器化的 MySQL 上整月单条实测约 94s（已去除重复 JSON
+  解析与 NULL 数组构建），配 `--timeout 240` 可一次跑完；更慢的盘上同样建议分周。
+  `sync coverage` 的内部预算已按真库实测放宽到 300s（整月日分桶在该环境实测 89s）。
 - `query --custom-field` 只输出 code / label / 会话数，payload 不落输出；
   label 匹配不到为 `null`（不猜）；字段与选项表的关系以真实返回为准
   （用 `qiyu query --sql` 抽查一行 payload 可确认字段名）。
