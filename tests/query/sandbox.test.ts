@@ -373,6 +373,37 @@ describe('加固自检与顺序', () => {
     })
   })
 
+  it('加固序列经沙箱入口真实下发（含 threads 封顶，且在 lock 之前）', async () => {
+    // 「删掉 SET threads=4 会红」的确定性判据：fake 记录 run() 收到的每条 SQL。
+    // 只靠 fake 自检回显 '16' 不够——那只测自检器，测不到加固行有没有被下发。
+    const calls: string[] = []
+    const fakeMod = {
+      DuckDBInstance: {
+        create: async () => ({
+          connect: async () => ({
+            run: async (sql: string) => { calls.push(sql); return {} },
+            runAndReadAll: async () => ({
+              getRowObjectsJson: () => [{ ea: false, lc: true, ml: '953.6 MiB', th: '4' }],
+              columnNames: () => [] as string[],
+            }),
+            interrupt: () => {},
+            closeSync: () => {},
+          }),
+          closeSync: () => {},
+        }),
+      },
+      StatementType: {},
+    }
+    const importer = async (): Promise<unknown> => fakeMod
+    const s = await openSandbox(cfgFor('/nonexistent/q.db'), { importer })
+    await s.close()
+    expect(calls).toContain('SET threads=4')
+    const iTh = calls.indexOf('SET threads=4')
+    const iLock = calls.indexOf('SET lock_configuration=true')
+    expect(iLock).toBeGreaterThan(iTh)   // lock 之后 SET threads 会报 configuration has been locked
+    expect(iTh).toBeGreaterThan(calls.indexOf("SET memory_limit='1GB'"))
+  })
+
   it('memoryLimitBytes 解析 DuckDB 的格式化回显；无法解析 → 0（自检据此拒绝服务）', () => {
     expect(memoryLimitBytes('953.6 MiB')).toBeCloseTo(953.6 * 1024 ** 2, 0)
     expect(memoryLimitBytes('1.0 GiB')).toBeCloseTo(1024 ** 3, 0)
