@@ -266,6 +266,10 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
     if (activeTx !== undefined) {
       if (als.getStore() !== activeTx) throw concurrentError()
       const tok = activeTx
+      // 事务已进入收尾（COMMIT 已排上或正在 ROLLBACK）→ 不再接受新语句：它的 SQL
+      // 会排在 COMMIT/ROLLBACK 之后按自动提交单独落库（CodeRabbit 2026-12-06 major；
+      // 延迟续体/定时器保留着事务令牌与 ALS 上下文，单靠在途计数挡不住收尾窗口）。
+      if (tok.ended) throw txEndedError()
       const r = Promise.resolve(fn())
       // 写类公共入口（upsert/delete/query）在事务内也计入在途写（CodeRabbit
       // 2026-12-06 major）：回调里 `void s.upsert(...)` 与 `void tx.upsert(...)`
@@ -424,6 +428,10 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
                   '在事务回调里 await 每个写操作（tx.upsert/delete 或 store.upsert/delete/query）；'
                     + '不要 fire-and-forget（写操作会继续下发批次，越过事务边界以自动提交落库）')
               }
+              // 在途检查通过后立即封口再发 COMMIT：COMMIT 待定的往返窗口内若有延迟
+              // 续体发起写，withDb/事务视图都会因 ended 拒绝它，不会排到 COMMIT 之后
+              // 自动提交（CodeRabbit 2026-12-06 major）。
+              token.ended = true
               const committed = await doExec('COMMIT', true)
               // 中止状态的事务上 COMMIT 返回的完成标记是 ROLLBACK（2026-12-04 实测）：
               // 回调吞掉了事务内的语句错误时必须如实报「已回滚」，不能静默成功。

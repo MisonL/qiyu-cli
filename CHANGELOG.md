@@ -18,6 +18,9 @@
 - 公共写入口交回可安全丢弃的 Promise：调用方 fire-and-forget 时不会因
   `unhandledRejection` 把进程带走，awaited 调用方仍收到原拒绝；同步参数判据抛错
   统一转为 rejected Promise。
+- 事务收尾窗口封口：在途检查通过后、`COMMIT` 发出前即置令牌 `ended`，且公共入口
+  在进入事务分支前先查该标记 —— 延迟续体（定时器/微任务）在 `COMMIT` 待定或
+  `ROLLBACK` 进行期间发起的语句一律被拒，不会排在收尾语句之后按自动提交单独落库。
 
 ## [0.7.0] - 2026-12-05
 

@@ -239,21 +239,80 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
     expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })
     const s: Store = await createMysqlStore({ backend: 'mysql', path: url, readOnlyRetryMs: 30000, batchSize: 1 }, 'rw')
     try {
-      await expect(s.transaction(async (tx) => {
-        // s.upsert / s.query 走 Store 公共入口（非 tx 视图），必须与 tx.* 同一本在途账。
+      // 每个入口单独一个事务：组合在一起时任一守卫都能让断言通过，测不出另一个入口有没有计数。
+      const guard = { kind: 'internal', message: expect.stringContaining('未 await 的写操作') } as const
+      await expect(s.transaction(async () => {
         void s.upsert('tags', [
           { id: 'q1', name: 'a', color: '#111' },
           { id: 'q2', name: 'b', color: '#222' },
           { id: 'q3', name: 'c', color: '#333' },
         ])
-        void s.query("INSERT INTO `tags` (`id`, `name`) VALUES ('q4', 'd')")
-        // 丢弃的 tx.delete 携 SQL 错误：若交回的是 async 包装（adopting）Promise，
-        // 这层拒绝就是 unhandledRejection —— vitest 会把整轮判失败，语句本身就是判据。
-        void tx.delete('tags', 'no_such_column = ?', [1])
         return 'early'
-      })).rejects.toMatchObject({ kind: 'internal' })
+      })).rejects.toMatchObject(guard)
+      await expect(s.transaction(async () => {
+        void s.query("INSERT INTO `tags` (`id`, `name`, `color`) VALUES ('q4', 'd', '#000')")
+        return 'early'
+      })).rejects.toMatchObject(guard)
+      await expect(s.transaction(async () => {
+        void s.delete('tags', 'id = ?', ['q1'])
+        return 'early'
+      })).rejects.toMatchObject(guard)
+      // 迟到续体必须自拒：给本机容器一个网络往返的余量后，库内不得出现任何新行。
       await new Promise((resolve) => setTimeout(resolve, 1000))
       expect(await s.count('tags')).toBe(0)
+    } finally { await s.close() }
+  })
+
+  it('丢弃的 tx.delete（携 SQL 错误）不产生未处理拒绝，且提交被在途守卫拒绝', async () => {
+    const url = await fresh()
+    expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })
+    const s: Store = await createMysqlStore({ backend: 'mysql', path: url, readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    try {
+      await expect(s.transaction(async (tx) => {
+        await tx.upsert('tags', [{ id: 'w1', name: 'a', color: '#111' }])
+        // 丢弃（不 await）且会因 SQL 错误而拒绝：若交回的是 async 包装的 adopting
+        // Promise，这层拒绝就是 unhandledRejection —— vitest 会把整轮判失败。
+        void tx.delete('tags', 'no_such_column = ?', [1])
+        return 'early'
+      })).rejects.toMatchObject({ kind: 'internal', message: expect.stringContaining('未 await 的写操作') })
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      expect(await s.count('tags')).toBe(0)
+    } finally { await s.close() }
+  })
+
+  it('COMMIT/ROLLBACK 收尾窗口内到达的延迟写被拒（CodeRabbit 2026-12-06）', async () => {
+    const url = await fresh()
+    expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })
+    const s: Store = await createMysqlStore({ backend: 'mysql', path: url, readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    try {
+      // 用微任务门闩把「延迟续体」钉在收尾同步块之后、COMMIT/ROLLBACK 应答之前执行：
+      // 它保留事务令牌与 ALS 上下文，若没有令牌 ended 判据，语句会排在 COMMIT/ROLLBACK
+      // 之后按自动提交落库（实测 0ms 定时器做不到这种确定性）。
+      const runDelayed = async (sql: string, fail: boolean): Promise<unknown> => {
+        let release!: () => void
+        const gate = new Promise<void>((r) => { release = r })
+        let probe!: Promise<unknown>
+        try {
+          await s.transaction(async () => {
+            if (!fail) await s.upsert('tags', [{ id: 'ok1', name: 'y', color: '#111' }])
+            // probe 必须在事务回调**内部**创建：只有这样它才继承 ALS 令牌上下文，
+            // 收尾窗口内恢复时才走「in-tx」判据（建在外面拿到的是无上下文，被并发
+            // 判据 concurrentError 拦截，测不出窗口守卫）。
+            probe = (async () => { await gate; return await s.query(sql) })()
+              .then(() => 'landed' as const, (e: unknown) => e)
+            queueMicrotask(() => release())
+            if (fail) throw new Error('boom')
+            return 'done'
+          })
+        } catch { /* fail 分支的 boom 由调用方预期 */ }
+        return await probe
+      }
+      const commitProbe = await runDelayed("INSERT INTO `tags` (`id`, `name`, `color`) VALUES ('late1', 'x', '#000')", false)
+      expect((commitProbe as { kind?: string }).kind).toBe('internal')
+      const rollbackProbe = await runDelayed("INSERT INTO `tags` (`id`, `name`, `color`) VALUES ('late2', 'x', '#000')", true)
+      expect((rollbackProbe as { kind?: string }).kind).toBe('internal')
+      const ids = (await s.query('SELECT `id` FROM `tags` ORDER BY `id`')).rows.map((r) => r['id'])
+      expect(ids).toEqual(['ok1'])
     } finally { await s.close() }
   })
 

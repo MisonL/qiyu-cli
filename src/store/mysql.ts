@@ -354,6 +354,10 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
     if (activeTx !== undefined) {
       if (als.getStore() !== activeTx) throw concurrentError()
       const tok = activeTx
+      // 事务已进入收尾（COMMIT 已排上或正在 ROLLBACK）→ 不再接受新语句：它的 SQL
+      // 会排在 COMMIT/ROLLBACK 之后按自动提交单独落库（CodeRabbit 2026-12-06 major；
+      // 延迟续体/定时器保留着事务令牌与 ALS 上下文，单靠在途计数挡不住收尾窗口）。
+      if (tok.ended) throw txEndedError()
       const r = Promise.resolve(fn())
       // 写类公共入口（upsert/delete/query）在事务内同样计入在途写（CodeRabbit
       // 2026-12-06 major）：`void s.upsert(...)` 与 `void tx.upsert(...)` 是同一个洞。
@@ -505,6 +509,10 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
                   '在事务回调里 await 每个写操作（tx.upsert/delete 或 store.upsert/delete/query）；'
                     + '不要 fire-and-forget（写操作会继续下发批次，越过事务边界以自动提交落库）')
               }
+              // 在途检查通过后立即封口再发 COMMIT：COMMIT 待定的往返窗口内若有延迟
+              // 续体发起写，withDb/事务视图都会因 ended 拒绝它，不会排到 COMMIT 之后
+              // 自动提交（CodeRabbit 2026-12-06 major）。
+              token.ended = true
               await doExec('COMMIT', true)
               return r
             } catch (e) {
