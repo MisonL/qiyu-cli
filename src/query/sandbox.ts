@@ -43,9 +43,10 @@ const defaultImporter: () => Promise<unknown> = () => import('@duckdb/node-api')
 // TimeZone / memory_limit / threads 必须在 lock_configuration 之前设：lock 之后连
 // `SET TimeZone='UTC'` 都报 `configuration has been locked`。
 // memory_limit='1GB' 是硬编码常量（YAGNI，不设配置项）：128MB 下大排序实测 OOM。
-// 1GB 是**单实例上限**而不是无条件容量保证：2026-12-06 实测 127,460 会话整月
-// custom-field 在默认并行度下撞穿它（见下方 threads 注释）；数据规模更大时仍可能
-// OOM，按时间窗口分片是兜底手段。
+// 它约束的是 DuckDB buffer manager 的内存池，不是进程总内存的硬顶（本机实测进程
+// 峰值 RSS 1.17GB / 池内 953.6MiB），是"防跑飞"的近似护栏而非无条件容量保证：
+// 2026-12-06 实测 127,460 会话整月 custom-field 在默认并行度下撞穿它（见下方
+// threads 注释）；数据规模更大时仍可能 OOM，按时间窗口分片是兜底手段。
 const HARDENING_SQL = [
   "SET TimeZone='Asia/Shanghai'",
   "SET memory_limit='1GB'",
