@@ -52,8 +52,9 @@ const HARDENING_SQL = [
   "SET memory_limit='1GB'",
   // threads 封顶（2026-12-06 实测）：默认 threads = 机器核数（本机 16），JSON/聚合
   // 算子的每线程缓冲随并行度放大 —— 127k 会话整月 custom-field 在 8+ 线程下撞穿
-  // 1GB（OOM 实测 953.6MiB），封顶 4 后同一查询 28–45s 通过。普通小查询本来也
-  // 并行不起来，几乎不受影响。
+  // 1GB（OOM 实测 953.6MiB），封顶 4 后**直连 DuckDB 跑同一条聚合 SQL** 28–45s
+  // 通过（同条件 threads≥8 直接 OOM）；CLI 端到端还含脏值诊断等附加查询，本机
+  // 约 60–80s。普通小查询本来也并行不起来，几乎不受影响。
   'SET threads=4',
   'SET enable_external_access=false',
   'SET lock_configuration=true',
