@@ -50,6 +50,11 @@
 // 不变量钉成确定性用例（摘掉钉住行必红，见 lock-holder.test.ts 的钉住回归用例）。
 // 适用于一切「子进程里长时间持库」的脚本：模块顶层 const 不是强引用，**必须**挂到
 // globalThis（或同样可达的 GC 根）上。
+// ⚠️ **Windows**：本文件不在 `scripts/win-shard.mjs` 的 CI 白名单里（Windows job 从不跑它）。
+// 2026-12-07 真机（QDM@172.16.84.251，node 24.22.1）首次全量运行：撞锁报文是共享冲突形态
+// （`Cannot open file ... File is already open in <exe> (PID n)`），当轮 `isLockError` 未覆盖
+// → 整文件必红；补上 Windows 形态后真机 74/74 全绿（含强制 GC 回归两臂），摘钉住行的逐臂
+// 变异亦真红（OPENED）。将来若把本文件加进 win-shard，先跑一次真机确认。
 import { spawn, type ChildProcess } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
