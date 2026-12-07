@@ -1103,8 +1103,16 @@
 - 响应信封归一化，含畸形 JSON（整数键未加引号）的容错修复
 - 逐接口限频表与 `retry_after` 提示
 
-[未发布]: https://github.com/MisonL/qiyu-cli/compare/v0.4.0...HEAD
+[0.7.3]: https://github.com/MisonL/qiyu-cli/compare/v0.7.2...v0.7.3
+[0.7.2]: https://github.com/MisonL/qiyu-cli/compare/v0.7.1...v0.7.2
+[0.7.1]: https://github.com/MisonL/qiyu-cli/compare/v0.7.0...v0.7.1
+[0.7.0]: https://github.com/MisonL/qiyu-cli/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/MisonL/qiyu-cli/compare/v0.5.1...v0.6.0
+[0.5.1]: https://github.com/MisonL/qiyu-cli/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/MisonL/qiyu-cli/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/MisonL/qiyu-cli/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/MisonL/qiyu-cli/compare/v0.2.5...v0.3.0
+[0.2.5]: https://github.com/MisonL/qiyu-cli/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/MisonL/qiyu-cli/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/MisonL/qiyu-cli/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/MisonL/qiyu-cli/compare/v0.2.1...v0.2.2
