@@ -41,6 +41,29 @@ describe('classifyOpenFailure —— 打开失败的成因分类（2026-10-31 �
     expect(classifyOpenFailure(new Error('IO Error: Cannot open file "/tmp/Permission denied.db": No such file or directory')))
       .toBeNull()
   })
+  it('Windows 本地化权限 strerror（2026-12-07 真机三变体逐字）→ permission；共享冲突/撞锁不误归', () => {
+    // 文件拒读 ACL / 只读属性 attrib +R / 目录拒读 —— zh-CN 系统上三变体同形（真实报文带尾部换行）
+    for (const m of [
+      'IO Error: Cannot open file "C:\\qiyu-probe\\denied.duckdb": 拒绝访问。\n',
+      'IO Error: Cannot open file "C:\\qiyu-probe\\sub\\q.duckdb": 拒绝访问。\n',
+      'IO Error: Cannot open file "C:\\q.db": Access is denied.',
+    ]) {
+      expect(classifyOpenFailure(new Error(m))).toEqual({ cause: 'permission' })
+    }
+    // RM 查不到持有者的共享冲突：本地化短语不同 → 不归权限（保持通用兜底，与 isLockError
+    // 的 fail-closed 边界一致——文本上它与权限/路径失败不可区分，宁可少给具体建议）
+    expect(classifyOpenFailure(new Error(
+      'IO Error: Cannot open file "C:\\q.db": 另一个程序正在使用此文件，进程无法访问。')))
+      .toBeNull()
+    expect(classifyOpenFailure(new Error(
+      'IO Error: Cannot open file "C:\\q.db": The process cannot access the file because it is being used by another process.')))
+      .toBeNull()
+    // 带持有者段的撞锁报文以 `(PID n)` 收尾 → 也不归权限
+    expect(classifyOpenFailure(new Error(
+      'IO Error: Cannot open file "C:\\q.db": 另一个程序正在使用此文件，进程无法访问。\n'
+      + 'File is already open in \nC:\\node.exe (PID 1)')))
+      .toBeNull()
+  })
   it('其他（库不存在 / 执行期错误）→ null（不归类）', () => {
     expect(classifyOpenFailure(new Error('IO Error: Cannot open database "/x/q.db" in read-only mode: database does not exist'))).toBeNull()
     expect(classifyOpenFailure(new Error('Constraint Error: NOT NULL constraint failed'))).toBeNull()

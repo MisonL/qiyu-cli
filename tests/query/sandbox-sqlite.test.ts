@@ -531,6 +531,10 @@ const Req = createRequire(${JSON.stringify(new URL('../../package.json', import.
 const D = Req('better-sqlite3')
 const d = new D(${JSON.stringify(dbPath)}); d.exec('CREATE TABLE IF NOT EXISTS t(a)'); d.close()
 const s = await openSqliteSandbox({ backend: 'sqlite', path: ${JSON.stringify(dbPath)}, readOnlyRetryMs: 1000, batchSize: 1000 })
+// 钉住实例（同 tests/helpers/lock-holder.ts 的 GC 教训，2026-12-07）：模块顶层 const 不是
+// 强引用，全量 GC 可回收实例并触发原生终结器——当前断言只看退出码不受影响，但将来若有断言
+// 依赖「沙箱仍打开/仍持库」就会被回收时机左右。
+globalThis.__qiyuSignalSandboxPin = s
 void s.run('WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c', { timeoutMs: 0 }).catch(() => {})
 process.stdout.write('READY\\n')
 setInterval(() => {}, 1000)

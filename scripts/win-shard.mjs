@@ -20,6 +20,11 @@ const files = [
   'tests/query/sandbox-sqlite.test.ts', 'tests/query/dialect-sqlite.test.ts',
   'tests/parity/read-path-parity.test.ts', 'tests/commands/query-sqlite.test.ts',
   'tests/store/catalog-read.test.ts',
+  // 2026-12-07：撞锁判据的 Windows 形态（isLockError）与 GC 钉住回归首次进 CI ——
+  // 该文件此前从不在 Windows 上跑，0.7.2 的真机首跑暴露过 isLockError 缺 Windows 模板
+  // 的生产缺口。加入前已按文件头要求做真机确认：整文件 74/74 绿，逐臂变异真红
+  // （RW/RO 各一次；只读持有者 e2e 与 hint 持库进程断言另行真机验证）。
+  'tests/helpers/lock-holder.test.ts',
 ]
 const r = spawnSync(process.execPath, [vitestBin, 'run', '--maxWorkers=1', '--no-file-parallelism', ...files], {
   stdio: 'inherit',

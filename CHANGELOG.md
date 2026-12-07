@@ -15,6 +15,10 @@
   资源监视器「关联的句柄」）；Restart Manager 查不到持有者的报文不含撞锁标记，仍按原样
   透出（fail-closed）。此前文案写死 `lsof`，而 0.7.2 起 Windows 撞锁也走这条出口——
   Windows 没有 `lsof`，hint 是死路。
+- Windows 上「打开库失败」的权限成因现在能识别：真机实测文件拒读/只读属性/目录拒读
+  三变体统一为 `Cannot open file "<路径>": 拒绝访问。`（en-US 为 `Access is denied.`），
+  `classifyOpenFailure` 并列锚定这两种语言形态 → 给出权限检查建议；其余语言仍走通用
+  兜底（不劣化）。共享冲突（RM 查不到持有者）的短语不同，不会被误归为权限。
 
 ## [0.7.2] - 2026-12-07
 

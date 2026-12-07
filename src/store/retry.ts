@@ -246,7 +246,14 @@ export function openFailureHint(f: OpenFailure): string {
 export function classifyOpenFailure(e: unknown): OpenFailure | null {
   const msg = e instanceof Error ? e.message : String(e)
   if (/is not a valid DuckDB database file!?$/.test(msg)) return { cause: 'not_duckdb' }
-  if (/:\s*(Permission denied|Operation not permitted|Read-only file system)\s*$/.test(msg)) {
+  // Windows 本地化 strerror（2026-12-07 真机实测：文件拒读 ACL / 只读属性 attrib +R /
+  // 目录拒读三个变体同形）—— `IO Error: Cannot open file "<路径>": 拒绝访问。`。
+  // Windows 的 std::system_category 消息随系统语言本地化且不含数字错误码，只能并列锚定
+  // 已知语言形态（zh-CN「拒绝访问。」、en-US `Access is denied.`）；未收录的语言仍落
+  // 通用兜底（与加判据前一致，不劣化）。两处负例钉在测试里：RM 查不到持有者的共享冲突
+  // 报文中/英文短语都不同（「另一个程序正在使用此文件…」/ `The process cannot access…`），
+  // 不会被误归为权限；带持有者段的撞锁报文以 `(PID n)` 收尾，同样不命中。
+  if (/:\s*(Permission denied|Operation not permitted|Read-only file system|Access is denied\.?|拒绝访问。?)\s*$/.test(msg)) {
     return { cause: 'permission' }
   }
   if (/^IO Error: Could not read enough bytes from file "/.test(msg)) return { cause: 'corrupt' }
