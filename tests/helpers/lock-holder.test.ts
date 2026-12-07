@@ -890,12 +890,16 @@ setInterval(() => {}, 1 << 30)
     expect(holderRun.closed, 'marker 就绪时 holder 应仍存活').toBe(false)
     // 窗口内**持续**校验：conflictWithin 见到 CONFLICT 即返回，证明不了「此后仍持锁」；
     // 这里每一拍都必须 CONFLICT，任何一次 OPENED 都说明实例已被终结、锁已释放。
+    // ⚠️ 循环条件必须含「样本不足 2 继续采」（CR 轮 1 minor）：慢机器上单次 verdict 的
+    // spawn + 原生绑定冷启动可能超过整个 5s 窗口——只看窗口时间会在「锁一直生效」时
+    // 只采到 1 个样本，把下面的样本数断言变成负载相关的假红。每一次 verdict 自身仍受
+    // 用例 deadline（LOCK_BUDGET_MS）约束，不会无限延长。
     const until = Date.now() + LOCK_SETTLE_MS
     const seen: LockVerdict[] = []
     do {
       seen.push(await lockVerdict(dbPath, dir, deadline))
       if (seen.at(-1) === 'CONFLICT') await new Promise((resolve) => setTimeout(resolve, LOCK_SETTLE_POLL_MS))
-    } while (Date.now() < until && seen.at(-1) === 'CONFLICT')
+    } while (seen.at(-1) === 'CONFLICT' && (Date.now() < until || seen.length < 2))
     // 归因先分开：holder 若在窗口内退出，锁随进程消失，那是另一种实况（不是 GC 判据）。
     expect(holderRun.closed, `校验窗口内 holder 应仍存活（输出：${holder.lockOutput.trim().slice(-200) || '(空)'}）`).toBe(false)
     expect(seen, `强制 GC 期间锁必须一直生效（verdict 序列：${seen.join(',') || '(空)'}）`)
