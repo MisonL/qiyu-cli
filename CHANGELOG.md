@@ -20,6 +20,20 @@
   `classifyOpenFailure` 并列锚定这两种语言形态 → 给出权限检查建议；其余语言仍走通用
   兜底（不劣化）。共享冲突（RM 查不到持有者）的短语不同，不会被误归为权限。
 
+### 发布注（0.7.3）
+
+- 提交链：`217c399`（写者撞锁 hint 持库进程解析）→ `09642e3`（Windows 权限成因识别 +
+  Windows CI 撞锁覆盖）→ `a8a24eb`（release）；签名 tag `v0.7.3`（ED25519 验签通过，双远端）。
+- CI run 47779143172 四 job 全绿（Node 20.12/22/24 + Windows；Windows job 首次在 CI
+  上跑撞锁用例）。
+- npm latest=0.7.3：shasum `1683b256a15015a78636587420a77282249b0293`，271 文件 819.9 kB（解包 2.6 MB），registry 约
+  70s 生效；GitHub Release `v0.7.3` 已发布。
+- registry 沙箱冒烟：version 0.7.3 / 契约 9、duckdb init 25 表、schema_version=10、
+  空库 query 正常、skill check 0；**已发布包的真实撞锁实检**：另起进程持库后跑
+  `store init`，`kind=store_locked` 且 hint 含 `持库进程：<node> (PID n)`。
+- 评审：CodeRabbit 两轮（增量 0 findings，全 6 文件）；Codex 两路（hint 修复三轮 +
+  增量复审 CLEAN；本版增量 CLEAN，P0–P3 全零）。
+
 ## [0.7.2] - 2026-12-07
 
 > 发布注（2026-12-07 实测）：签名 tag `v0.7.2` → `4f6c442`（ED25519 验签通过，
