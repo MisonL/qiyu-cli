@@ -7,6 +7,16 @@
 
 ## [0.7.2] - 2026-12-07
 
+> 发布注（2026-12-07 实测）：签名 tag `v0.7.2` → `4f6c442`（ED25519 验签通过，
+> 双远端）；npm latest=0.7.2（granular token 发布；shasum
+> `62ce96ccb5e82a872629094588441dddd456da27`，271 文件，819.9 kB，解包
+> 2,596,834 字节；registry 生效约 130s）；GitHub Release `v0.7.2` 已发布；CI
+> run 47737547757 四 job 全绿（Node 20.12/22/24 + Windows）；registry 沙箱冒烟：
+> `--version`=0.7.2（契约 9）、duckdb + mysql 双后端 init 各 25 表、
+> status schema_version=10、空库 query 正常、口令零泄漏、`skill check` 0 违规。
+> 本地全量 4 分片 3450 通过；typecheck 0。评审：CodeRabbit 3 轮（末轮 `--fresh`
+> 0 条）+ Codex 独立评审（自行复现 GC 链与钉住对照）终审 CLEAN。
+
 ### 修复
 
 - Windows 上 DuckDB 撞锁的识别补齐（`isLockError` 增加 Windows 报文形态，2026-12-07
