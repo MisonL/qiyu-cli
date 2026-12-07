@@ -86,7 +86,7 @@ async function closeRealChild(run: RealChild): Promise<void> {
 type Fixture = 'holder' | 'seed' | 'verdict'
 const fixtures: Fixture[] = ['holder', 'seed', 'verdict']
 const BUDGET = 100
-/** 「marker 就绪 → 锁对另一进程可见」允许等的观测窗口（CI Node 22 实测两种模式各偶发一次 OPENED）。 */
+/** 「marker 就绪 → 锁对另一进程可见」允许等的观测窗口（CI Node 20.12 / 22 各偶发一次全 OPENED；根因 2026-12-06 定位为实例被 GC 终结，见 helper 文件头）。 */
 const LOCK_SETTLE_MS = 5_000
 const LOCK_SETTLE_POLL_MS = 200
 function invoke(fixture: Fixture, deadline: number): Promise<unknown> {
@@ -741,10 +741,13 @@ describe('terminateHolder（持锁者收尾必须确认 close）', () => {
 /**
  * 有界等待「跨进程锁确实挡住另一进程」。
  * ⚠️ marker 就绪 ≠ 锁在观测上已立即可见：`lockVerdict` 的文档把 OPENED 定义为
- * 「锁未落盘/竞态窗口」，`LOCK_BUDGET_MS` 的余量也明确留给「一次竞态换轮」。CI 的
- * Node 22 job 两次实测（READ_WRITE 与 READ_ONLY 各一次）：marker 已到、holder 仍存活，
- * 首查却读到 OPENED；本机（含 CPU 压力）无法复现，根因未定位。窗口耗尽仍是 OPENED
- * 说明 holder 真的没持锁——必须红，不能靠重试无限放行。
+ * 「锁未落盘/竞态窗口」——「锁晚到」用例钉的正是这一种（闸门控制拿锁时机，确定性复刻）。
+ * CI 的 Node 20.12 / 22 job 还各实测过一次另一种形态（READ_ONLY / READ_WRITE 臂）：
+ * marker 已到、holder 仍存活，5s 内**全部** OPENED。2026-12-06 定位：holder 的实例/连接
+ * 只被模块作用域引用，被全量 GC 回收后 napi 终结器关库、fcntl 锁随 fd 释放（见
+ * lock-holder.ts 文件头「GC 与实例寿命」段）——修复 = 钉 globalThis，回归用例用强制 GC
+ * 钉住。窗口本身仍然必要：真有一小段「marker 之后锁才对外可见」的观测余量。窗口耗尽
+ * 仍是 OPENED 说明 holder 真的没持锁——必须红，不能靠重试无限放行。
  */
 type LockVerdict = 'CONFLICT' | 'OPENED' | 'TIMEOUT'
 type ReadVerdict = (dbPath: string, fixtureDir: string, deadline: number) => Promise<LockVerdict>
@@ -838,6 +841,9 @@ while (!existsSync(${JSON.stringify(gate)})) await sleep(10)
 const inst = await DuckDBInstance.create(${JSON.stringify(dbPath)})
 const c = await inst.connect()
 await c.run('CREATE TABLE IF NOT EXISTS lock_probe (x INTEGER)')
+// ⚠️ 钉住实例与连接：模块作用域不是强引用，全量 GC 会回收实例并关库释锁（同 helper 文件头
+//「GC 与实例寿命」段；门开之后的校验窗口里同样适用）。
+globalThis.__qiyuLockHolderPin = { inst, c }
 setInterval(() => {}, 1 << 30)
 `)
     const child = spawn(process.execPath, [scriptPath], { stdio: ['ignore', 'pipe', 'pipe'] })
@@ -857,6 +863,44 @@ setInterval(() => {}, 1 << 30)
     writeFileSync(gate, '')
     const settled = await conflictWithin(dbPath, dir, deadline)
     expect(settled.verdict, `闸门打开后锁应在 ${LOCK_SETTLE_MS}ms 窗口内落盘（共 ${settled.attempts} 次校验）`).toBe('CONFLICT')
+  })
+
+  // ⚠️ 2026-12-06 CI flake（run 45121310111 RO 臂 / 47599144359 RW 臂）的**确定性回归**：
+  // holder 的 DuckDB 实例/连接若只被 **ESM 入口模块的顶层 const** 引用，模块求值完成后 V8
+  // 可以把模块环境整体视为不可达并回收 —— `@duckdb/node-api` 的 napi 终结器随即关库，
+  // fcntl 锁随 fd 释放：进程还活着（/proc State R）、marker 也打过，但另一进程能打开库
+  // （OPENED），且此后每一次校验都 OPENED。隔离实验（Node 20.12 / 22.23 / 24.21 一致）：
+  // 入口模块顶层 const 在 `--expose-gc` 下被回收（WeakRef 直接观察到），钉到 globalThis
+  // 则不回收。修复 = 两个 holder 脚本各自把 `{ inst, c }` 钉在 globalThis（见 helper）；
+  // 两条脚本各有一行钉住，**逐臂**验证。用例用 `--expose-gc` + holder 内每 10ms 一次 gc()
+  // 把「自然 GC 何时发生」变成确定性事件：摘掉对应臂的钉住行，该臂必红（实测，首个
+  // verdict 即 OPENED）；钉住后窗口内全 CONFLICT。
+  it.each(['READ_WRITE', 'READ_ONLY'] as const)('%s：holder 在持续强制 GC 下仍持锁（钉住回归：模块作用域绑定可被回收）', { timeout: LOCK_BUDGET_MS + 60_000 }, async (accessMode) => {
+    accessSync(PKG_URL)
+    const deadline = Date.now() + LOCK_BUDGET_MS
+    const dbPath = join(dir, 'q.db')
+    if (accessMode === 'READ_ONLY') {
+      await seedEmptyDb(dbPath, dir, deadline)
+    } else {
+      // 先由子进程建库（父进程建会命中实例缓存，与 RW 臂同源）。
+      expect(await lockVerdict(dbPath, dir, deadline)).toBe('OPENED')
+    }
+    const holder = await spawnLockHolder({ dbPath, scriptDir: dir, deadline, accessMode, forceGc: true })
+    const holderRun = realChildren.find((run) => run.child === holder)!
+    expect(holderRun.closed, 'marker 就绪时 holder 应仍存活').toBe(false)
+    // 窗口内**持续**校验：conflictWithin 见到 CONFLICT 即返回，证明不了「此后仍持锁」；
+    // 这里每一拍都必须 CONFLICT，任何一次 OPENED 都说明实例已被终结、锁已释放。
+    const until = Date.now() + LOCK_SETTLE_MS
+    const seen: LockVerdict[] = []
+    do {
+      seen.push(await lockVerdict(dbPath, dir, deadline))
+      if (seen.at(-1) === 'CONFLICT') await new Promise((resolve) => setTimeout(resolve, LOCK_SETTLE_POLL_MS))
+    } while (Date.now() < until && seen.at(-1) === 'CONFLICT')
+    // 归因先分开：holder 若在窗口内退出，锁随进程消失，那是另一种实况（不是 GC 判据）。
+    expect(holderRun.closed, `校验窗口内 holder 应仍存活（输出：${holder.lockOutput.trim().slice(-200) || '(空)'}）`).toBe(false)
+    expect(seen, `强制 GC 期间锁必须一直生效（verdict 序列：${seen.join(',') || '(空)'}）`)
+      .toEqual(seen.map(() => 'CONFLICT' as const))
+    expect(seen.length, '窗口内应至少校验两次').toBeGreaterThanOrEqual(2)
   })
 
   it.each(['READ_WRITE', 'READ_ONLY'] as const)('%s：seed/marker → CONFLICT → 真 close → OPENED', { timeout: LOCK_BUDGET_MS + 60_000 }, async (accessMode) => {

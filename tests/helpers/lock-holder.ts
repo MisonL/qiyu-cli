@@ -37,6 +37,19 @@
 //   · 等待 close 有界：先花剩余业务预算，再给 `CLOSE_GRACE_MS` 宽限；等不到就以
 //     `cause` 带上原始错误响亮失败 —— 既不无限挂住，也不把「清理未确认」说成正常结论。
 //   · `kill` 本身可能抛/触发 `error`（EPERM 等）：那也是原始失败，不得被吞成 TIMEOUT。
+// ⚠️ **GC 与实例寿命**（2026-12-06 根因实测）：holder 脚本是 ESM 入口，`const inst`/`const c`
+// 只存在于**模块环境**——模块求值完成后 V8 可以把模块环境整体视为不可达并回收（隔离实验：
+// 入口模块顶层 const 在 --expose-gc 下被 WeakRef 直接观察到已回收，Node 20.12 / 22.23 / 24.21
+// 一致；钉到 globalThis 则不回收）。`@duckdb/node-api` 的原生包装带 napi 终结器：实例一旦被
+// 回收就关库，**fcntl 文件锁随 fd 释放**——holder 进程还活着（/proc State R）、marker 也打过，
+// 另一进程却能打开库（OPENED），且此后每一次校验都 OPENED。CI run 45121310111（RO 臂）与
+// 47599144359（RW 臂）的「marker 已到、holder 存活、5s 内全部 OPENED」即此形态（Linux 探针
+// 现场：verdict 与父进程看到**同一 inode**，holder 无库文件 fd、/proc/locks 无锁——排除
+// 「文件被替换」与「锁被他人占用」）。修复 = holder 脚本把 `{ inst, c }` 钉在
+// `globalThis.__qiyuLockHolderPin`；`spawnLockHolder({ forceGc: true })` 用强制 GC 把这条
+// 不变量钉成确定性用例（摘掉钉住行必红，见 lock-holder.test.ts 的钉住回归用例）。
+// 适用于一切「子进程里长时间持库」的脚本：模块顶层 const 不是强引用，**必须**挂到
+// globalThis（或同样可达的 GC 根）上。
 import { spawn, type ChildProcess } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -59,7 +72,8 @@ export const LOCK_BUDGET_MS = 300_000
 export const CLOSE_GRACE_MS = 5_000
 
 let seq = 0
-function runScript(script: string, scriptDir: string, name: string, deadline: number): ChildProcess {
+function runScript(script: string, scriptDir: string, name: string, deadline: number,
+  nodeArgs: readonly string[] = []): ChildProcess {
   assertBudget(deadline, `${name}：脚本写入`)
   const path = join(scriptDir, `${name}-${++seq}.mjs`)
   writeFileSync(path, script)
@@ -67,7 +81,7 @@ function runScript(script: string, scriptDir: string, name: string, deadline: nu
   // 负载磁盘上可能吃掉整个预算，若只在入口查一次，子进程会在截止之后才起来、可能先动到库
   // 文件，超时清理时它已在跑。入口检查保留（迟到的请求不写脚本），这里是第二道。
   assertBudget(deadline, `${name}：准备起子进程`)
-  return spawn(process.execPath, [path], { stdio: ['ignore', 'pipe', 'pipe'] })
+  return spawn(process.execPath, [...nodeArgs, path], { stdio: ['ignore', 'pipe', 'pipe'] })
 }
 
 /**
@@ -383,30 +397,42 @@ function assertBudget(deadline: number, what: string): void {
 }
 /** 起一个跨进程持锁者（RW 独占锁 / RO 共享锁），就绪后才返回。 */
 export async function spawnLockHolder(
-  o: { dbPath: string; scriptDir: string; name?: string; accessMode?: 'READ_ONLY' | 'READ_WRITE'; deadline: number },
+  o: { dbPath: string; scriptDir: string; name?: string; accessMode?: 'READ_ONLY' | 'READ_WRITE'; deadline: number; forceGc?: boolean },
 ): Promise<LockHolder> {
   assertBudget(o.deadline, '锁持有者')
+  // ⚠️ `forceGc` 只给回归用例用：holder 以 `--expose-gc` 起、每 10ms 调一次 `gc()`，把
+  // 「全量 GC 何时发生」从运气变成确定性事件。根因见文件头「GC 与实例寿命」段：
+  // holder 的实例/连接若只被模块作用域引用，全量 GC 会把它们回收，napi 终结器随即关库，
+  // fcntl 锁随 fd 释放——进程活着、锁没了（CI run 45121310111 / 47599144359 的形态）。
+  // 生产路径不强制 GC，保持真实杂讯。
+  const gcInterval = o.forceGc === true ? '\nsetInterval(() => { globalThis.gc() }, 10)' : ''
+  const nodeArgs = o.forceGc === true ? ['--expose-gc'] : []
   const script = o.accessMode === 'READ_ONLY'
     ? `const { DuckDBInstance } = await import(${JSON.stringify(PKG_URL.href)})
 const inst = await DuckDBInstance.create(${JSON.stringify(o.dbPath)}, { access_mode: 'READ_ONLY' })
 const c = await inst.connect()
+// ⚠️ **钉住实例与连接**（2026-12-06 根因实测，见文件头「GC 与实例寿命」段）：只被 ESM 入口
+// 模块顶层 const 引用的实例会被全量 GC 回收，napi 终结器随即关库、fcntl 锁随 fd 释放。
+globalThis.__qiyuLockHolderPin = { inst, c }
 // ⚠️ 报到前**真读一次存储层**，不靠 \`SELECT 1\`（2026-11-23）：marker 的语义是「锁已取得」，
-// 而 \`SELECT 1\` 是常量折叠式查询、不触碰数据库文件——它证明的只是「连接可用」。决定改谓词
-// 的是 CI run 45121310111（Node 20.12）的 READ_ONLY 臂：holder 存活、marker 已到，18 次独立
-// 校验却全 OPENED。⚠️ **根因未定位**：本机 /proc/locks 探针显示该版本 create 时就已持有锁
-// （macOS 22/24 与 Linux 真机 Ubuntu 24.04 的 Node 20.12/24、2 核限核加压都不复现）。
-// 所以这是一次**谓词加固**（与 RW 臂「先跑 DDL 再报到」同源），不宣称已修好 CI 那条红。
+// 而 \`SELECT 1\` 是常量折叠式查询、不触碰数据库文件——它证明的只是「连接可用」。改谓词的是
+// CI run 45121310111（Node 20.12）的 READ_ONLY 臂：holder 存活、marker 已到，18 次独立校验
+// 却全 OPENED。该 run 的**根因已在 2026-12-06 定位**（实例被 GC 终结）；谓词加固仍然保留：
+// 它把「锁已落盘」变成可观测事实，与 GC 修复各管一段。
 await c.run('SELECT count(*) FROM duckdb_tables()')
 console.log('locked')
-setInterval(() => {}, 1 << 30)`
+setInterval(() => {}, 1 << 30)${gcInterval}`
     // ⚠️ 先跑一条 DDL 再报到：语句成功 = 写事务已取得，文件锁已在盘上。
     : `const { DuckDBInstance } = await import(${JSON.stringify(PKG_URL.href)})
 const inst = await DuckDBInstance.create(${JSON.stringify(o.dbPath)})
 const c = await inst.connect()
+// ⚠️ **钉住实例与连接**（2026-12-06 根因实测，见文件头「GC 与实例寿命」段）：只被 ESM 入口
+// 模块顶层 const 引用的实例会被全量 GC 回收，napi 终结器随即关库、fcntl 锁随 fd 释放。
+globalThis.__qiyuLockHolderPin = { inst, c }
 await c.run('CREATE TABLE IF NOT EXISTS lock_probe (x INTEGER)')
 console.log('locked')
-setInterval(() => {}, 1 << 30)`
-  const child = runScript(script, o.scriptDir, o.name ?? 'holder', o.deadline)
+setInterval(() => {}, 1 << 30)${gcInterval}`
+  const child = runScript(script, o.scriptDir, o.name ?? 'holder', o.deadline, nodeArgs)
   // ⚠️ **close / error在 spawn侧登记**（CR第六十七轮 major）：测试可能在等校验进程时
   //持有者已经自己结束 —— close事件不会重放，terminateHolder只看调用时刻的监听会白等
   //满宽限再失败。error也在这里兜住（信号送不出去 / spawn失败），terminateHolder用它的
