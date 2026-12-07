@@ -11,7 +11,8 @@ const LOCK_MSG = (path = '/tmp/x/q.db') =>
 
 // ⚠️ **Linux 形态没有 ` by user ` 那段**（CI 实测，见 store/retry.ts 的 isLockError 注释）：
 // 首版判据锚了三段骨架，本机（macOS）绿、CI 三个 Node 版本全红 —— 「探针跑在哪个平台，
-// 判据就只对那个平台成立」。这条夹具把两个平台形态一起钉住。
+// 判据就只对那个平台成立」。这条夹具把三个平台形态一起钉住（macOS / Linux / Windows；
+// Windows 形态 2026-12-07 真机抓取）。
 const LOCK_MSG_LINUX = (path = '/tmp/x/q.db') =>
   `IO Error: Could not set lock on file "${path}": Conflicting lock is held in `
   + '/opt/hostedtoolcache/node/24.22.1/x64/bin/node (PID 4894). '
@@ -81,6 +82,31 @@ describe('isLockError —— 锁错误识别', () => {
   })
   it('真锁报文（Linux 形态，**无** ` by user `）→ true（判据不得只对 macOS 成立）', () => {
     expect(isLockError(new Error(LOCK_MSG_LINUX()))).toBe(true)
+  })
+  // ⚠️ **Windows 形态**（2026-12-07 真机逐字：QDM@Windows + node 24.22.1，跨进程真持锁）。
+  // Windows 没有 fcntl 记录锁：DuckDB 以 share_mode=0（WRITE_LOCK）打开主库文件，第二个进程
+  // 在 CreateFileW 就失败 —— strerror 是**系统本地化文本**（中文系统实测为「另一个程序正在
+  // 使用此文件，进程无法访问。」），DuckDB 用 Restart Manager 查到持有者后追加**固定的英文段**
+  // `File is already open in <exe> (PID n)`。判据锚「句首 DuckDB 模板 + 英文持有者段」，
+  // **不锚本地化 strerror**（语言相关，钉住它等于只对一种系统语言成立）。
+  // ⚠️ 边界如实记录：若 Restart Manager 查不到持有者（返回空），报文只剩
+  // `Cannot open file "...": <本地化 strerror>`，与权限/路径类失败**无法区分** —— 那种形态
+  // 保持 false（不误报成锁）；代价是真撞锁偶尔不被识别。宁可少退避，不把「文件不存在」说成锁。
+  const LOCK_MSG_WIN = (path = 'C:\\tmp\\x\\q.db') =>
+    `IO Error: Cannot open file "${path}": 另一个程序正在使用此文件，进程无法访问。\r\n\n`
+    + 'File is already open in \nC:\\Tools\\node\\node.exe (PID 16528)'
+  it('真锁报文（Windows 形态，中文 strerror）→ true', () => {
+    expect(isLockError(new Error(LOCK_MSG_WIN()))).toBe(true)
+  })
+  it('真锁报文（Windows 形态，英文 strerror）→ true（判据不依赖系统语言）', () => {
+    // en-US 的 ERROR_SHARING_VIOLATION 文案；骨架与中文形态一致，只是 strerror 不同。
+    expect(isLockError(new Error(
+      'IO Error: Cannot open file "C:\\tmp\\x\\q.db": The process cannot access the file '
+      + 'because it is being used by another process.\r\n\n'
+      + 'File is already open in \nC:\\Tools\\node\\node.exe (PID 16528)'))).toBe(true)
+  })
+  it('Windows 形态缺持有者段（Restart Manager 查不到）→ false（与权限/路径失败不可区分，不误报成锁）', () => {
+    expect(isLockError(new Error('IO Error: Cannot open file "C:\\tmp\\x\\q.db": 系统找不到指定的路径。'))).toBe(false)
   })
   it('其他错误 → false（不无谓退避）', () => {
     expect(isLockError(new Error('ENOENT: no such file'))).toBe(false)

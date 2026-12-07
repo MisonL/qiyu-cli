@@ -5,6 +5,21 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 修复
+
+- Windows 上 DuckDB 撞锁的识别补齐（`isLockError` 增加 Windows 报文形态，2026-12-07
+  真机抓取）：Windows 没有 fcntl 记录锁，第二个进程在 `CreateFileW` 即失败，报文体为
+  `IO Error: Cannot open file "<路径>": <本地化 strerror>` + DuckDB 追加的固定英文段
+  `File is already open in <exe> (PID n)`。此前判据只锚 macOS/Linux 形态，Windows 上
+  只读命令撞锁**不会**按 `readOnlyRetryMs` 退避、读写命令也**不**归 `store_locked`。
+  现按句首模板 + 英文持有者段识别（不锚本地化 strerror；Restart Manager 查不到持有者
+  的形态与权限/路径类失败不可区分，保持不识别）。
+- 测试：跨进程锁夹具的 holder 子进程把 DuckDB 实例钉在 `globalThis`（2026-12-06 定位的
+  CI flake 根因：ESM 入口模块顶层 `const` 可被全量 GC 回收，napi 终结器关库、文件锁随
+  fd 释放——进程活着、锁没了）；新增强制 GC 回归用例覆盖只读/读写两条 holder 脚本。
+
 ## [0.7.1] - 2026-12-06
 
 > 发布注（2026-12-06 实测）：签名 tag `v0.7.1` → `d8fcbaa`（ED25519 验签通过，
