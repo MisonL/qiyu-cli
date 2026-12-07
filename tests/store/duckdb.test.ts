@@ -5106,6 +5106,10 @@ describe('duckdb —— init 与关闭', () => {
           // 会话）自我否定，Agent 照样会去等一个并不存在的写进程（CodeRabbit 第十三轮 minor）
           expect(err.message).not.toMatch(/被写进程占用/)
           expect(err.hint).not.toMatch(/写锁/)
+          // 持库进程必须直接可读（2026-12-07）：锁报文本身带 `<exe> (PID n)`，hint 应把它
+          // 解析出来 —— 旧文案在 Windows 上给「可用 lsof」是死路（Windows 没有 lsof），
+          // 而解析出的持有者信息跨平台同形。
+          expect(err.hint).toMatch(/持库进程：.*\(PID \d+\)/)
           asserted = true
         }
         if (opened) continue   // 锁落盘竞态窗口，换轮重来

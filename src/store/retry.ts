@@ -52,6 +52,105 @@ export function isLockError(e: unknown): boolean {
     || /^IO Error: Cannot open file "[\s\S]*": [\s\S]*File is already open in /i.test(msg)
 }
 
+const POSIX_HOLDER_MARK = 'Conflicting lock is held in '
+const WIN_HOLDER_MARK = 'File is already open in '
+
+/**
+ * 从锁报文里**解析出持库进程**（写者撞锁的 hint 用；与 `isLockError` 同一份模板知识的
+ * 单一实现点）。2026-12-07：写者 hint 曾写死「可用 lsof 该库文件查看持库进程」——Windows
+ * 没有 lsof，而 0.7.2 起 Windows 撞锁也走这条出口，hint 成了死路。锁报文**本身**就带
+ * 持有者信息：
+ *   · POSIX：`Conflicting lock is held in <exe> (PID n)[ by user x]` → `<exe> (PID n)`；
+ *   · Windows：`File is already open in` 之后**逐行**列出 `<exe> (PID n)`（Restart
+ *     Manager 可列多个）→ 只收完整的记录行，标记之后的其他文字（说明、URL 等）不算持有者。
+ * 解析按模板收紧（Codex / CodeRabbit 评审，2026-12-07）：
+ *   · 路径由用户给出且被原文嵌入报文，路径里可以出现看起来像持有者段的文本；形态由
+ *     报文**模板开头**判断（与 `isLockError` 同源：`Could not set lock…` → POSIX、
+ *     `Cannot open file…` → Windows），**不能**看「哪个标记存在」——Windows 路径里可以
+ *     出现 POSIX 标记文本（反之亦然），跨标记伪装会让路径片段被当成持有者。真实段再按
+ *     lastIndexOf 锚定最后一个标记（模板把标记追加在路径与 strerror 之后），路径里的
+ *     伪标记被压住（双向测试钉住）。Windows 的锚定再加一层：marker 必须位于**行首**
+ *     （真实 marker 是独立行/行首；数据库路径在第 1 行内，持有者 exe 路径在其记录行内，
+ *     行中出现的标记文本都不算）；
+ *   · POSIX 记录的 PID 取同一行**最后**一个 `(PID n)`（贪婪）——exe 路径里可以含
+ *     `(PID 7)` 这类文本，非贪婪会截在路径片段上；
+ *   · 多持有者逐条规范化后按**记录边界**聚合（`、` 连接）：单条超 200 字符从左侧截断、
+ *     保住末尾的 `(PID n)`；聚合总长（**含**「另有 N 个未显示」提示语）超 400 字符时
+ *     继续丢弃靠后的整条记录——最终文本 ≤ 400 字符，且每条展示出来的记录都带完整 PID，
+ *     永不把 PID 截成半截（两条上限都是注入面上限；400 是含提示语的总量）。
+ * 解析不出返回 `null` —— 调用方给平台兜底文案（POSIX 用 lsof；Windows 用资源监视器），
+ * 不硬编进程信息。
+ * ⚠️ 边界如实记录：
+ *   · 兜底文案覆盖的是「报文带标记、但标记后没有完整 `<exe> (PID n)` 记录」这一窄情形；
+ *     Restart Manager 查不到持有者时，报文里**没有** `File is already open in` 标记
+ *     （只剩本地化 strerror），`isLockError` 即不命中（fail-closed，与权限/路径失败
+ *     不可区分，原样透出）——那条真实形态不会走到本函数，也不会得到资源监视器文案。
+ *   · 用户路径理论上仍可构造出「以句尾形态收束」的伪持有者段（与 `isLockError` 同源
+ *     边界）；模板开头选形态 + 行首/末标记锚定 + 完整性过滤把注入面压到很小。
+ */
+export function lockHolderInfo(e: unknown): string | null {
+  const msg = e instanceof Error ? e.message : String(e)
+  const records = holderRecords(msg)
+  return records.length === 0 ? null : joinBounded(records, 200, 400)
+}
+
+/** 提取**完整**的持有者记录；形态按报文模板开头判定，零匹配返回空数组。 */
+function holderRecords(msg: string): string[] {
+  // 形态必须由模板开头决定（与 isLockError 同源的判据）：Windows 路径里可以出现 POSIX
+  // 标记文本（反之亦然），按「哪个标记存在」选分支会把路径片段当成持有者（Codex 复评 P2）。
+  if (/^IO Error: Could not set lock on file "/i.test(msg)) {
+    const at = msg.lastIndexOf(POSIX_HOLDER_MARK)
+    if (at < 0) return []
+    // 持有者段只在第一行；PID 取行内**最后**一个 `(PID n)`（exe 路径里可含 `(PID 7)`），
+    // ` by user x` 的尾部用户段不要
+    const m = /^\s*([^\n]+\(PID \d+\))/.exec(msg.slice(at + POSIX_HOLDER_MARK.length))
+    return m === null ? [] : [m[1]!.trim()]
+  }
+  if (/^IO Error: Cannot open file "/i.test(msg)) {
+    // marker 必须位于**行首**（CodeRabbit minor）：持有者 exe 路径里可以含 marker 文本，
+    // 整串 lastIndexOf 会从路径中间开始解析、丢掉前面的持有者。真实 marker 是独立行/
+    // 行首；数据库路径（第 1 行内）与持有者记录行内的 marker 文本都不在行首。
+    //（进入本分支的前提是报文以 `IO Error: Cannot open file "` 开头，故行首 marker
+    //  必带前导 \n，无需再判报文自身的开头。）
+    const nl = msg.lastIndexOf(`\n${WIN_HOLDER_MARK}`)
+    if (nl < 0) return []
+    const at = nl + 1
+    const out: string[] = []
+    for (const line of msg.slice(at + WIN_HOLDER_MARK.length).split('\n')) {
+      const m = /^(.+?\(PID \d+\))$/.exec(line.trim())
+      if (m !== null) out.push(m[1]!)
+    }
+    return out
+  }
+  return []
+}
+
+/**
+ * 逐条规范化（超 `perRecord` 保尾部 PID）后按记录边界聚合：
+ * 聚合总长（**含**省略提示语）超 `total` 时丢弃靠后的**整条**记录并计数——每条展示出来的
+ * 记录都带完整 `(PID n)`，与位置无关；最终文本 ≤ `total`。
+ */
+function joinBounded(records: readonly string[], perRecord: number, total: number): string {
+  const SEP = '、'
+  const notice = (n: number): string => (n > 0 ? `、另有 ${n} 个未显示` : '')
+  const norm = records.map((r) => (r.length <= perRecord ? r : `…${r.slice(-(perRecord - 1))}`))
+  const kept: string[] = [norm[0]!]
+  let used = norm[0]!.length
+  for (const r of norm.slice(1)) {
+    const add = SEP.length + r.length
+    if (used + add > total) break
+    kept.push(r)
+    used += add
+  }
+  // 提示语也计入预算（CodeRabbit minor）：贪心结果 + 提示语可能超总量，继续弹整条记录
+  // 直到含提示语 ≤ total（弹到只剩首条时必 ≤ 200 + ~25 < total）
+  while (kept.length > 1 && used + notice(records.length - kept.length).length > total) {
+    used -= SEP.length + kept.pop()!.length
+  }
+  const dropped = records.length - kept.length
+  return kept.join(SEP) + notice(dropped)
+}
+
 /**
  * 识别「模块找不到」并取出缺失的 specifier（spec §5.1 的二分规则）。
  *

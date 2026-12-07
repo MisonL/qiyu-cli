@@ -16,7 +16,7 @@ import { MIGRATIONS, TABLES, ddlFor, tableByName, type TableDef } from './schema
 import { objectKinds, isBaseTable, sameObjectName, type ObjectKind } from './object-kinds.js'
 import { planUpsert, upsertSql, upsertParams } from './upsert.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
-import { retryWithBackoff, isLockError, isModuleNotFound } from './retry.js'
+import { retryWithBackoff, isLockError, isModuleNotFound, lockHolderInfo } from './retry.js'
 import type { QueryResult, Store, StoreConfig, StoreMode, WriteTx } from './types.js'
 
 // `isModuleNotFound` 的定义已下沉到 retry.ts（架构审查 M-4）：spec §5.1 白名单允许
@@ -228,10 +228,23 @@ export async function createDuckDbStore(cfg: StoreConfig, mode: StoreMode, deps:
         // 旧文案「数据库被写进程占用 / 另一个进程持有写锁」把只读持有者说成了写者，
         // Agent 会按错误的原因去等一个并不存在的同步任务。持有者身份不在这条错误里
         // 猜测，只如实说「被其他进程占用」并给出可执行的排查动作。
+        // ⚠️ 排查动作必须**平台可执行**（2026-12-07）：锁报文本身带持有者信息
+        //（POSIX `Conflicting lock is held in <exe> (PID n)`；Windows `File is already
+        // open in <exe> (PID n)`），优先解析出来直接写进 hint；解析不出才按平台兜底 ——
+        // 旧文案在 Windows 上给「可用 lsof」是死路（Windows 没有 lsof）。
+        // 兜底覆盖的是「报文带撞锁标记、但标记后没有完整 `<exe> (PID n)` 记录」这一窄情形；
+        // Restart Manager 查不到持有者的真实报文不含标记，`isLockError` 不命中（fail-closed，
+        // 原样透出），不会走到这里（见 retry.ts 的 lockHolderInfo/isLockError 注释）。
+        const holder = lockHolderInfo(e)
         const err = new Error(`数据库被其他进程占用：${cfg.path}`)
         ;(err as { kind?: string }).kind = 'store_locked'
         ;(err as { retryable?: boolean }).retryable = true
-        ;(err as { hint?: string }).hint = '另一个进程正持有该数据库的锁（持有者不一定是写进程：只读会话同样会挡住写者）。请等它退出后重试；可用 lsof 该库文件查看持库进程'
+        ;(err as { hint?: string }).hint = '另一个进程正持有该数据库的锁（持有者不一定是写进程：只读会话同样会挡住写者）。请等它退出后重试；'
+          + (holder !== null
+            ? `持库进程：${holder}`
+            : process.platform === 'win32'
+              ? '锁报文未列出持有者，可用资源监视器的「关联的句柄」搜索该库文件名定位占用进程'
+              : '可用 lsof 该库文件查看持库进程')
         throw err
       }
       throw e

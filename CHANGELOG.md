@@ -5,6 +5,17 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 修复
+
+- DuckDB 写者撞锁的 hint 改为**直接给出持库进程**（`持库进程：<可执行文件> (PID n)`，
+  从锁报文解析，POSIX/Windows 同形；多持有者逐条列出，超长按记录边界截断并标明未显示数量）。
+  解析不出（报文带撞锁标记、但无完整持有者记录）时才按平台兜底（POSIX `lsof`、Windows
+  资源监视器「关联的句柄」）；Restart Manager 查不到持有者的报文不含撞锁标记，仍按原样
+  透出（fail-closed）。此前文案写死 `lsof`，而 0.7.2 起 Windows 撞锁也走这条出口——
+  Windows 没有 `lsof`，hint 是死路。
+
 ## [0.7.2] - 2026-12-07
 
 > 发布注（2026-12-07 实测）：签名 tag `v0.7.2` → `4f6c442`（ED25519 验签通过，

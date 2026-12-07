@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { retryWithBackoff, isLockError, classifyOpenFailure } from '../../src/store/retry.js'
+import { retryWithBackoff, isLockError, classifyOpenFailure, lockHolderInfo } from '../../src/store/retry.js'
 
 // ⚠️ 夹具用**探针逐字**的真报文形态（跨进程真持锁实测）：判据已从「子串搜 Conflicting lock」
 // 收紧为模板锚定（2026-11-01，见 store/retry.ts 的 isLockError 注释）—— 那条子串判会把
@@ -122,6 +122,123 @@ describe('isLockError —— 锁错误识别', () => {
     // 同类：权限错也把路径原文嵌进报文
     expect(isLockError(new Error(
       'IO Error: Cannot open file "/tmp/Conflicting lock.db": Permission denied'))).toBe(false)
+  })
+})
+
+describe('lockHolderInfo —— 从锁报文解析持库进程（hint 用的单一实现点）', () => {
+  // 背景（2026-12-07）：写者撞锁的 hint 曾写死「可用 lsof 该库文件查看持库进程」——Windows
+  // 没有 lsof，而 0.7.2 起 Windows 撞锁也走这条出口，hint 成了死路。锁报文**本身**就带
+  // 持有者信息（POSIX：`Conflicting lock is held in <exe> (PID n)`；Windows：
+  // `File is already open in` 之后逐行 `<exe> (PID n)`），解析出来直接写进 hint 比让
+  // 用户另找工具好。解析按模板收紧（Codex 评审两轮）：形态按模板开头判定（防跨标记伪装）、
+  // last-marker 锚定、只收完整记录、记录边界截断；解析不出返回 null（调用方给平台兜底文案）。
+  it('macOS 形态（含 ` by user `）→ 提取 exe + PID，不带用户段', () => {
+    const e = new Error(LOCK_MSG('/tmp/x/q.db'))
+    expect(lockHolderInfo(e)).toBe('/Users/x/.nvm/versions/node/v24/bin/node (PID 83991)')
+  })
+  it('Linux 形态（无 ` by user `）→ 提取 exe + PID', () => {
+    const e = new Error(LOCK_MSG_LINUX('/tmp/x/q.db'))
+    expect(lockHolderInfo(e)).toBe('/opt/hostedtoolcache/node/24.22.1/x64/bin/node (PID 4894)')
+  })
+  it('Windows 形态（多行、含本地化 strerror）→ 提取 exe + PID', () => {
+    const e = new Error(
+      'IO Error: Cannot open file "C:\\tmp\\x\\q.db": 另一个程序正在使用此文件，进程无法访问。\r\n\n'
+      + 'File is already open in \nC:\\Tools\\node\\node.exe (PID 16528)')
+    expect(lockHolderInfo(e)).toBe('C:\\Tools\\node\\node.exe (PID 16528)')
+  })
+  it('Windows 形态（Restart Manager 列出多个持有者）→ 每条记录完整保留，`、` 连接', () => {
+    const e = new Error(
+      'IO Error: Cannot open file "C:\\q.db": The process cannot access the file because it is being used by another process.\r\n\n'
+      + 'File is already open in \nC:\\node.exe (PID 1)\nD:\\other\\app.exe (PID 2)')
+    expect(lockHolderInfo(e)).toBe('C:\\node.exe (PID 1)、D:\\other\\app.exe (PID 2)')
+  })
+  it('路径里伪装持有者段（POSIX）→ last-marker 锚定，返回真实持有者', () => {
+    const e = new Error(
+      'IO Error: Could not set lock on file "/tmp/Conflicting lock is held in fake.exe (PID 7) q.db": '
+      + 'Conflicting lock is held in /bin/node (PID 83991) by user mison.')
+    expect(lockHolderInfo(e)).toBe('/bin/node (PID 83991)')
+  })
+  it('路径里伪装持有者段（Windows）→ last-marker 锚定，返回真实持有者', () => {
+    const e = new Error(
+      'IO Error: Cannot open file "C:\\File is already open in C:\\evil.exe (PID 4)\\q.db": '
+      + '另一个程序正在使用此文件，进程无法访问。\n'
+      + 'File is already open in \nC:\\real\\node.exe (PID 13352)')
+    expect(lockHolderInfo(e)).toBe('C:\\real\\node.exe (PID 13352)')
+  })
+  it('Windows 标记之后的非记录文字（说明/URL）不算持有者', () => {
+    const e = new Error(
+      'IO Error: Cannot open file "C:\\q.db": strerror\n'
+      + 'File is already open in \nC:\\node.exe (PID 1)\nSee https://example.com/help for details')
+    expect(lockHolderInfo(e)).toBe('C:\\node.exe (PID 1)')
+  })
+  it('跨标记伪装：Windows 路径里含 POSIX 标记 → 形态按模板开头判定，返回真实 Windows 持有者', () => {
+    const e = new Error(
+      'IO Error: Cannot open file "C:\\Conflicting lock is held in C:\\fake.exe (PID 9)\\q.db": strerror\n'
+      + 'File is already open in \nC:\\real.exe (PID 1)')
+    expect(lockHolderInfo(e)).toBe('C:\\real.exe (PID 1)')
+  })
+  it('跨标记伪装：POSIX 路径里含 Windows 标记 → 返回真实 POSIX 持有者', () => {
+    const e = new Error(
+      'IO Error: Could not set lock on file "/tmp/File is already open in x.exe (PID 4) q.db": '
+      + 'Conflicting lock is held in /bin/node (PID 83991) by user mison.')
+    expect(lockHolderInfo(e)).toBe('/bin/node (PID 83991)')
+  })
+  it('Windows 持有者 exe 路径里含 marker 文本 → marker 锚行首，两条记录都完整（CodeRabbit minor）', () => {
+    const e = new Error(
+      'IO Error: Cannot open file "C:\\q.db": strerror\n'
+      + 'File is already open in \n'
+      + 'C:\\one.exe (PID 1)\n'
+      + 'C:\\File is already open in tools\\node.exe (PID 2)')
+    expect(lockHolderInfo(e))
+      .toBe('C:\\one.exe (PID 1)、C:\\File is already open in tools\\node.exe (PID 2)')
+  })
+  it('POSIX exe 路径里含 `(PID 7)` 文本 → PID 取行内最后一个（CodeRabbit minor）', () => {
+    const e = new Error(
+      'IO Error: Could not set lock on file "/tmp/q.db": '
+      + 'Conflicting lock is held in /opt/tool (PID 7)/node (PID 83991) by user mison.')
+    expect(lockHolderInfo(e)).toBe('/opt/tool (PID 7)/node (PID 83991)')
+  })
+  it('短 + 超长 + 短（Codex 复评探针）→ 三条都保留，超长条从左侧截断且保住 PID', () => {
+    const long2 = `C:\\${'x'.repeat(230)}\\app.exe (PID 2)`
+    const e = new Error(
+      'IO Error: Cannot open file "C:\\q.db": strerror\n'
+      + `File is already open in \nC:\\short.exe (PID 1)\n${long2}\nD:\\other.exe (PID 3)`)
+    const got = lockHolderInfo(e)
+    expect(got).not.toBeNull()
+    expect(got).toContain('(PID 1)')
+    expect(got).toContain('(PID 2)')
+    expect(got).toContain('(PID 3)')
+    expect(got).toContain('…')
+    expect(got).not.toContain('另有')
+  })
+  it('聚合超 400 字符（提示语计入预算）→ 继续丢弃整条记录，最终文本 ≤ 400 并明示省略数', () => {
+    const long = (ch: string, pid: number): string => `C:\\${ch.repeat(175)}\\node.exe (PID ${pid})`
+    const e = new Error(
+      'IO Error: Cannot open file "C:\\q.db": strerror\n'
+      + `File is already open in \n${long('a', 1)}\n${long('b', 2)}\n${long('c', 3)}`)
+    const got = lockHolderInfo(e)
+    expect(got).not.toBeNull()
+    // 前两条 195+1+195=391，加上「另有 1 个未显示」的 10 字符 = 401 > 400 → 再弹一条
+    expect(got).toContain('(PID 1)')
+    expect(got).not.toContain('PID 2')
+    expect(got).not.toContain('PID 3')
+    expect(got).toContain('另有 2 个未显示')
+    expect(got!.length).toBeLessThanOrEqual(400)
+  })
+  it('单条持有者记录本身超限（超长可执行文件路径）→ 从左侧截断，保住 PID', () => {
+    const e = new Error(
+      'IO Error: Cannot open file "C:\\q.db": strerror\n'
+      + `File is already open in \nC:\\${'b'.repeat(220)}\\node.exe (PID 9)`)
+    const got = lockHolderInfo(e)
+    expect(got).not.toBeNull()
+    expect(got!.startsWith('…')).toBe(true)
+    expect(got).toMatch(/\(PID 9\)$/)
+  })
+  it('非锁报文 / 锁报文但无完整持有者记录 → null（调用方给平台兜底文案，不硬编进程信息）', () => {
+    expect(lockHolderInfo(new Error('ENOENT: no such file'))).toBeNull()
+    expect(lockHolderInfo(new Error('IO Error: Cannot open file "C:\\q.db": 系统找不到指定的路径。'))).toBeNull()
+    expect(lockHolderInfo(new Error(
+      'IO Error: Could not set lock on file "/tmp/x/q.db": Conflicting lock is held in '))).toBeNull()
   })
 })
 
