@@ -2115,7 +2115,7 @@ function hookSchedulingViolations(sf: ts.SourceFile): Array<{ line: number; why:
  * 的注释里。
  */
 // ⚠️ 本 describe 的守卫是「扫全仓库 + TS AST 解析」的 CPU 密集同步工作：2026-12-08 实测
-// 高负载（loadavg 27–50）下单次全树解析 23.6–52.8s，5s 全局预算会稳定假红（vitest 4 与 2
+// 高负载（loadavg 27–50）下单次全树解析 23.6–68.3s，5s 全局预算会稳定假红（vitest 4 与 2
 // 同价，纯负载因素）。给这类用例显式 120s 预算 —— 有限但超预算的慢扫描仍判红；同步无限
 // 循环无法被进程内定时器中断（硬上限需子进程 watchdog），死循环的防线是全局「禁止无界循环」。
 describe('静态守卫：captureSinks 的两条边界不得被踩（Sourcery PR#72）', () => {

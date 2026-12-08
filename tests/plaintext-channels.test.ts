@@ -37,7 +37,7 @@ import ts from 'typescript'
 import { calleeChain, lineOf, literalTexts, parseTs, unwrap } from './helpers/source-scan.js'
 
 // 全仓 AST 静态扫描是 CPU 密集型同步工作：高负载下（2026-12-08 实测 loadavg 27–50、同批
-// 扫描单条最长 52.8s）5s 全局预算会假红，故显式 120s。边界：vitest 超时靠事件循环定时器、
+// 扫描单条最长 68.3s）5s 全局预算会假红，故显式 120s。边界：vitest 超时靠事件循环定时器、
 // 只在同步体返回后补查 —— 有限但超预算会判红；同步无限循环无法被进程内定时器中断（硬上限
 // 需子进程 watchdog，死循环的防线是全局「禁止无界循环」规则）。vi.setConfig 在文件运行期
 // 覆盖 CLI --testTimeout（结束重置）；分片脚本只用调度旗标，不受影响。
