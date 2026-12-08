@@ -193,8 +193,9 @@ describe('setup 预加载不破坏 vi.mock', () => {
 // 自然放过。
 describe('hook 的延迟写入边界（静态守卫）', () => {
   // 全仓库 TS AST 扫描是 CPU 密集同步工作（同 capture.test.ts 的守卫）：高负载下 5s
-  // 全局预算会假红（2026-12-08 实测 14s+）。显式 30s，仍有界。
-  it('capture 使用方的异步 hook 不得在 await 之后写输出', { timeout: 30_000 }, async () => {
+  // 全局预算会假红（2026-12-08 实测 loadavg 27–50 时单次 14–52.8s）。显式 120s；
+  // 同步无限循环无法被进程内定时器中断（硬上限需子进程 watchdog）。
+  it('capture 使用方的异步 hook 不得在 await 之后写输出', { timeout: 120_000 }, async () => {
     const { readdirSync, readFileSync } = await import('node:fs')
     const { fileURLToPath } = await import('node:url')
     const dir = fileURLToPath(new URL('../', import.meta.url))
