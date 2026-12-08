@@ -11,10 +11,15 @@
 //
 // ⚠️ 边界（诚实记录）：只看 `vi.stubEnv(...)` 的字面量。直接赋值 `process.env.HOME = …`
 // 目前全仓没有；将来若出现，扫描器看不见 —— 那时应把这条规则也并进本文件的扫描模式。
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, dirname, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
+
+// 全仓静态扫描是 CPU 密集型同步工作：高负载下（2026-12-08 实测 loadavg 27–43、全量分片
+// 运行时）单例 >5s 属环境性假红（与 tests/store-precheck-single-source.test.ts 同类放宽）。
+// 显式 30s —— 仍有界，真实卡死照样红。
+vi.setConfig({ testTimeout: 30_000 })
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const TESTS = join(ROOT, 'tests')

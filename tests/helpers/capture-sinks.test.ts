@@ -16,6 +16,10 @@
 import { describe, expect, beforeEach, vi } from 'vitest'
 import { it, captureSinks, startCapture } from './capture.js'
 
+// vi.mock 必须在模块顶层：vitest 会把它提升到所有测试之前执行（vitest 4 起嵌套会告警、
+// 未来版本报错）；放在 describe 里只是看起来嵌套，实际顺序不变。
+vi.mock('../../src/store/duckdb.js', () => ({ createDuckDbStore: () => 'MOCKED' }))
+
 let out = ''
 let leakTail: Promise<void> = Promise.resolve()
 
@@ -175,7 +179,6 @@ describe('陈旧写入不进句柄的回退缓冲', () => {
 // ⚠️ 它**测不出**「预热是否还在」——把 `setupFiles` 摘掉后本条仍绿（已反向自检）。
 // 它测的是「即便 setup 先加载过该模块，文件级 mock 依然成立」这一半结论。
 describe('setup 预加载不破坏 vi.mock', () => {
-  vi.mock('../../src/store/duckdb.js', () => ({ createDuckDbStore: () => 'MOCKED' }))
   it('N：文件内 vi.mock 的模块走替身（尽管 setup-warm 已真实加载过它）', async () => {
     const m = await import('../../src/store/duckdb.js')
     expect(m.createDuckDbStore({} as never, 'rw' as never)).toBe('MOCKED')
@@ -189,7 +192,9 @@ describe('setup 预加载不破坏 vi.mock', () => {
 // 现有的唯一异步 hook（`db.test.ts` 的 `beforeEach`：先刷 sink、再 stubEnv，无输出写入）
 // 自然放过。
 describe('hook 的延迟写入边界（静态守卫）', () => {
-  it('capture 使用方的异步 hook 不得在 await 之后写输出', async () => {
+  // 全仓库 TS AST 扫描是 CPU 密集同步工作（同 capture.test.ts 的守卫）：高负载下 5s
+  // 全局预算会假红（2026-12-08 实测 14s+）。显式 30s，仍有界。
+  it('capture 使用方的异步 hook 不得在 await 之后写输出', { timeout: 30_000 }, async () => {
     const { readdirSync, readFileSync } = await import('node:fs')
     const { fileURLToPath } = await import('node:url')
     const dir = fileURLToPath(new URL('../', import.meta.url))

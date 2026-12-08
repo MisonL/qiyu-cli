@@ -2114,6 +2114,9 @@ function hookSchedulingViolations(sf: ts.SourceFile): Array<{ line: number; why:
  * 剩余边界只有反射（`globalThis['set' + 'Timeout']`）与跨模块转调 —— 写在 `HOOK_FORBIDDEN`
  * 的注释里。
  */
+// ⚠️ 本 describe 的守卫是「扫全仓库 + TS AST 解析」的 CPU 密集同步工作：2026-12-08 实测
+// 高负载（loadavg 43）下解析 tests 树 148 个文件需 23.6s，5s 全局预算会稳定假红
+//（vitest 4 与 2 同价，纯负载因素）。给这类用例显式 30s 预算 —— 仍有界，慢 CI 也不误伤。
 describe('静态守卫：captureSinks 的两条边界不得被踩（Sourcery PR#72）', () => {
   const SRC_TESTS = fileURLToPath(new URL('../', import.meta.url))
   const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url))
@@ -2168,7 +2171,7 @@ describe('静态守卫：captureSinks 的两条边界不得被踩（Sourcery PR#
    * （配置文件 / package 脚本 / 分片器）不启用它。已声明边界：调用方在命令行额外加
    * `--sequence.concurrent` 仍会绕开本守卫（静态扫描不可见），使用该旗标时禁止依赖 captureSinks。
    */
-  it('仓库配置与脚本不得启用 sequence.concurrent（全局并发下 captureSinks 的写入无法归属）',
+  it('仓库配置与脚本不得启用 sequence.concurrent（全局并发下 captureSinks 的写入无法归属）', { timeout: 30_000 },
     () => {
       // ⚠️ **按值判，不按拼写判**（CR 第六十五轮 major）：`--sequence.concurrent=false` 是显式
       // 关闭；带引号的键名（`{ 'sequence': { 'concurrent': true } }`）一样能启用。
@@ -2291,7 +2294,7 @@ describe('静态守卫：captureSinks 的两条边界不得被踩（Sourcery PR#
     },
   }
 
-  it('用了 captureSinks 的文件不得用 it.concurrent / test.concurrent（并发下无法归属写入）',
+  it('用了 captureSinks 的文件不得用 it.concurrent / test.concurrent（并发下无法归属写入）', { timeout: 30_000 },
     () => {
       // 为什么不能靠机制兜：迁移形态的 sink 写的是**模块级变量**，两条并发用例本就在往同一个
       // 变量里写，任何归属都分不开（capture.ts 的 `writerIsCurrent` 注释）；改成"按用例身份
@@ -2362,7 +2365,7 @@ describe('静态守卫：captureSinks 的两条边界不得被踩（Sourcery PR#
         '豁免清单过期：文件 / 用例名 / 迁移形态任一与实际不符，请同步 CONCURRENT_EXEMPT').toEqual([])
     })
 
-  it('用了 captureSinks 的文件，四类 hook 体里不得出现调度原语（含 beforeAll / 嵌套 afterAll）',
+  it('用了 captureSinks 的文件，四类 hook 体里不得出现调度原语（含 beforeAll / 嵌套 afterAll）', { timeout: 30_000 },
     () => {
       // 规则：hook 体里**一律**不得出现调度原语（定时器 / 微任务）—— 它们不在用例的异步
       // 世代里（`alsGen` 上下文只在用例体），排的延迟写入落地时按「无上下文 = 当前世代」

@@ -1,8 +1,13 @@
 // tests/store/layering.test.ts
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs'
 import { join, dirname, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+
+// 源码树静态扫描（src 全树多轮 walk + 逐文件解析）是 CPU 密集型同步工作：高负载下
+//（2026-12-08 实测 loadavg 27–43）单例 >5s 属环境性假红（与
+// tests/store-precheck-single-source.test.ts 同类放宽）。显式 30s —— 仍有界，真实卡死照样红。
+vi.setConfig({ testTimeout: 30_000 })
 
 const src = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src')
 const walk = (dir: string): string[] =>

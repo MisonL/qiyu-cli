@@ -46,7 +46,7 @@
     "@types/node": "^22.0.0",
     "fflate": "^0.8.3",
     "typescript": "^5.6.0",
-    "vitest": "^2.1.0",
+    "vitest": "^4.1.12",
     "yaml": "2.9.1"
   },
   "optionalDependencies": {
@@ -56,6 +56,11 @@
     "pg": "^8.16.3"
   },
   "allowScripts": {
-    "better-sqlite3@13.2.0": true
+    "better-sqlite3@13.2.0": true,
+    "fsevents": false,
+    "esbuild": true
+  },
+  "overrides": {
+    "vite": "^6.4.4"
   }
 }

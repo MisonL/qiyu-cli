@@ -16,10 +16,15 @@
 // `tests/store/config.test.ts` / `tests/commands/sync.test.ts` 的用例负责的）。
 // 且只扫**单行**形态：跨多行拆开的链抓不到（仓库现有写法都是单行，自检用例钉住了
 // 三个真实事故的原样文本）。它只回答一个问题：「空串口径是不是还只有一个实现」。
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, dirname, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
+
+// 全仓静态扫描是 CPU 密集型同步工作：高负载下（2026-12-08 实测 loadavg 27–43、全量分片
+// 运行时）单例 >5s 属环境性假红（与 tests/store-precheck-single-source.test.ts 同类放宽）。
+// 显式 30s —— 仍有界，真实卡死照样红。
+vi.setConfig({ testTimeout: 30_000 })
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SRC = join(ROOT, 'src')
