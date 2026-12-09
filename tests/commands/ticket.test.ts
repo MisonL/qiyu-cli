@@ -4,7 +4,7 @@
 // 名称解析用临时 DuckDB 夹具。**全程不打真实七鱼服务**（fetch 被 vi.stubGlobal 替换）。
 import { describe, expect, vi, beforeEach, afterEach } from 'vitest'
 import { it, captureSinks } from '../helpers/capture.js'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ticketCommand } from '../../src/commands/ticket.js'
@@ -372,5 +372,83 @@ describe('ticket 组级：读写两族合并声明', () => {
     out = ''; err = ''
     expect(await ticketCommand(['--pretty', 'bogus'])).toBe(2)
     expect(err).toContain('bogus')
+  })
+})
+
+// ————————————————————————————————————————————————————————————————
+// Task 10：写族凭证选档缺口 —— `--profile` 必须同时决定凭证与本地库
+// ————————————————————————————————————————————————————————————————
+//
+// 缺口形态：写族的 `nameCtx` 已经按 `--profile` 选本地库，但凭证解析没带 profile
+// （`resolveCredentialsUsingFile(currentCredentialEnv())`）—— `--profile beta` 时
+// 凭证按 QIYU_PROFILE/默认档取，库按 beta 选，**两个来源指向不同租户**。
+// 读族（search/get/logs）的 `--profile` 是「仅凭证选档」；写族是「凭证 + 库同档」。
+describe('ticket 写族：--profile 选档（凭证与本地库同档）', () => {
+  /** 写凭证配置文件（权限 0600：含凭证的配置过宽会被 config_insecure 拒绝）。 */
+  function writeCredConfig(obj: unknown): void {
+    const dir = join(home, '.config', 'qiyu')
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    writeFileSync(join(dir, 'config.json'), JSON.stringify(obj))
+    chmodSync(join(dir, 'config.json'), 0o600)
+  }
+
+  /** 在指定路径建库并写入一条客服（名字解析的夹具）。 */
+  async function seedStaffAt(path: string, realname: string): Promise<void> {
+    const s = await createDuckDbStore(
+      { backend: 'duckdb', path, readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    await s.init()
+    await s.upsert('staff', [{
+      id: '1001', username: 'u001', realname, nickname: null, role: '0', roleId: null, status: '1',
+      createtime: null, updateTime: null, email: null, phone: null, workNumber: null,
+      maxServiceCount: null, skillScoreChat: null, skillScoreIpcc: null, groupInfo: null,
+      synchronized_at: '2026-12-10T00:00:00.000Z',
+    }])
+    await s.close()
+  }
+
+  it('QIYU_PROFILE=alpha + --profile beta：凭证取 beta，名字解析也读 beta 的库', async () => {
+    // 环境凭证必须清空：本用例的档位来自配置文件（环境凭证 + --profile 会被互斥拒绝）。
+    vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', '')
+    const betaDb = join(home, 'beta.db')
+    // 两档的库不同：beta 档的库里有「贝塔客服」，alpha 档没配 store（回落内置默认路径，
+    // 那里没有这个库/这张表）。名字解析成功 = 本地库确实按 --profile 选了 beta。
+    await seedStaffAt(betaDb, '贝塔客服')
+    writeCredConfig({ profiles: {
+      alpha: { credentials: { appKey: 'ak-alpha', appSecret: 'as-alpha' } },
+      beta: { credentials: { appKey: 'bk-beta', appSecret: 'bs-beta' }, store: { path: betaDb } },
+    } })
+    vi.stubEnv('QIYU_PROFILE', 'alpha')
+    const spy = stubFetch()
+    out = ''; err = ''
+    expect(await ticketCommand([
+      'apply', '--ticket-id', '42', '--staff', '贝塔客服', '--yes', '--profile', 'beta',
+    ])).toBe(0)
+    // 凭证取 beta：签名 URL 里的 appKey 是 beta 档的（此前这里会是 ak-alpha）。
+    const url = String((spy.mock.calls[0] as unknown[])[0])
+    expect(url).toContain('appKey=bk-beta')
+    expect(url).not.toContain('ak-alpha')
+    // 本地库也取 beta：名字解析命中 beta 库里的 1001（走默认档会先失败在开库）。
+    expect(bodyOf(spy).staffId).toBe(1001)
+  })
+
+  it('--profile 空串 → 退出 2、不发请求（不静默回落 QIYU_PROFILE/默认档）', async () => {
+    // 此前纯 id 路径（零开库）不校验 profile 取值：空串被当「未设置」，悄悄用默认档。
+    const spy = stubFetch()
+    expect(await ticketCommand(['apply', '--ticket-id', '1', '--staff', '1', '--yes', '--profile', ''])).toBe(2)
+    expect(err).toContain('--profile 不能为空')
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('环境凭证任一非空 + --profile → 退出 2、不发请求（与读族同一条互斥）', async () => {
+    const spy = stubFetch()
+    expect(await ticketCommand(['apply', '--ticket-id', '1', '--staff', '1', '--yes', '--profile', 'beta'])).toBe(2)
+    expect(err).toContain('环境凭证')
+    expect(spy).not.toHaveBeenCalled()
+    // 判据是「任一非空」不是「齐备」：只设一个也是环境凭证上下文。
+    vi.stubEnv('QIYU_APP_SECRET', '')
+    out = ''; err = ''
+    expect(await ticketCommand(['apply', '--ticket-id', '1', '--staff', '1', '--yes', '--profile', 'beta'])).toBe(2)
+    expect(err).toContain('QIYU_APP_KEY')
+    expect(spy).not.toHaveBeenCalled()
   })
 })

@@ -34,7 +34,7 @@ import type { CommandSpec, FlagSpec } from './spec-types.js'
 import { parseValueFlags, parsePositiveInt, parseNonNegativeInt, ValueFlagError } from './value-flags.js'
 import type { ParsedValueFlags } from './value-flags.js'
 import { mapThrownToExit } from './api.js'
-import { resolveCredentialsUsingFile, currentCredentialEnv } from './credentials-source.js'
+import { resolveCredentialsUsingFile, currentCredentialEnv, profileFlagProblem } from './credentials-source.js'
 // 读族（2026-12-10）：`ticket-read.ts` 不 import 本文件，无环。
 // 这里只取它的三样东西：specs（组级声明合并）、usage（组级帮助合并）、命令入口（单点分派）。
 import { TICKET_READ_SPECS, TICKET_READ_USAGE, ticketReadCommand } from './ticket-read.js'
@@ -516,6 +516,14 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
   }
   if (parsed.bools.has('--pretty')) setPretty(true)
 
+  // 凭证上下文前置校验（唯一实现点 `profileFlagProblem`，与读族同一条）：
+  //   · `--profile ''` 会被当成「未设置」静默回落 QIYU_PROFILE/默认档 —— 用户以为
+  //     指定了档位，实际可能用另一份凭证；
+  //   · 环境凭证（任一非空）恒覆盖文件凭证，与 --profile 同给会静默失效。
+  // 两条都拒发（退出码 2），且发生在名字解析（开库）与凭证读取之前。
+  const profileProblem = profileFlagProblem(parsed.values.get('--profile'))
+  if (profileProblem !== undefined) return usageFail(profileProblem.message, profileProblem.hint)
+
   // 本地库**惰性打开**：builder 先做完纯参数校验，第一次名字解析才真正开库
   // （纯 id 调用零 DuckDB；参数错误必然先于「库打不开」的环境错误）。
   const ctx: Ctx = nameCtx({
@@ -562,7 +570,12 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
       return mapThrownToExit(e, spec)
     }
 
-    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv())
+    // `--profile` 必须传给凭证解析（与 store 侧同一选档，读族/`sync-run.ts` 同款先例）：
+    // 只按 QIYU_PROFILE 选档会让 `--profile beta` 的凭证静默失效 —— 本地库按 beta 选、
+    // 凭证按默认档取，两个来源指向不同租户。
+    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), {
+      profile: parsed.values.get('--profile'),
+    })
     if (!credOutcome.ok) {
       // 与 api call 同口径：错误出口也要带未实测标记（写端点信封从未实测）。
       return fail({ ...credOutcome.error, unverifiedEndpoint: { id: spec.id, verified: spec.verified === true } })

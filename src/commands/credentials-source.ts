@@ -39,8 +39,9 @@ export type CredOutcome = { ok: true; creds: Credentials } | { ok: false; error:
 const has = (v: string | undefined): boolean => nonEmptyValue(v) !== undefined
 
 /**
- * `--profile` 的**前置用法校验**（读族 `ticket search/get/logs` 专用，设计稿 §4.2）：
- * 返回 undefined = 放行；否则是用法错误（退出码 2）的 message/hint。
+ * `--profile` 的**前置用法校验**（读族 `ticket search/get/logs/list/filters/count` 与
+ * 写族 10 条共用，设计稿 §4.2）：返回 undefined = 放行；否则是用法错误（退出码 2）的
+ * message/hint。
  *
  * 两条拒绝（都在网络与读文件**之前**）：
  *   ① `--profile ''` —— `resolveCredentialsUsingFile` 把空串当「未设置」，
