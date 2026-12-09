@@ -37,6 +37,10 @@ import { createDuckDbStore } from '../src/store/duckdb.js'
 import { resolveCommand } from '../src/commands/resolve.js'
 import { kbCommand } from '../src/commands/kb.js'
 import { ticketCommand } from '../src/commands/ticket.js'
+import {
+  ticketReadCommand, ticketSearchFieldNotes, ticketGetFieldNotes, ticketLogsFieldNotes,
+  ticketListFieldNotes, ticketFiltersFieldNotes, ticketCountFieldNotes,
+} from '../src/commands/ticket-read.js'
 
 vi.setConfig({ testTimeout: 40_000 })
 
@@ -220,6 +224,9 @@ const OPAQUE: Record<string, string[]> = {
   // `kb detail` 的厂商载荷：字段集合随接口文档变化（本 CLI 不裁剪），图例以 `data` 为锚
   // 解释整块对象，不逐字段承诺 —— 与 `api call` 的 `data` 同形。
   'kb detail': ['data'],
+  // ticket get 的详情对象：厂商载荷原样透传（含 9 个未文档化键，见设计稿 §5.4），
+  // 图例以 `data` 为锚整块解释，不逐字段承诺。
+  'ticket get': ['data'],
   // ticket 写端点的响应载荷从未实测（envelope:null）：data 是 normalize 解包后的厂商载荷，
   // 形状未知 —— 图例以 `data` 为锚整块解释并点破宽松信封误判成功，不逐字段承诺。
   'ticket apply': ['data'],
@@ -461,6 +468,72 @@ describe.each([
       expect(r?.length, 'fixture 必须真的产生 followers 解析数组').toBe(2)
     } finally { vi.stubGlobal('fetch', realFetch) }
   }],
+  // ticket 读族六命令：全部实时通道，fetch 打桩固定载荷（与 kb 同款），命令本体
+  // （含图例与容器校验）照常走。list/filters/count 的 `--staff` 一律用**数字 id**
+  // —— 零开库（本文件不预置 staff 表，名字解析会先撞缺表错误）。
+  // ⚠️ fixtures 必须**非空**：空数组不产生元素叶子，图例删了元素键守卫也不会红。
+  ['ticket search', async (): Promise<void> => {
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, message: JSON.stringify({ total: 1, tickets: [{ id: 9, status: '待处理' }] }) }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      await ok(() => ticketReadCommand(['search', '--since', '1d', '--until', '0d']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  ['ticket get', async (): Promise<void> => {
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, data: { id: 9, status: 20 } }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      await ok(() => ticketReadCommand(['get', '--ticket-id', '9']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  ['ticket logs', async (): Promise<void> => {
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, data: [{
+        id: 1, time: 1791907200000, action: '创建', actionType: 1,
+        info: [{ title: '标题', content: '正文' }], corpName: null, staffId: 1001,
+        holderId: -99, connectionId: 's1', custom: [{ value: '"x"' }],
+        nodeInfoList: [{ name: 'TRIGGER_TASK' }],
+      }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      await ok(() => ticketReadCommand(['logs', '--ticket-id', '9']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  ['ticket list', async (): Promise<void> => {
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, message: JSON.stringify({ total: 1, tickets: [{ id: 9, follower: '[]' }] }) }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      await ok(() => ticketReadCommand(['list', '--staff', '1001', '--filter-id', '9']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  ['ticket filters', async (): Promise<void> => {
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, message: JSON.stringify([
+        { id: 123, name: '售后待处理', status: 1, crossType: 0 },
+      ]) }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      await ok(() => ticketReadCommand(['filters']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  ['ticket count', async (): Promise<void> => {
+    const realFetch = globalThis.fetch
+    // shape C 的 message 是裸十进制（'7'）：图例的 `count` 锚在命令层包出的 {count} 上。
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, message: '7' }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      await ok(() => ticketReadCommand(['count', '--staff', '1001', '--filter-id', '9']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
   // resolve 的两种形态（客服 / 组）字段集不同 —— 一次运行无法覆盖两者，所以 body 里
   // **连跑两次**并把两棵 data 树都交给断言？不行：`assertAllCovered` 只读当前 out。
   // 这里跑**组**形态（含 members[] 元素键——客服形态的 target.groups[] 由下面的专项用例覆盖）。
@@ -627,6 +700,9 @@ describe('图例自身的形态约束（跨全部命令）', () => {
       verifyFieldNotes(), tasksFieldNotes(), syncInstallFieldNotes('install-dry'),
       syncInstallFieldNotes('install-real'), syncInstallFieldNotes('uninstall-dry'),
       syncInstallFieldNotes('uninstall-real'),
+      // ticket 读族六函数：新族从第一天就进形态约束清单（kb 老图例的加粗属历史宽限）。
+      ticketSearchFieldNotes(), ticketGetFieldNotes(), ticketLogsFieldNotes(),
+      ticketListFieldNotes(), ticketFiltersFieldNotes(), ticketCountFieldNotes(),
     ]
     for (const notes of all) {
       for (const [k, v] of Object.entries(notes)) {
@@ -638,6 +714,20 @@ describe('图例自身的形态约束（跨全部命令）', () => {
         // `；` 是 renderNotes 的拼接符；正文里再出现会让反向解析多出幽灵取值。
         // 枚举单元格本身就是 `a = 释义；b = 释义`，豁免（其取值里不得有 `；` 由各自
         // 的枚举测试钉住：sync-state-legends / skill-field-notes / stats / db）。
+      }
+    }
+  })
+
+  it('ticket 读族六图例：释义不得含全角分号（多因 warning 的拼接符）', () => {
+    // 新族从严：图例里出现 `；` 会与 meta.warning 多因拼接的判据撞车（§6 固定顺序
+    // 全角分号连接），任何一条释义都不许含它 —— 与旧图例的历史宽限分开钉。
+    const newFamily = [
+      ticketSearchFieldNotes(), ticketGetFieldNotes(), ticketLogsFieldNotes(),
+      ticketListFieldNotes(), ticketFiltersFieldNotes(), ticketCountFieldNotes(),
+    ]
+    for (const notes of newFamily) {
+      for (const [k, v] of Object.entries(notes)) {
+        expect(v, `${k} 的释义里含全角分号`).not.toContain('；')
       }
     }
   })

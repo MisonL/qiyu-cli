@@ -16,6 +16,7 @@ import { join } from 'node:path'
 import { run, versionFieldNotes } from '../src/cli.js'
 import { skillCommand, whereFieldNotes } from '../src/commands/skill.js'
 import { authCommand } from '../src/commands/auth.js'
+import { ticketReadCommand } from '../src/commands/ticket-read.js'
 
 vi.setConfig({ testTimeout: 30_000 })
 
@@ -34,7 +35,7 @@ afterEach(() => {
 })
 
 const parsed = (): Record<string, unknown> => JSON.parse(out) as Record<string, unknown>
-const data = (): Record<string, unknown> => parsed().data as Record<string, unknown>
+const data = (): unknown => parsed().data
 const notes = (): Record<string, string> =>
   (parsed().meta as Record<string, unknown>).field_notes as Record<string, string>
 
@@ -44,10 +45,22 @@ function covered(k: string, keys: string[]): boolean {
     || keys.some((n) => n.startsWith(`${k}.`) || n.startsWith(`${k}[]`))
 }
 
-/** 断言 data 的每个字段都有释义（或明确列在自明清单里）。 */
+/**
+ * 断言 data 的每个字段都有释义（或明确列在自明清单里）。
+ *
+ * ⚠️ 根数组的已知坑（2026-12-10）：`Object.keys([...])` 取到的是下标（`"0"`），不是
+ * 元素字段名 —— 直接套会拿一个永远对不上图例的键判红/判绿都是假的。根数组按**首元素**
+ * 的键集断言（与 reverse 守卫的 `leaves()` 同口径：行字段名即图例键）。
+ */
 function assertAllCovered(where: string, selfEvident: string[] = []): void {
   const keys = Object.keys(notes())
-  for (const k of Object.keys(data())) {
+  const d = data()
+  const topKeys: string[] = Array.isArray(d)
+    ? (d.length > 0 && d[0] !== null && typeof d[0] === 'object'
+      ? Object.keys(d[0] as Record<string, unknown>)
+      : [])
+    : (d !== null && typeof d === 'object' ? Object.keys(d as Record<string, unknown>) : [])
+  for (const k of topKeys) {
     if (selfEvident.includes(k)) continue
     expect(covered(k, keys), `${where} 的字段 ${k} 没有释义（图例键：${keys.join('、')}）`).toBe(true)
   }
@@ -119,5 +132,68 @@ describe('每条有图例的命令：输出字段必须被图例覆盖（反向�
     expect(notes().path, 'path 的 null 与 "/" 两种不可用形态必须被点破').toContain('入站占位符')
     expect(notes().callable, 'callable=false 的含义必须被点破').toContain('不可主动调用')
     expect(Object.keys(notes()), 'params 容器靠 params[].auto 释义').toContain('params[].auto')
+  })
+
+  // ticket 读族六命令（实时通道，fetch 打桩；list/count 用数字 id 零开库）。
+  // 根数组（logs/filters）按首元素键集断言 —— 见 assertAllCovered 的根数组判据。
+  it('ticket search/list/count：data 字段都有释义', async () => {
+    vi.stubEnv('QIYU_APP_KEY', 'k-test'); vi.stubEnv('QIYU_APP_SECRET', 's-test')
+    const realFetch = globalThis.fetch
+    try {
+      vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+        JSON.stringify({ code: 200, message: JSON.stringify({ total: 1, tickets: [{ id: 9 }] }) }),
+        { status: 200, headers: { 'content-type': 'application/json' } }))))
+      out = ''
+      expect(await ticketReadCommand(['search', '--since', '1d', '--until', '0d'])).toBe(0)
+      assertAllCovered('ticket search')
+
+      vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+        JSON.stringify({ code: 200, message: JSON.stringify({ total: 1, tickets: [{ id: 9 }] }) }),
+        { status: 200, headers: { 'content-type': 'application/json' } }))))
+      out = ''
+      expect(await ticketReadCommand(['list', '--staff', '1001', '--filter-id', '9'])).toBe(0)
+      assertAllCovered('ticket list')
+
+      vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+        JSON.stringify({ code: 200, message: '7' }),
+        { status: 200, headers: { 'content-type': 'application/json' } }))))
+      out = ''
+      expect(await ticketReadCommand(['count', '--staff', '1001', '--filter-id', '9'])).toBe(0)
+      assertAllCovered('ticket count')
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  })
+
+  it('ticket get/logs/filters：data 字段都有释义（get 的厂商载荷整块锚 data）', async () => {
+    vi.stubEnv('QIYU_APP_KEY', 'k-test'); vi.stubEnv('QIYU_APP_SECRET', 's-test')
+    const realFetch = globalThis.fetch
+    try {
+      vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+        JSON.stringify({ code: 200, data: { id: 9, status: 20 } }),
+        { status: 200, headers: { 'content-type': 'application/json' } }))))
+      out = ''
+      expect(await ticketReadCommand(['get', '--ticket-id', '9'])).toBe(0)
+      assertAllCovered('ticket get')
+
+      vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+        JSON.stringify({ code: 200, data: [{
+          id: 1, time: 1791907200000, action: '创建', actionType: 1,
+          info: [{ title: '标题', content: '正文' }], corpName: null, staffId: 1001,
+          holderId: -99, connectionId: 's1', custom: [{ value: '"x"' }],
+          nodeInfoList: [{ name: 'TRIGGER_TASK' }],
+        }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } }))))
+      out = ''
+      expect(await ticketReadCommand(['logs', '--ticket-id', '9'])).toBe(0)
+      assertAllCovered('ticket logs')
+
+      vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+        JSON.stringify({ code: 200, message: JSON.stringify([
+          { id: 123, name: '售后待处理', status: 1, crossType: 0 },
+        ]) }),
+        { status: 200, headers: { 'content-type': 'application/json' } }))))
+      out = ''
+      expect(await ticketReadCommand(['filters'])).toBe(0)
+      assertAllCovered('ticket filters')
+    } finally { vi.stubGlobal('fetch', realFetch) }
   })
 })

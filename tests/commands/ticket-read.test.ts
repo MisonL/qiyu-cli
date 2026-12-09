@@ -1240,6 +1240,16 @@ describe('ticket list/filters/count 图例：锚点与归属披露句', () => {
   })
 })
 
+describe('search 图例：翻页纪律两句逐字在场（守卫锚点）', () => {
+  it('缺「复用第一页」或「total 不变」任一句必须红', () => {
+    const n = ticketSearchFieldNotes()
+    // 两句分别钉住两个翻页事故：重新按相对时间算窗口（漂移）与把两次 total 一致
+    // 当成「没有漏/重」（单次调用观测不到跨页漂移，§4.3）。
+    expect(n.resolved_range).toContain('复用第一页')
+    expect(n.warnings).toContain('total 不变')
+  })
+})
+
 describe('ticket 六命令帮助', () => {
   it('无子命令与组 --help 都列出六条子命令', async () => {
     expect(await ticketReadCommand([])).toBe(2)
