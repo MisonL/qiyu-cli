@@ -22,12 +22,13 @@ import { DAY_MS, parseTimePoint, shanghaiIso } from '../core/time.js'
 import { scanTopLevelValueToken } from '../core/envelope.js'
 import { resolveCredentialsUsingFile, currentCredentialEnv, profileFlagProblem } from './credentials-source.js'
 import { mapThrownToExit } from './api.js'
+import { repairedWarningText } from './api-notes.js'
 import { ok, fail, usageFail, sanitizeControlChars, describeArgs, setPretty, EXIT } from '../output.js'
 import {
   GLOBAL_FLAGS, helpArgsError, prettyAfterSubcommand, prettyPositionalProblem, REJECTED_FLAGS,
 } from './spec-types.js'
 import type { CommandSpec, FlagSpec } from './spec-types.js'
-import { parseValueFlags, parsePositiveInt, parseNonNegativeInt, ValueFlagError } from './value-flags.js'
+import { parseValueFlags, requireFlags, parsePositiveInt, parseNonNegativeInt, ValueFlagError } from './value-flags.js'
 
 /** `search` 的业务 flag；顺序即「可用：」文案的顺序。
  * ⚠️ **不声明** `--db`/`--backend`：search 全 id、不打开/查询业务库，留一个死参数
@@ -45,21 +46,51 @@ const SEARCH_FLAGS: FlagSpec[] = [
   { name: '--profile', kind: 'value' },
 ]
 
+/** `get`/`logs` 的业务 flag：全 id、零开库；`--profile` 同样仅凭证选档（见 SEARCH_FLAGS 注释）。 */
+const ID_FLAGS: FlagSpec[] = [
+  { name: '--ticket-id', kind: 'value' },
+  { name: '--profile', kind: 'value' },
+]
+
 /**
  * 命令契约（F 组 D4）：`skill check` 据此判断 skill 正文里的 `qiyu ticket …` 是否真的存在。
  * `flags` 是**完整接受集**（含全局 flag）。无位置参数（id 一律走 flag，与 `kb` 族同因）。
  */
 export const TICKET_READ_SPECS: CommandSpec[] = [
   { path: ['ticket', 'search'], flags: [...GLOBAL_FLAGS, ...SEARCH_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
+  { path: ['ticket', 'get'], flags: [...GLOBAL_FLAGS, ...ID_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
+  { path: ['ticket', 'logs'], flags: [...GLOBAL_FLAGS, ...ID_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
 ]
 
-const TICKET_READ_USAGE = `用法：qiyu ticket search [参数]
+/** 组帮助/未知子命令文案里的可用子命令清单（派生自 specs，不另写一份）。 */
+const READ_SUBCOMMANDS = TICKET_READ_SPECS.map((s) => s.path[1]).join('、')
+
+/** 按子命令取声明（唯一事实源；索引硬编码会在追加子命令时静默错位）。 */
+function readSpec(sub: string): CommandSpec {
+  const spec = TICKET_READ_SPECS.find((s) => s.path[1] === sub)
+  if (spec === undefined) throw new Error(`TICKET_READ_SPECS 缺少子命令 ${sub}`)
+  return spec
+}
+
+const TICKET_READ_USAGE = `用法：qiyu ticket <search|get|logs> [参数]
 
   qiyu ticket search [--since <时间>] [--until <时间>]
                      [--op-since <时间> --op-until <时间>]
                      [--status <n>] [--template-id <n>] [--limit <n>] [--offset <n>] [--profile <档>]
+  qiyu ticket get  --ticket-id <id> [--profile <档>]
+  qiyu ticket logs --ticket-id <id> [--profile <档>]
 
-两条时间轴（二选一，合用会被拒）：
+get / logs（全 id、不打开本地库）：
+  get   工单详情（{data:{…}} 原样透传，不裁剪厂商键；follower 在本端点是对象）
+  logs  操作日志（根数组，时间降序、无分页；lastFinishTime 不能当完整动作历史）
+  --ticket-id  工单 id（正整数）
+  空形：get 的 data 为 null/缺键/空对象、logs 的 data 为空数组 → not_found:true + warning
+  14106（bad ticketId）→ kind:param（工单不存在或 worksheet 参数无效）
+  畸形 follower（整数键未加引号的历史数据）：get 会定点修复并标 repaired:true + warning，
+  只表示外层重解析成功、不承诺数据语义无损
+
+search 参数：
+  两条时间轴（二选一，合用会被拒）：
   --since / --until       创建时间轴（请求参数 start/end）。两端都不给且未开 op 轴 →
                           默认窗 [now−30d, now] 显式发送；只给 --since → end=now；
                           只给 --until → start=until−30d
@@ -337,6 +368,17 @@ function mapReadThrownToExit(e: unknown, spec: EndpointSpec | undefined, command
 }
 
 /**
+ * `--profile` 选档披露（search/get/logs 的 `applied` 图例共用同一句）。
+ * 为什么必须进图例（设计稿 §3）：写命令用了 `--profile <档>` 的，复核命令若不带同一个
+ * flag 会落到环境默认档 —— 把**另一租户的同 id 单据**当成复核结果，且输出里没有任何
+ * 迹象表明选错了档。让 Agent 在 `meta.field_notes` 里直接读到这条纪律。
+ */
+const CREDENTIAL_SELECTION_NOTE = '⚠️ 凭证按 --profile 选档（仅凭证、绝不打开本地库）。'
+  + '与环境凭证（QIYU_APP_KEY/QIYU_APP_SECRET 任一非空）互斥，同给拒发（退出码 2）。'
+  + '未带该 flag 时按 QIYU_PROFILE/默认档选档 —— 写命令用了 --profile <档> 的，复核必须带'
+  + '同一个 --profile <档>，否则会落到环境默认档、把另一租户的同 id 单据当成复核结果'
+
+/**
  * 图例：`ticket search` 的 data 与 meta 键（设计稿 §6 输出契约）。
  * 形态约束：不含 `**`、换行与 `；`（reverse 守卫的形态清单会收录本函数）。
  */
@@ -349,7 +391,7 @@ export function ticketSearchFieldNotes(): Record<string, string> {
       + '推进 offset，不按投影后的行数',
     endpoint: '本次调用的接口 id',
     applied: '本次实际发送的请求体参数（键名转 snake_case，含默认值）—— 用来把结果与请求对上。'
-      + '手动翻页时按首屏激活的轴把它作为下一屏的 flag 输入',
+      + '手动翻页时按首屏激活的轴把它作为下一屏的 flag 输入。' + CREDENTIAL_SELECTION_NOTE,
     'applied.start': '创建时间轴窗口起点（epoch 毫秒）。未出现 = 本次走操作时间轴（op 轴）',
     'applied.end': '创建时间轴窗口终点（epoch 毫秒）。未出现 = 本次走 op 轴',
     'applied.op_start': '操作时间轴窗口起点（epoch 毫秒）。未出现 = 本次走创建时间轴',
@@ -374,8 +416,94 @@ export function ticketSearchFieldNotes(): Record<string, string> {
   }
 }
 
+/**
+ * 图例：`ticket get` 的 data 与 meta 键（设计稿 §6；data 与 `kb detail` 同构 —— 多包一层
+ * `data` 锚住「整块原样透传」）。reverse 守卫的 OPAQUE 会把 `data` 当不透明容器。
+ */
+export function ticketGetFieldNotes(): Record<string, string> {
+  return {
+    data: '原样透传的工单详情对象（本 CLI 不裁剪厂商键）。实测含 9 个未文档化键：'
+      + 'connectionId、connectionType、foreword、fromType、holderPlatformId、isRichText、'
+      + 'receiver、sender、lastFinishTime。没有 modifyTime。lastFinishTime 仅 status=20'
+      + '（已关闭）时出现（119/119 对 0/30）。follower 在本端点是对象（在 ticket list 行里'
+      + '却是字符串 —— 同名字段形状随命令不同）。data 为 null 表示结构为空（见 not_found），'
+      + '不是「工单内容为空」',
+    endpoint: '本次调用的接口 id',
+    applied: '本次实际发送的请求参数（回显输入）。' + CREDENTIAL_SELECTION_NOTE,
+    'applied.ticket_id': '本次查询的工单 id（回显输入）',
+    repaired: '本次响应体含未加引号的整数键、经定点修复后重解析（仅表示外层重解析成功，'
+      + '不承诺数据语义无损）',
+    not_found: '接口返回成功但 data 为空（null、缺键或空对象）。⚠️ ticketId 不存在时'
+      + '服务端实测返回 14106（kind:param），走不到这里 —— 本形态的厂商语义未实测',
+    warning: '与 not_found 或 repaired 配套的人读说明',
+  }
+}
+
+/**
+ * 图例：`ticket logs` 的日志行字段（data 是根数组，图例键 = 元素字段名，与 `kb search`
+ * 同口径）。锚点全部出自设计稿 §5.4 的实测。
+ */
+export function ticketLogsFieldNotes(): Record<string, string> {
+  return {
+    id: '日志行 id（非升序 —— 不要按 id 推断先后，顺序以数组为准）',
+    time: '动作时间（毫秒时间戳）。数组按它降序排列（最新在前）。本接口无分页'
+      + '（limit/pageNo/pageSize 全被服务端忽略）',
+    action: '动作标签（人读）。⚠️ 不能由它反推 actionType，也不能由 actionType 反推它',
+    actionType: '动作类型（开集：抽样出现 12 种、未穷举）。⚠️ 不能由 action 反推本字段'
+      + '（actionType 2/15/100 渲染同一个标签），同一 actionType 的 info 内容也不一致',
+    info: '动作内容数组。正文在 content，title 可为空',
+    'info.title': '内容标题。实测 5.4%（22/410）为空，集中在 actionType 20（14/14）与 '
+      + '25（8/26）—— title 为空时读 content',
+    'info.content': '内容正文（title 为空时唯一的正文来源）',
+    corpName: '厂商文档标注必填，实测 0/177 行存在 —— 不要依赖它',
+    staffId: '动作发起客服 id。⚠️ -1 = 无处理人（系统哨兵），统计前必须过滤',
+    holderId: '处理人 id。⚠️ -99 = System（系统哨兵），统计前必须过滤',
+    connectionId: '关联会话 id 的来源 —— 实测它是 sessionId（传工单 id/userId 去查会话'
+      + '会报 14004）',
+    custom: '自定义字段数组。value 永远是字符串',
+    'custom[].value': '自定义字段值（字符串）。⚠️ 单选选项值本身又是 JSON 字符串，'
+      + '需再解析一次',
+    nodeInfoList: '自动流转规则信息（如 TRIGGER_TASK/自动关闭）—— 系统动作会混进日志。'
+      + '实测 50 张里 50 张有 2 个及以上「关闭」动作：不能拿 lastFinishTime 当完整动作历史',
+    endpoint: '本次调用的接口 id',
+    applied: '本次实际发送的请求参数（回显输入）。' + CREDENTIAL_SELECTION_NOTE,
+    'applied.ticket_id': '本次查询的工单 id（回显输入）',
+    not_found: '接口返回成功但 data 是空数组。⚠️ 该位只表示「结构为空」：是「无操作记录」'
+      + '还是别的厂商语义未实测，可用 get 复核单据存在',
+    warning: '与 not_found 配套的人读说明',
+  }
+}
+
+/** `get` 的容器判据（设计稿 §6）：data 必须是对象或 null/缺键；空对象同样是「结构为空」。 */
+function detailEmptyOf(r: CallResult): boolean {
+  const p = r.payload
+  if (p === undefined || p === null) return true
+  if (Array.isArray(p) || typeof p !== 'object') {
+    throw driftError('响应形态漂移：data 不是对象（ticket.new.detail 应返回 {code, data:{…}}）')
+  }
+  return Object.keys(p as Record<string, unknown>).length === 0
+}
+
+/** `logs` 的容器判据（设计稿 §6）：data 必须是数组（空数组合法，空形在命令层统一判）。 */
+function logsRowsOf(r: CallResult): unknown[] {
+  const p = r.payload
+  if (!Array.isArray(p)) {
+    throw driftError('响应形态漂移：data 不是数组（ticket.log 应返回 {code, data:[…]}）')
+  }
+  return p
+}
+
+/** `get` 的空形说明（设计稿 §6 要求 warning；措辞限定在实测范围内）。 */
+const GET_EMPTY_WARNING = '响应 data 为空（null、缺键或空对象）：ticketId 不存在时服务端实测'
+  + '返回 14106（kind:param）、走不到这里 —— 本形态的厂商语义未实测，'
+  + '可用 `qiyu ticket search` 复核该单据是否在查询窗口内'
+
+/** `logs` 的空形说明（设计稿 §4.6 逐字限定的措辞）。 */
+const LOGS_EMPTY_WARNING = '响应 data 为空数组：是「无操作记录」还是别的厂商语义未实测，'
+  + '可用 get 复核单据存在'
+
 async function ticketSearch(argv: string[]): Promise<number> {
-  const spec = TICKET_READ_SPECS[0]!
+  const spec = readSpec('search')
   let parsed: ReturnType<typeof parseValueFlags>
   try {
     parsed = parseValueFlags(argv, spec.flags, { command: 'ticket search' })
@@ -462,13 +590,74 @@ async function ticketSearch(argv: string[]): Promise<number> {
   }
 }
 
+/**
+ * `get`/`logs` 共用的 ID 命令壳（两接口都是 `{ticketId}` 请求体、shape A 响应、零开库）。
+ * 差异只在「载荷校验 + meta 分支」：`which === 'get'` 包一层 `{data}`，`logs` 根数组透传。
+ */
+async function ticketById(
+  argv: string[],
+  which: 'get' | 'logs',
+  endpointId: string,
+  fieldNotes: () => Record<string, string>,
+): Promise<number> {
+  let parsed: ReturnType<typeof parseValueFlags>
+  try {
+    parsed = parseValueFlags(argv, readSpec(which).flags, { command: `ticket ${which}` })
+    if (parsed.bools.has('--help') || parsed.bools.has('-h')) {
+      process.stdout.write(TICKET_READ_USAGE)
+      return EXIT.OK
+    }
+    requireFlags(parsed.values, ['--ticket-id'])
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+  if (parsed.bools.has('--pretty')) setPretty(true)
+
+  let ticketId: number
+  try {
+    ticketId = parsePositiveInt(parsed.values.get('--ticket-id')!, '--ticket-id')
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+  const profile = parsed.values.get('--profile')
+  const profileProblem = profileFlagProblem(profile)
+  if (profileProblem !== undefined) return usageFail(profileProblem.message, profileProblem.hint)
+
+  const body = { ticketId }
+  let endpoint: EndpointSpec | undefined
+  try {
+    endpoint = byId(endpointId)
+    // 与 search 同一选档纪律：`--profile` 必须传给凭证解析，否则复核会落到另一租户。
+    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile })
+    if (!credOutcome.ok) return fail(credOutcome.error)
+    const r = await call(endpoint, body, { credentials: credOutcome.creds })
+    const empty = which === 'get' ? detailEmptyOf(r) : logsRowsOf(r).length === 0
+    const warning = which === 'get'
+      ? (r.repaired === true ? repairedWarningText() : (empty ? GET_EMPTY_WARNING : undefined))
+      : (empty ? LOGS_EMPTY_WARNING : undefined)
+    return ok(which === 'get' ? { data: r.payload ?? null } : r.payload, {
+      endpoint: endpoint.id,
+      field_notes: fieldNotes(),
+      applied: { ticket_id: ticketId },
+      ...(empty ? { not_found: true } : {}),
+      ...(r.repaired === true ? { repaired: true } : {}),
+      ...(warning !== undefined ? { warning } : {}),
+    })
+  } catch (e) {
+    return mapReadThrownToExit(e, endpoint, which)
+  }
+}
+
 export async function ticketReadCommand(argv: string[]): Promise<number> {
   setPretty(false) // 每条命令入口重置输出格式（同进程多次 run 不残留）。
   const [sub, ...rest] = argv
   if (sub === undefined) {
     // ⚠️ 可用子命令必须写进 message：usageFail 只把 message 打到 stderr，
     // hint 仅出现在 stdout 的 JSON 信封里（Agent 从 stderr 读到的是不完整信息）。
-    return usageFail('用法：qiyu ticket <search> [参数]（`qiyu ticket --help` 查看全部）\n可用子命令：search')
+    return usageFail(`用法：qiyu ticket <search|get|logs> [参数]（\`qiyu ticket --help\` 查看全部）`
+      + `\n可用子命令：${READ_SUBCOMMANDS}`)
   }
   if (sub === '--help' || sub === '-h') {
     const problem = helpArgsError(rest, TICKET_READ_SPECS.flatMap((sp) => sp.flags), '。--help 不接受额外参数')
@@ -488,6 +677,8 @@ export async function ticketReadCommand(argv: string[]): Promise<number> {
     return usageFail(prettyAfterSubcommand('ticket'))
   }
   if (sub === 'search') return ticketSearch(rest)
-  return usageFail(`未知子命令：${describeArgs([sub])}\n可用子命令：search`,
+  if (sub === 'get') return ticketById(rest, 'get', 'ticket.new.detail', ticketGetFieldNotes)
+  if (sub === 'logs') return ticketById(rest, 'logs', 'ticket.log', ticketLogsFieldNotes)
+  return usageFail(`未知子命令：${describeArgs([sub])}\n可用子命令：${READ_SUBCOMMANDS}`,
     '`qiyu ticket --help` 查看完整用法')
 }

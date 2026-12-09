@@ -10,7 +10,7 @@ import { it, captureSinks } from '../helpers/capture.js'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ticketReadCommand } from '../../src/commands/ticket-read.js'
+import { ticketReadCommand, ticketSearchFieldNotes, ticketGetFieldNotes, ticketLogsFieldNotes } from '../../src/commands/ticket-read.js'
 import { __resetBuckets } from '../../src/core/http.js'
 
 const DAY = 86_400_000
@@ -63,6 +63,19 @@ function stubStatus(status: number): ReturnType<typeof vi.fn> {
   const spy = vi.fn(() => Promise.resolve(new Response('rate limited', { status })))
   vi.stubGlobal('fetch', spy)
   return spy
+}
+
+/** 原始响应体桩（畸形 JSON 修复路径：body 必须是逐字文本，不能先 stringify 成合法 JSON）。 */
+function stubRaw(text: string): ReturnType<typeof vi.fn> {
+  const spy = vi.fn(() => Promise.resolve(new Response(text,
+    { status: 200, headers: { 'content-type': 'application/json' } })))
+  vi.stubGlobal('fetch', spy)
+  return spy
+}
+
+/** 任意顶层 JSON 桩（shape A 响应：`{code, data}` / 错误 `{code, message}`）。 */
+function stubJson(raw: unknown): ReturnType<typeof vi.fn> {
+  return stubRaw(JSON.stringify(raw))
 }
 
 /** 从 fetch 打桩的调用里取出请求体（POST body 是 JSON 字符串）。 */
@@ -475,5 +488,253 @@ describe('ticket search：帮助', () => {
     expect(err).toContain('可用子命令')
     expect(await ticketReadCommand(['nope'])).toBe(2)
     expect(err).toContain('search')
+  })
+})
+
+// ————————————————————————————————————————————————————————————————
+// Task 6：ticket get / ticket logs
+// ————————————————————————————————————————————————————————————————
+
+/** get 的成功载荷夹具：含 9 个未文档化键（§5.4）+ 正文里的 `,123:` 陷阱文本。 */
+const DETAIL = {
+  id: 123, status: 20, content: '示例,123:说明',
+  connectionId: 'sess-1', connectionType: 1, foreword: 'f', fromType: 2,
+  holderPlatformId: 3, isRichText: true, receiver: 'r', sender: 's',
+  lastFinishTime: 1_700_000_000_000,
+  follower: { '5000004': 'Zhang San' },
+  customField: [{ id: 1, value: 'v' }],
+}
+
+/** logs 的成功载荷夹具：覆盖图例锚点字段（时间降序、哨兵、内嵌 JSON、nodeInfoList）。 */
+const LOG_ROWS = [{
+  id: 1001, time: 1_700_000_100_000, action: '关闭工单', actionType: 25,
+  info: [{ title: '', content: '已关闭' }],
+  staffId: -1, holderId: -99, connectionId: 'sess-9',
+  custom: [{ value: '{"id":1,"name":"选项A"}' }],
+  nodeInfoList: [{ name: '自动关闭' }],
+}]
+
+describe('ticket get：容器、空形与修复贯通', () => {
+  it('{data:{…}} 原样透传（未文档化键不裁剪）；applied 回显 ticket_id', async () => {
+    stubJson({ code: 200, data: DETAIL })
+    expect(await ticketReadCommand(['get', '--ticket-id', '123'])).toBe(0)
+    expect(data()).toEqual({ data: DETAIL })
+    expect(meta().applied).toEqual({ ticket_id: 123 })
+    expect(meta().endpoint).toBe('ticket.new.detail')
+    expect(meta().not_found).toBeUndefined()
+    expect(meta().repaired).toBeUndefined()
+    expect(meta().warning).toBeUndefined()
+    const d = (data() as { data: Record<string, unknown> }).data
+    for (const k of ['connectionId', 'connectionType', 'foreword', 'fromType',
+      'holderPlatformId', 'isRichText', 'receiver', 'sender', 'lastFinishTime']) {
+      expect(k in d, `未文档化键 ${k} 不得被裁剪`).toBe(true)
+    }
+  })
+
+  it('data:null → not_found + warning', async () => {
+    stubJson({ code: 200, data: null })
+    expect(await ticketReadCommand(['get', '--ticket-id', '123'])).toBe(0)
+    expect(data()).toEqual({ data: null })
+    expect(meta().not_found).toBe(true)
+    expect(String(meta().warning)).toContain('未实测')
+  })
+
+  it('缺 data（{code:200}）→ not_found + warning（data 为 null）', async () => {
+    stubJson({ code: 200 })
+    expect(await ticketReadCommand(['get', '--ticket-id', '123'])).toBe(0)
+    expect(data()).toEqual({ data: null })
+    expect(meta().not_found).toBe(true)
+    expect(meta().warning).toBeDefined()
+  })
+
+  it('data:{} 空对象 → not_found + warning（不把空对象当正常详情）', async () => {
+    stubJson({ code: 200, data: {} })
+    expect(await ticketReadCommand(['get', '--ticket-id', '123'])).toBe(0)
+    expect(data()).toEqual({ data: {} })
+    expect(meta().not_found).toBe(true)
+    expect(meta().warning).toBeDefined()
+  })
+
+  it('容器非对象（data 是数组）→ kind:internal 形态漂移', async () => {
+    stubJson({ code: 200, data: [1, 2] })
+    expect(await ticketReadCommand(['get', '--ticket-id', '123'])).toBe(1)
+    expect(errorOf().kind).toBe('internal')
+    expect(String(errorOf().message)).toContain('形态漂移')
+  })
+
+  it('14106 → 既有 kind:param（不新增映射）', async () => {
+    stubJson({ code: 14106, message: 'Invalid worksheet' })
+    expect(await ticketReadCommand(['get', '--ticket-id', '999'])).toBe(1)
+    expect(errorOf().kind).toBe('param')
+    expect(errorOf().code).toBe('14106')
+  })
+
+  it('畸形 follower 定点修复 → repaired:true + warning；正文 content 字节不变', async () => {
+    stubRaw('{"code":200,"data":{"content":"示例,123:说明","follower":{5000004:"Zhang San",5000001:"Some Department-Li Si"}}}')
+    expect(await ticketReadCommand(['get', '--ticket-id', '123'])).toBe(0)
+    expect(meta().repaired).toBe(true)
+    expect(String(meta().warning)).toContain('修复')
+    expect(meta().not_found).toBeUndefined()
+    const d = (data() as { data: Record<string, unknown> }).data
+    expect(d.content, '字符串字面量内部一个字节都不许改').toBe('示例,123:说明')
+    expect(d.follower).toEqual({ '5000004': 'Zhang San', '5000001': 'Some Department-Li Si' })
+  })
+
+  it('--ticket-id 缺失 / 0 / 小数 → 退出 2、零 fetch', async () => {
+    for (const argv of [[], ['--ticket-id', '0'], ['--ticket-id', '1.5']]) {
+      const spy = stubJson({ code: 200, data: DETAIL })
+      expect(await ticketReadCommand(['get', ...argv]), String(argv)).toBe(2)
+      expect(spy, String(argv)).not.toHaveBeenCalled()
+    }
+  })
+})
+
+describe('ticket logs：根数组与空形', () => {
+  it('根数组原样透传（元素字段不裁剪）；applied 回显 ticket_id', async () => {
+    stubJson({ code: 200, data: LOG_ROWS })
+    expect(await ticketReadCommand(['logs', '--ticket-id', '123'])).toBe(0)
+    expect(data()).toEqual(LOG_ROWS)
+    expect(meta().applied).toEqual({ ticket_id: 123 })
+    expect(meta().endpoint).toBe('ticket.log')
+    expect(meta().not_found).toBeUndefined()
+    expect(meta().warning).toBeUndefined()
+  })
+
+  it('空数组 → not_found + warning（措辞按 §4.6 限定）', async () => {
+    stubJson({ code: 200, data: [] })
+    expect(await ticketReadCommand(['logs', '--ticket-id', '123'])).toBe(0)
+    expect(data()).toEqual([])
+    expect(meta().not_found).toBe(true)
+    const w = String(meta().warning)
+    expect(w).toContain('未实测')
+    expect(w).toContain('get')
+  })
+
+  it('data:{} 非数组 → kind:internal（不透传）', async () => {
+    stubJson({ code: 200, data: {} })
+    expect(await ticketReadCommand(['logs', '--ticket-id', '123'])).toBe(1)
+    expect(errorOf().kind).toBe('internal')
+    expect(String(errorOf().message)).toContain('形态漂移')
+  })
+
+  it('缺 data → kind:internal（容器不是数组）', async () => {
+    stubJson({ code: 200 })
+    expect(await ticketReadCommand(['logs', '--ticket-id', '123'])).toBe(1)
+    expect(errorOf().kind).toBe('internal')
+  })
+
+  it('14106 → 既有 kind:param', async () => {
+    stubJson({ code: 14106, message: 'Invalid worksheet' })
+    expect(await ticketReadCommand(['logs', '--ticket-id', '999'])).toBe(1)
+    expect(errorOf().kind).toBe('param')
+  })
+})
+
+describe('ticket get/logs：凭证选档（--profile 仅凭证、零开库）', () => {
+  const twoProfiles = (): void => {
+    vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', ''); vi.stubEnv('QIYU_PROFILE', 'alpha')
+    writeCfg({ profiles: {
+      alpha: { credentials: { appKey: 'alpha-key', appSecret: 'a-s' } },
+      beta: { credentials: { appKey: 'beta-key', appSecret: 'b-s' } },
+    } })
+  }
+
+  it('get --profile beta（QIYU_PROFILE=alpha）→ 请求用 beta 档且零开库', async () => {
+    twoProfiles()
+    const dbPath = join(home, 'never.duckdb')
+    vi.stubEnv('QIYU_DB_PATH', dbPath)
+    const spy = stubJson({ code: 200, data: DETAIL })
+    expect(await ticketReadCommand(['get', '--ticket-id', '123', '--profile', 'beta'])).toBe(0)
+    expect(urlOf(spy)).toContain('appKey=beta-key')
+    expect(existsSync(dbPath), '凭证选档不得打开本地库').toBe(false)
+  })
+
+  it('logs --profile beta → 请求用 beta 档且零开库', async () => {
+    twoProfiles()
+    const dbPath = join(home, 'never.duckdb')
+    vi.stubEnv('QIYU_DB_PATH', dbPath)
+    const spy = stubJson({ code: 200, data: LOG_ROWS })
+    expect(await ticketReadCommand(['logs', '--ticket-id', '123', '--profile', 'beta'])).toBe(0)
+    expect(urlOf(spy)).toContain('appKey=beta-key')
+    expect(existsSync(dbPath)).toBe(false)
+  })
+
+  it('get 未带 --profile → 回落 QIYU_PROFILE 选档（alpha）', async () => {
+    twoProfiles()
+    const spy = stubJson({ code: 200, data: DETAIL })
+    expect(await ticketReadCommand(['get', '--ticket-id', '123'])).toBe(0)
+    expect(urlOf(spy)).toContain('appKey=alpha-key')
+  })
+
+  it('get/logs：环境凭证任一非空 + --profile → 退出 2、零 fetch、零开库', async () => {
+    for (const sub of ['get', 'logs']) {
+      const dbPath = join(home, `never-${sub}.duckdb`)
+      vi.stubEnv('QIYU_DB_PATH', dbPath)
+      const spy = stubJson({ code: 200, data: sub === 'get' ? DETAIL : LOG_ROWS })
+      expect(await ticketReadCommand([sub, '--ticket-id', '123', '--profile', 'beta']), sub).toBe(2)
+      expect(spy, sub).not.toHaveBeenCalled()
+      expect(existsSync(dbPath), sub).toBe(false)
+    }
+  })
+
+  it('get/logs：--profile 空串 → 退出 2、零 fetch（不回落默认档）', async () => {
+    vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', '')
+    for (const sub of ['get', 'logs']) {
+      const spy = stubJson({ code: 200, data: sub === 'get' ? DETAIL : LOG_ROWS })
+      expect(await ticketReadCommand([sub, '--ticket-id', '123', '--profile', '']), sub).toBe(2)
+      expect(spy, sub).not.toHaveBeenCalled()
+    }
+    expect(err).toContain('不能为空')
+  })
+})
+
+describe('ticket 读族图例：锚点与凭证披露', () => {
+  it('logs 图例锚：actionType 开集不可反推 / info.title 可空 / corpName 稀疏 / -1/-99 哨兵 / custom 内嵌 JSON / nodeInfoList / connectionId 来源 / 降序无分页', () => {
+    const n = ticketLogsFieldNotes()
+    expect(n.actionType).toContain('开集')
+    expect(n.actionType).toContain('反推')
+    expect(n['info.title']).toContain('空')
+    expect(n['info.title']).toContain('content')
+    expect(n.corpName).toContain('0/177')
+    expect(n.staffId).toContain('-1')
+    expect(n.holderId).toContain('-99')
+    expect(n['custom[].value']).toContain('JSON')
+    expect(n.nodeInfoList).toContain('自动')
+    expect(n.connectionId).toContain('sessionId')
+    expect(n.time).toContain('降序')
+    expect(n.time).toContain('无分页')
+  })
+
+  it('get 图例锚：data 不裁剪、lastFinishTime 仅 status=20、follower 对象形态', () => {
+    const n = ticketGetFieldNotes()
+    expect(n.data).toContain('不裁剪')
+    expect(n.data).toContain('lastFinishTime')
+    expect(n.data).toContain('status=20')
+    expect(n.data).toContain('follower')
+    expect(n.not_found).toContain('14106')
+    expect(n.warning).toContain('repaired')
+  })
+
+  it('search/get/logs 图例均披露 --profile 仅凭证选档、互斥与默认档回落', () => {
+    for (const fn of [ticketSearchFieldNotes, ticketGetFieldNotes, ticketLogsFieldNotes]) {
+      const text = Object.values(fn()).join('\n')
+      expect(text).toContain('--profile')
+      expect(text).toContain('仅凭证')
+      expect(text).toContain('绝不打开本地库')
+      expect(text).toContain('互斥')
+      expect(text).toContain('QIYU_PROFILE')
+    }
+  })
+})
+
+describe('ticket get/logs：帮助', () => {
+  it('叶级 --help 退出 0，写明 --profile 的凭证作用与 14106 语义', async () => {
+    for (const sub of ['get', 'logs']) {
+      out = ''
+      expect(await ticketReadCommand([sub, '--help']), sub).toBe(0)
+      expect(out).toContain('--profile')
+      expect(out).toContain('仅凭证')
+      expect(out).toContain('14106')
+    }
   })
 })
