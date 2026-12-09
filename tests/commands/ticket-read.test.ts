@@ -9,9 +9,17 @@ import { describe, expect, vi, beforeEach, afterEach } from 'vitest'
 import { it, captureSinks } from '../helpers/capture.js'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { ticketReadCommand, ticketSearchFieldNotes, ticketGetFieldNotes, ticketLogsFieldNotes } from '../../src/commands/ticket-read.js'
+import { dirname, join } from 'node:path'
+import {
+  ticketReadCommand, ticketSearchFieldNotes, ticketGetFieldNotes, ticketLogsFieldNotes,
+  ticketListFieldNotes, ticketFiltersFieldNotes, ticketCountFieldNotes,
+} from '../../src/commands/ticket-read.js'
+import { isNumericRef, resolveRef } from '../../src/commands/name-resolve-ctx.js'
+import { createDuckDbStore } from '../../src/store/duckdb.js'
 import { __resetBuckets } from '../../src/core/http.js'
+
+// 名字解析用临时 DuckDB 夹具：冷启动可达 19–21s（本机实测），与写族测试同一预算。
+vi.setConfig({ testTimeout: 20_000 })
 
 const DAY = 86_400_000
 /** 冻结时钟：上海 2026-12-10 12:00。 */
@@ -735,6 +743,519 @@ describe('ticket get/logs：帮助', () => {
       expect(out).toContain('--profile')
       expect(out).toContain('仅凭证')
       expect(out).toContain('14106')
+    }
+  })
+})
+
+// ————————————————————————————————————————————————————————————————
+// Task 7：ticket list / filters / count + 名字解析（本地库夹具）
+// ————————————————————————————————————————————————————————————————
+
+/** staff 行夹具（列集合与写族测试一致；id 是 VARCHAR，可承载畸形值）。 */
+function staffRow(
+  id: string, username: string, realname: string | null, nickname: string | null,
+): Record<string, unknown> {
+  return {
+    id, username, realname, nickname, role: '0', roleId: null, status: '1',
+    createtime: null, updateTime: null, email: null, phone: null, workNumber: null,
+    maxServiceCount: null, skillScoreChat: null, skillScoreIpcc: null, groupInfo: null,
+    synchronized_at: '2026-12-01T00:00:00.000Z',
+  }
+}
+
+const DEFAULT_STAFF = (): Array<Record<string, unknown>> => [
+  staffRow('1001', 'u001', '张三', '小三'),
+  staffRow('3002', 'u002', '张三', '阿二'), // realname 与 1001 撞名（ambiguous 夹具）
+  staffRow('5005', 'u005', '李四', '小李'), // 唯一名字（成功解析夹具）
+]
+
+/** 在给定路径建一个只含 staff 表的 DuckDB 夹具（建完即关：读侧才能拿锁）。 */
+async function seedStaffDb(path: string, rows: Array<Record<string, unknown>>): Promise<void> {
+  mkdirSync(dirname(path), { recursive: true })
+  const s = await createDuckDbStore(
+    { backend: 'duckdb', path, readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+  await s.init()
+  await s.upsert('staff', rows)
+  await s.close()
+}
+
+/** 内置默认库路径（DEFAULTS.relPath 按 HOME 展开）。 */
+const defaultStorePath = (): string => join(home, '.qiyu', 'duckdb', 'qiyu.duckdb')
+
+describe('ticket list：参数、容器与分页', () => {
+  it('默认值：body {staffId, filterId, limit:50, offset:0}；resolved 必有（数字 id）', async () => {
+    const spy = stubSearch({ total: 0, tickets: [] })
+    expect(await ticketReadCommand(['list', '--staff', '1001', '--filter-id', '9'])).toBe(0)
+    const body = bodyOf(spy)
+    expect(body).toEqual({ staffId: 1001, filterId: 9, limit: 50, offset: 0 })
+    expect(meta().applied).toEqual(snake(body))
+    expect(meta().endpoint).toBe('ticket.list')
+    expect(meta().resolved).toEqual({
+      staff: { entity: 'staff', input: '1001', id: '1001', matched_by: ['id'], source: 'id' },
+    })
+    expect(meta().warning).toBeUndefined()
+    expect(meta().not_found).toBeUndefined()
+    expect(data()).toEqual({ total: 0, tickets: [] })
+  })
+
+  it('--limit 50 过；51/0/小数 → 退出 2、fetch 零调用（不静默钳）', async () => {
+    const spy = stubSearch({ total: 0, tickets: [] })
+    expect(await ticketReadCommand(['list', '--staff', '1001', '--filter-id', '9', '--limit', '50'])).toBe(0)
+    expect(bodyOf(spy).limit).toBe(50)
+    for (const bad of ['51', '0', '1.5']) {
+      const spyBad = stubSearch({ total: 0, tickets: [] })
+      expect(await ticketReadCommand(['list', '--staff', '1001', '--filter-id', '9', '--limit', bad]), bad).toBe(2)
+      expect(spyBad, bad).not.toHaveBeenCalled()
+    }
+  })
+
+  it('缺 --staff / 缺 --filter-id / --staff 空串 → 退出 2、零开库、fetch 零调用', async () => {
+    const db = join(home, 'never.duckdb')
+    for (const argv of [
+      ['--filter-id', '9'],
+      ['--staff', '1001'],
+      ['--staff', '', '--filter-id', '9'],
+    ]) {
+      const spy = stubSearch({ total: 0, tickets: [] })
+      expect(await ticketReadCommand(['list', ...argv, '--db', db]), String(argv)).toBe(2)
+      expect(spy, String(argv)).not.toHaveBeenCalled()
+      expect(existsSync(db), String(argv)).toBe(false)
+    }
+  })
+
+  it('--offset 非负整数：10 显式发送；溢出 → 退出 2、fetch 零调用', async () => {
+    const spy = stubSearch({ total: 20, tickets: [] })
+    expect(await ticketReadCommand(['list', '--staff', '1001', '--filter-id', '9', '--offset', '10'])).toBe(0)
+    expect(bodyOf(spy).offset).toBe(10)
+    const spyBad = stubSearch({ total: 0, tickets: [] })
+    expect(await ticketReadCommand(['list', '--staff', '1001', '--filter-id', '9',
+      '--offset', '9007199254740993'])).toBe(2)
+    expect(spyBad).not.toHaveBeenCalled()
+  })
+
+  it('短读三型：0 行且 offset<total 警告 / offset=total 合法空页无警告 / 容器漂移报 ticket.list', async () => {
+    stubSearch({ total: 10, tickets: [] })
+    expect(await ticketReadCommand(['list', '--staff', '1001', '--filter-id', '9'])).toBe(0)
+    const w = String(meta().warning)
+    expect(w).toContain('0 行')
+    expect(w).toContain('offset')
+
+    out = ''
+    stubSearch({ total: 10, tickets: [] })
+    expect(await ticketReadCommand(['list', '--staff', '1001', '--filter-id', '9', '--offset', '10'])).toBe(0)
+    expect(meta().warning).toBeUndefined()
+
+    out = ''
+    stubSearch('{"total":1e2,"tickets":[]}')
+    expect(await ticketReadCommand(['list', '--staff', '1001', '--filter-id', '9'])).toBe(1)
+    expect(errorOf().kind).toBe('internal')
+    expect(String(errorOf().message)).toContain('形态漂移')
+    expect(String(errorOf().message)).toContain('ticket.list')
+  })
+
+  it('14100 → 既有 kind:param（staffId 必须是在职客服）', async () => {
+    stubJson({ code: 14100, message: 'Bad holder staff id' })
+    expect(await ticketReadCommand(['list', '--staff', '1001', '--filter-id', '9'])).toBe(1)
+    expect(errorOf().kind).toBe('param')
+    expect(errorOf().code).toBe('14100')
+  })
+
+  it('429 → 读族限流抑制同样生效（无本地回退建议）', async () => {
+    stubStatus(429)
+    expect(await ticketReadCommand(['list', '--staff', '1001', '--filter-id', '9'])).toBe(1)
+    expect(errorOf().kind).toBe('rate_limit')
+    expect(String(errorOf().hint)).toContain('不提供本地回退')
+  })
+})
+
+describe('ticket filters：视角、状态闭集与空数组', () => {
+  const FILTERS = [{ id: 123, name: '售后待处理', status: 1, crossType: 0 }]
+
+  it('缺省 --staff/--status：body 为空对象、resolved 缺席（管理员视角）', async () => {
+    const spy = stubSearch(JSON.stringify(FILTERS))
+    expect(await ticketReadCommand(['filters'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({})
+    expect(meta().applied).toEqual({})
+    expect(meta().endpoint).toBe('ticket.filter.list')
+    expect('resolved' in meta()).toBe(false)
+    expect(data()).toEqual(FILTERS)
+    expect(meta().not_found).toBeUndefined()
+    expect(meta().warning).toBeUndefined()
+  })
+
+  it('--status 0 / 1 显式发送；2 / 非数字 → 退出 2、fetch 零调用', async () => {
+    const spy = stubSearch(JSON.stringify(FILTERS))
+    expect(await ticketReadCommand(['filters', '--status', '0'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ status: 0 })
+    out = ''
+    const spy1 = stubSearch(JSON.stringify(FILTERS))
+    expect(await ticketReadCommand(['filters', '--status', '1'])).toBe(0)
+    expect(bodyOf(spy1)).toEqual({ status: 1 })
+    for (const bad of ['2', 'abc', '-1']) {
+      const spyBad = stubSearch(JSON.stringify(FILTERS))
+      expect(await ticketReadCommand(['filters', '--status', bad]), bad).toBe(2)
+      expect(spyBad, bad).not.toHaveBeenCalled()
+    }
+  })
+
+  it('--staff 数字 id：body {staffId}、resolved 在场、零开库', async () => {
+    const db = join(home, 'never.duckdb')
+    const spy = stubSearch(JSON.stringify(FILTERS))
+    expect(await ticketReadCommand(['filters', '--staff', '1001', '--db', db])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ staffId: 1001 })
+    expect((meta().resolved as { staff: { source: string } }).staff.source).toBe('id')
+    expect(existsSync(db)).toBe(false)
+  })
+
+  it('空数组 → not_found:true + warning（命令层判据，不依赖信封 notFound 位）', async () => {
+    stubSearch('[]')
+    expect(await ticketReadCommand(['filters'])).toBe(0)
+    expect(data()).toEqual([])
+    expect(meta().not_found).toBe(true)
+    const w = String(meta().warning)
+    expect(w).toContain('空数组')
+    expect(w).toContain('未实测')
+  })
+
+  it('容器非数组 → kind:internal 形态漂移（不透传）', async () => {
+    stubSearch('{"a":1}')
+    expect(await ticketReadCommand(['filters'])).toBe(1)
+    expect(errorOf().kind).toBe('internal')
+    expect(String(errorOf().message)).toContain('形态漂移')
+  })
+})
+
+describe('ticket count：{count} 包层与 messageText 七型守卫', () => {
+  it('裸十进制 → {count:N} 包层、无 warning、not_found 缺席', async () => {
+    const spy = stubSearch('7')
+    expect(await ticketReadCommand(['count', '--staff', '1001', '--filter-id', '9'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ staffId: 1001, filterId: 9 })
+    expect(data()).toEqual({ count: 7 })
+    expect(meta().applied).toEqual({ staff_id: 1001, filter_id: 9 })
+    expect(meta().endpoint).toBe('ticket.filter.count')
+    expect('resolved' in meta()).toBe(true)
+    expect(meta().warning).toBeUndefined()
+    expect(meta().not_found).toBeUndefined()
+  })
+
+  it('0 是正常业务答案：不置 not_found、无警告', async () => {
+    stubSearch('0')
+    expect(await ticketReadCommand(['count', '--staff', '1001', '--filter-id', '9'])).toBe(0)
+    expect(data()).toEqual({ count: 0 })
+    expect(meta().not_found).toBeUndefined()
+    expect(meta().warning).toBeUndefined()
+  })
+
+  it('引号数字 → 同法转换 + 形态漂移纠正警告', async () => {
+    stubSearch('"7"')
+    expect(await ticketReadCommand(['count', '--staff', '1001', '--filter-id', '9'])).toBe(0)
+    expect(data()).toEqual({ count: 7 })
+    expect(String(meta().warning)).toContain('计数字段形态漂移（字符串），已按数字解读')
+  })
+
+  it('首尾空白被忽略（trim 后按原文判定）', async () => {
+    stubSearch(' 7 ')
+    expect(await ticketReadCommand(['count', '--staff', '1001', '--filter-id', '9'])).toBe(0)
+    expect(data()).toEqual({ count: 7 })
+    expect(meta().warning).toBeUndefined()
+  })
+
+  const driftCases: Array<[string, string]> = [
+    ['小数 1.5', '1.5'],
+    ['指数 1e3', '1e3'],
+    ['舍入陷阱 9007199254740991.1', '9007199254740991.1'],
+    ['2^53 越界 9007199254740993', '9007199254740993'],
+    ['309 位数字', '1' + '0'.repeat(308)],
+  ]
+  for (const [name, token] of driftCases) {
+    it(`拒绝：${name} → kind:internal、fetch 恰一次`, async () => {
+      const spy = stubSearch(token)
+      expect(await ticketReadCommand(['count', '--staff', '1001', '--filter-id', '9']), name).toBe(1)
+      expect(errorOf().kind).toBe('internal')
+      expect(errorOf().retryable).toBe(false)
+      expect(String(errorOf().message)).toContain('形态漂移')
+      expect(spy).toHaveBeenCalledTimes(1)
+    })
+  }
+
+  it('前导零 0007：信封层先拒（按真实 kind 钉住，到不了命令层）', async () => {
+    stubSearch('0007')
+    expect(await ticketReadCommand(['count', '--staff', '1001', '--filter-id', '9'])).toBe(1)
+    const e = errorOf()
+    expect(e.kind).toBe('unknown')
+    expect(e.code).toBe('0007')
+  })
+})
+
+describe('名字解析：共享实现（零命中/重名/数字分支/id 形态）', () => {
+  it('零命中 → 退出 2、fetch 零调用、指路 sync run', async () => {
+    const db = join(home, 'name.duckdb')
+    await seedStaffDb(db, DEFAULT_STAFF())
+    const spy = stubSearch({ total: 0, tickets: [] })
+    expect(await ticketReadCommand(['list', '--staff', '查无此人', '--filter-id', '9', '--db', db])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    expect(err).toContain('找不到对应客服')
+    expect(String(errorOf().hint)).toContain('sync run')
+  })
+
+  it('重名 → kind:ambiguous + candidates（2 个）、退出 1、fetch 零调用', async () => {
+    const db = join(home, 'name.duckdb')
+    await seedStaffDb(db, DEFAULT_STAFF())
+    const spy = stubSearch({ total: 0, tickets: [] })
+    expect(await ticketReadCommand(['list', '--staff', '张三', '--filter-id', '9', '--db', db])).toBe(1)
+    expect(spy).not.toHaveBeenCalled()
+    const e = errorOf()
+    expect(e.kind).toBe('ambiguous')
+    const cands = e.candidates as Array<Record<string, unknown>>
+    expect(cands).toHaveLength(2)
+    expect(cands.map((c) => c.id).sort()).toEqual(['1001', '3002'])
+  })
+
+  it('数字分支函数级：-1/-99/+1/0/溢出 全部零开库拒绝（- 号端到端被解析器先拦）', async () => {
+    let opened = false
+    const ctx = { session: undefined, ensureOpened: async () => { opened = true; return undefined } }
+    for (const bad of ['-1', '-99', '+1', '0', '9007199254740993']) {
+      const r = await resolveRef(ctx, bad, 'staff', '--staff')
+      expect('exit' in r, bad).toBe(true)
+      expect(opened, bad).toBe(false)
+    }
+    expect(isNumericRef('-1')).toBe(true)
+    expect(isNumericRef('+1')).toBe(true)
+    expect(isNumericRef('7')).toBe(true)
+    expect(isNumericRef('7.0')).toBe(false)
+    expect(isNumericRef('u001')).toBe(false)
+    expect(isNumericRef('')).toBe(false)
+  })
+
+  it('端到端 +1：进数字分支被拒 → 退出 2、零开库、零 fetch（不掉进名字分支开库）', async () => {
+    const db = join(home, 'never.duckdb')
+    const spy = stubSearch({ total: 0, tickets: [] })
+    expect(await ticketReadCommand(['list', '--staff', '+1', '--filter-id', '9', '--db', db])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    expect(existsSync(db)).toBe(false)
+  })
+
+  it('名字命中的 id 用原始字符串过 parsePositiveInt：7.0000000000000001 → kind:internal', async () => {
+    const db = join(home, 'bad.duckdb')
+    await seedStaffDb(db, [staffRow('7.0000000000000001', 'u-bad', '怪id', null)])
+    const spy = stubSearch({ total: 0, tickets: [] })
+    expect(await ticketReadCommand(['list', '--staff', '怪id', '--filter-id', '9', '--db', db])).toBe(1)
+    expect(spy).not.toHaveBeenCalled()
+    const e = errorOf()
+    expect(e.kind).toBe('internal')
+    expect(e.retryable).toBe(false)
+    expect(String(e.message)).toContain('staff.id 形态异常')
+    expect(String(e.hint)).toContain('sync run')
+  })
+
+  it('冲突档：QIYU_PROFILE=alpha + --profile beta → 本地库与 HTTP 凭证同为 beta', async () => {
+    vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', ''); vi.stubEnv('QIYU_PROFILE', 'alpha')
+    const alphaDb = join(home, 'alpha.duckdb')
+    const betaDb = join(home, 'beta.duckdb')
+    await seedStaffDb(alphaDb, [staffRow('1001', 'u001', '张三', '小三')])
+    await seedStaffDb(betaDb, [staffRow('5005', 'u005', '李四', '小李')])
+    writeCfg({ profiles: {
+      alpha: { credentials: { appKey: 'alpha-key', appSecret: 'a-s' }, store: { path: alphaDb } },
+      beta: { credentials: { appKey: 'beta-key', appSecret: 'b-s' }, store: { path: betaDb } },
+    } })
+    const spy = stubSearch({ total: 0, tickets: [] })
+    expect(await ticketReadCommand(['list', '--staff', '李四', '--filter-id', '9', '--profile', 'beta'])).toBe(0)
+    expect(urlOf(spy)).toContain('appKey=beta-key')
+    // 「李四」只存在于 beta 库 → 解析成功本身证明本地库也选了 beta 档
+    expect((meta().resolved as { staff: { id: string } }).staff.id).toBe('5005')
+    // beta 档配了显式 store.path、环境凭证未在效 → 无归属披露（正控）
+    expect(meta().warning).toBeUndefined()
+  })
+
+  it('--profile 空串：数字与名字两条分支都退出 2、零开库、零 fetch', async () => {
+    vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', '')
+    const db = join(home, 'never.duckdb')
+    for (const staff of ['1001', '李四']) {
+      const spy = stubSearch({ total: 0, tickets: [] })
+      expect(await ticketReadCommand(['list', '--staff', staff, '--filter-id', '9',
+        '--profile', '', '--db', db]), staff).toBe(2)
+      expect(spy, staff).not.toHaveBeenCalled()
+      expect(existsSync(db), staff).toBe(false)
+    }
+  })
+
+  it('环境凭证任一非空 + --profile：数字与名字两条分支都退出 2、零开库、零 fetch', async () => {
+    const db = join(home, 'never.duckdb')
+    for (const staff of ['1001', '李四']) {
+      const spy = stubSearch({ total: 0, tickets: [] })
+      expect(await ticketReadCommand(['list', '--staff', staff, '--filter-id', '9',
+        '--profile', 'beta', '--db', db]), staff).toBe(2)
+      expect(spy, staff).not.toHaveBeenCalled()
+      expect(existsSync(db), staff).toBe(false)
+    }
+  })
+})
+
+describe('名字披露：三个触发条件与正控（设计稿 §3）', () => {
+  it('触发②：库路径被 --db 覆盖 → meta.warning 带归属披露；resolved 照常', async () => {
+    const db = join(home, 'name.duckdb')
+    await seedStaffDb(db, DEFAULT_STAFF())
+    const spy = stubSearch({ total: 0, tickets: [] })
+    expect(await ticketReadCommand(['list', '--staff', '李四', '--filter-id', '9', '--db', db])).toBe(0)
+    expect(spy).toHaveBeenCalledTimes(1)
+    const w = String(meta().warning)
+    expect(w).toContain('快照归属无法确认')
+    expect(w).toContain('sync run')
+    const r = (meta().resolved as { staff: Record<string, unknown> }).staff
+    expect(r.id).toBe('5005')
+    expect(r.matched_by).toEqual(['realname'])
+    expect(r.synchronized_at).toBe('2026-12-01T00:00:00.000Z')
+    expect('source' in r).toBe(false)
+  })
+
+  it('触发①：环境凭证在效（档配了显式 store.path）→ 披露在场', async () => {
+    vi.stubEnv('QIYU_PROFILE', 'alpha')
+    const db = join(home, 'alpha.duckdb')
+    await seedStaffDb(db, DEFAULT_STAFF())
+    writeCfg({ profiles: { alpha: {
+      credentials: { appKey: 'alpha-key', appSecret: 'a-s' }, store: { path: db },
+    } } })
+    // 环境凭证齐备（beforeEach 的 k-test/s-test）→ 凭证来自环境、库来自文件档
+    const spy = stubSearch({ total: 0, tickets: [] })
+    expect(await ticketReadCommand(['list', '--staff', '李四', '--filter-id', '9'])).toBe(0)
+    expect(urlOf(spy)).toContain('appKey=k-test')
+    expect(String(meta().warning)).toContain('快照归属无法确认')
+  })
+
+  it('触发③：档未配 store.path（落多档共享内置默认路径）→ 披露在场', async () => {
+    vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', ''); vi.stubEnv('QIYU_PROFILE', 'alpha')
+    await seedStaffDb(defaultStorePath(), DEFAULT_STAFF())
+    writeCfg({ profiles: {
+      alpha: { credentials: { appKey: 'alpha-key', appSecret: 'a-s' } },
+      beta: { credentials: { appKey: 'beta-key', appSecret: 'b-s' } },
+    } })
+    const spy = stubSearch({ total: 0, tickets: [] })
+    expect(await ticketReadCommand(['list', '--staff', '李四', '--filter-id', '9'])).toBe(0)
+    expect(urlOf(spy)).toContain('appKey=alpha-key')
+    expect(String(meta().warning)).toContain('快照归属无法确认')
+  })
+
+  it('正控：显式 store.path 文件档 + 无环境凭证 → 警告缺席', async () => {
+    vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', ''); vi.stubEnv('QIYU_PROFILE', 'alpha')
+    const db = join(home, 'alpha.duckdb')
+    await seedStaffDb(db, DEFAULT_STAFF())
+    writeCfg({ profiles: { alpha: {
+      credentials: { appKey: 'alpha-key', appSecret: 'a-s' }, store: { path: db },
+    } } })
+    const spy = stubSearch({ total: 0, tickets: [] })
+    expect(await ticketReadCommand(['list', '--staff', '李四', '--filter-id', '9'])).toBe(0)
+    expect(urlOf(spy)).toContain('appKey=alpha-key')
+    expect(meta().warning).toBeUndefined()
+  })
+
+  it('数字 id 路径：零开库、无披露（即便 --db 指向不存在的库）', async () => {
+    const db = join(home, 'never.duckdb')
+    const spy = stubSearch({ total: 0, tickets: [] })
+    expect(await ticketReadCommand(['list', '--staff', '1001', '--filter-id', '9', '--db', db])).toBe(0)
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(existsSync(db), '数字 id 不得打开/创建本地库').toBe(false)
+    expect(meta().warning).toBeUndefined()
+  })
+})
+
+describe('警告叠加：固定顺序用全角分号连接（设计稿 §6）', () => {
+  it('list（i）：归属披露 + offset=total 合法空页 → 只有披露、无短读说明', async () => {
+    const db = join(home, 'name.duckdb')
+    await seedStaffDb(db, DEFAULT_STAFF())
+    stubSearch({ total: 7, tickets: [] })
+    expect(await ticketReadCommand(['list', '--staff', '李四', '--filter-id', '9',
+      '--db', db, '--offset', '7'])).toBe(0)
+    const w = String(meta().warning)
+    expect(w).toContain('快照归属无法确认')
+    expect(w).not.toContain('0 行')
+    expect(w).not.toContain('；')
+  })
+
+  it('list（ii）：归属披露 + 短读同现 → 一条字符串、归属在前', async () => {
+    const db = join(home, 'name.duckdb')
+    await seedStaffDb(db, DEFAULT_STAFF())
+    stubSearch({ total: 7, tickets: [] })
+    expect(await ticketReadCommand(['list', '--staff', '李四', '--filter-id', '9',
+      '--db', db, '--offset', '6'])).toBe(0)
+    const parts = String(meta().warning).split('；')
+    expect(parts).toHaveLength(2)
+    expect(parts[0]).toContain('快照归属无法确认')
+    expect(parts[1]).toContain('0 行')
+  })
+
+  it('count：归属披露 + 引号计数纠正 → 两因按序连成一条', async () => {
+    const db = join(home, 'name.duckdb')
+    await seedStaffDb(db, DEFAULT_STAFF())
+    stubSearch('"7"')
+    expect(await ticketReadCommand(['count', '--staff', '李四', '--filter-id', '9', '--db', db])).toBe(0)
+    const parts = String(meta().warning).split('；')
+    expect(parts).toHaveLength(2)
+    expect(parts[0]).toContain('快照归属无法确认')
+    expect(parts[1]).toContain('计数字段形态漂移')
+  })
+
+  it('filters：归属披露 + 空数组 not_found 说明 → 按序连成一条', async () => {
+    const db = join(home, 'name.duckdb')
+    await seedStaffDb(db, DEFAULT_STAFF())
+    stubSearch('[]')
+    expect(await ticketReadCommand(['filters', '--staff', '李四', '--db', db])).toBe(0)
+    expect(meta().not_found).toBe(true)
+    const parts = String(meta().warning).split('；')
+    expect(parts).toHaveLength(2)
+    expect(parts[0]).toContain('快照归属无法确认')
+    expect(parts[1]).toContain('空数组')
+  })
+})
+
+describe('ticket list/filters/count 图例：锚点与归属披露句', () => {
+  it('三个图例的 resolved 都带归属披露恒含句（§3）', () => {
+    for (const fn of [ticketListFieldNotes, ticketFiltersFieldNotes, ticketCountFieldNotes]) {
+      expect(fn().resolved).toContain('快照归属无法确认')
+      expect(fn().resolved).toContain('sync run')
+      expect(fn().resolved).toContain('数字 id')
+    }
+  })
+
+  it('list 图例锚：limit 硬钳 50、短读、翻页按返回行数、follower 编码差异', () => {
+    const n = ticketListFieldNotes()
+    expect(n['applied.limit']).toContain('50')
+    expect(n.warning).toContain('短读')
+    expect(n.tickets).toContain('返回行数')
+    expect(n.tickets).toContain('follower')
+  })
+
+  it('filters 图例锚：--status 与客服状态同名不同义、元素字段、管理员视角', () => {
+    const n = ticketFiltersFieldNotes()
+    expect(n.status).toContain('同名不同义')
+    expect(n['applied.status']).toContain('视图')
+    expect(n.resolved).toContain('管理员')
+    for (const k of ['id', 'name', 'status', 'crossType']) expect(k in n, k).toBe(true)
+  })
+
+  it('count 图例锚：0 不是 not_found、形态漂移纠正、与 list.total 一致', () => {
+    const n = ticketCountFieldNotes()
+    expect(n.count).toContain('not_found')
+    expect(n.count).toContain('0')
+    expect(n.warning).toContain('形态漂移')
+  })
+})
+
+describe('ticket 六命令帮助', () => {
+  it('无子命令与组 --help 都列出六条子命令', async () => {
+    expect(await ticketReadCommand([])).toBe(2)
+    for (const sub of ['search', 'get', 'logs', 'list', 'filters', 'count']) {
+      expect(err, sub).toContain(sub)
+    }
+    out = ''; err = ''
+    expect(await ticketReadCommand(['--help'])).toBe(0)
+    for (const sub of ['list', 'filters', 'count']) expect(out, sub).toContain(sub)
+  })
+
+  it('list/filters/count 叶级 --help 退出 0 并写明 --staff', async () => {
+    for (const sub of ['list', 'filters', 'count']) {
+      out = ''
+      expect(await ticketReadCommand([sub, '--help']), sub).toBe(0)
+      expect(out, sub).toContain('--staff')
     }
   })
 })

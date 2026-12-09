@@ -18,6 +18,7 @@
 //     该表应该有什么列，以便核对列漂移。缺表的成因不是「未同步或未建库」（实测两个都
 //     到不了该分支），唯一口径见 `missingTableCauses()`。
 import { resolveStoreConfig, currentStoreEnv } from '../store/config.js'
+import type { PathSource } from '../store/config.js'
 import { openSandbox, withTimeoutHint } from '../query/sandbox.js'
 import { assertReadPathBackend, type ReadPathPurpose } from '../store/capabilities.js'
 import type { SandboxSession } from '../query/sandbox.js'
@@ -177,10 +178,11 @@ function dirtyTimeWarning(
 export async function openGuardedSession(  flags: StoreFlags,
   purpose: ReadPathPurpose,
   probeTimeoutHint?: (loc: StoreLocation) => string,
-): Promise<{ session: SandboxSession; dbPath: string; profileFlag?: string; backendFlag?: string } | { exit: number }> {
+): Promise<{ session: SandboxSession; dbPath: string; profileFlag?: string; backendFlag?: string; pathSource: PathSource } | { exit: number }> {
   let config: StoreConfig
   let profileFlag: string | undefined
   let backendFlag: string | undefined
+  let pathSource: PathSource = 'default'
   try {
     const resolved = resolveStoreConfig({
       flags: { db: flags.db, profile: flags.profile, backend: flags.backend },
@@ -189,6 +191,7 @@ export async function openGuardedSession(  flags: StoreFlags,
     config = resolved.config
     profileFlag = resolved.profileFlag
     backendFlag = resolved.backendFlag
+    pathSource = resolved.pathSource
   } catch (e) {
     // ⚠️ failFromTagged（不是 usageFail）：配置层会抛带 `kind: config_insecure` 的错误
     // （含凭证且权限过宽 —— 退出码 1、只能由人 chmod）。包成 usageFail 会把它降级成
@@ -247,6 +250,7 @@ export async function openGuardedSession(  flags: StoreFlags,
     session, dbPath: config.path,
     ...(profileFlag !== undefined ? { profileFlag } : {}),
     ...(backendFlag !== undefined ? { backendFlag } : {}),
+    pathSource,
   }
 }
 

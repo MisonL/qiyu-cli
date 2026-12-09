@@ -101,6 +101,17 @@ export function currentStoreEnv(): StoreEnv {
   }
 }
 
+/** 库路径的来源层（见 `resolveStoreConfig().pathSource`）。 */
+export type PathSource = '--db' | 'QIYU_DB_PATH' | 'config' | 'default'
+
+/** `pickLayer` 的来源文案 → 闭集枚举（`path.source` 的三种非 flag/env 值都归入 config/default）。 */
+function pathSourceOf(layer: string): PathSource {
+  return layer === '--db' ? '--db'
+    : layer === 'QIYU_DB_PATH' ? 'QIYU_DB_PATH'
+    : layer === '内置默认' ? 'default'
+    : 'config'
+}
+
 /**
  * 解析 store 配置：命令行 > 环境变量 > 配置文件 > 内置默认（spec §3.2）。
  * ⚠️ 只读不写；写入走 `auth login`（`commands/auth.ts` → `core/config.ts`）。
@@ -130,6 +141,14 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
    * 配置变更后失真（同 `storeArgsFor` 对 env 派生才固化的口径）。
    */
   backendFlag?: string
+  /**
+   * 本次库路径的**来源层**（C2 归属披露用，设计稿 §3）：`'--db'` / `'QIYU_DB_PATH'` /
+   * `'config'`（配置文件 `profiles.<档>.store.path`）/ `'default'`（内置默认——多档共享，
+   * 任何一档都能写到同一文件）。凭证与库的「同档」关系无法从档名证明，读族据此决定
+   * 是否披露归属不可确认；**不要**用比较路径字符串的方式在外部重新推导来源 ——
+   * 那是同一判据的第二个实现点。
+   */
+  pathSource: PathSource
 } {
   const home = opts.home ?? homedir()
   const configPath = opts.configPath ?? configPathFor(home)
@@ -336,6 +355,7 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
     },
     configPath,
     configExists,
+    pathSource: pathSourceOf(path.source),
     ...(backend.source === '--backend' || backend.source === 'QIYU_STORE_BACKEND'
       ? { backendFlag: rawBackend as string }
       : {}),

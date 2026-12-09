@@ -1,7 +1,8 @@
 // src/commands/ticket-read.ts —— 工单实时读命令族（design 2026-12-09，锁定 v15）。
 //
 // 定位：把工单六个已实测只读端点包成 Agent 直接可用的命令（与 `kb` 族同构的实时语义层）。
-// 本文件当前交付 `search`；get/list/logs/filters/count 按实施计划后续任务追加。
+// 本文件交付 `search` / `get` / `logs`（全 id、零开库）与 `list` / `filters` / `count`
+// （名字解析路径惰性只读开库，数字 id 路径同样零开库）。
 //
 // 相对 `api call` 的增量价值（设计稿 §1）：
 //   · 双时间轴的**语义**校验 —— 手工 body 能把 `opEnd: 0`、倒序对发出去并拿到合法的
@@ -18,6 +19,7 @@ import type { EndpointSpec } from '../core/registry/index.js'
 import { call } from '../core/http.js'
 import type { CallResult } from '../core/http.js'
 import type { QiyuError } from '../core/errors.js'
+import { nonEmptyValue } from '../core/config.js'
 import { DAY_MS, parseTimePoint, shanghaiIso } from '../core/time.js'
 import { scanTopLevelValueToken } from '../core/envelope.js'
 import { resolveCredentialsUsingFile, currentCredentialEnv, profileFlagProblem } from './credentials-source.js'
@@ -25,10 +27,11 @@ import { mapThrownToExit } from './api.js'
 import { repairedWarningText } from './api-notes.js'
 import { ok, fail, usageFail, sanitizeControlChars, describeArgs, setPretty, EXIT } from '../output.js'
 import {
-  GLOBAL_FLAGS, helpArgsError, prettyAfterSubcommand, prettyPositionalProblem, REJECTED_FLAGS,
+  GLOBAL_FLAGS, helpArgsError, prettyAfterSubcommand, prettyPositionalProblem, REJECTED_FLAGS, STORE_FLAGS,
 } from './spec-types.js'
 import type { CommandSpec, FlagSpec } from './spec-types.js'
 import { parseValueFlags, requireFlags, parsePositiveInt, parseNonNegativeInt, ValueFlagError } from './value-flags.js'
+import { type Ctx, nameCtx, resolveRef } from './name-resolve-ctx.js'
 
 /** `search` 的业务 flag；顺序即「可用：」文案的顺序。
  * ⚠️ **不声明** `--db`/`--backend`：search 全 id、不打开/查询业务库，留一个死参数
@@ -52,14 +55,39 @@ const ID_FLAGS: FlagSpec[] = [
   { name: '--profile', kind: 'value' },
 ]
 
+/** `list` 的业务 flag（存储定位三件套由 `STORE_FLAGS` 追加，设计稿 §3）。 */
+const LIST_FLAGS: FlagSpec[] = [
+  { name: '--staff', kind: 'value' },
+  { name: '--filter-id', kind: 'value' },
+  { name: '--limit', kind: 'value' },
+  { name: '--offset', kind: 'value' },
+]
+
+/** `filters` 的业务 flag：`--staff` 可选（缺省 = 管理员视角）。 */
+const FILTERS_FLAGS: FlagSpec[] = [
+  { name: '--staff', kind: 'value' },
+  { name: '--status', kind: 'value' },
+]
+
+/** `count` 的业务 flag。 */
+const COUNT_FLAGS: FlagSpec[] = [
+  { name: '--staff', kind: 'value' },
+  { name: '--filter-id', kind: 'value' },
+]
+
 /**
  * 命令契约（F 组 D4）：`skill check` 据此判断 skill 正文里的 `qiyu ticket …` 是否真的存在。
  * `flags` 是**完整接受集**（含全局 flag）。无位置参数（id 一律走 flag，与 `kb` 族同因）。
+ * `list`/`filters`/`count` 声明存储定位三件套（`STORE_FLAGS`）——名字解析要能指向非默认库；
+ * `search`/`get`/`logs` 全 id、不声明 `--db`/`--backend`（不打开业务库，不留死参数）。
  */
 export const TICKET_READ_SPECS: CommandSpec[] = [
   { path: ['ticket', 'search'], flags: [...GLOBAL_FLAGS, ...SEARCH_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
   { path: ['ticket', 'get'], flags: [...GLOBAL_FLAGS, ...ID_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
   { path: ['ticket', 'logs'], flags: [...GLOBAL_FLAGS, ...ID_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
+  { path: ['ticket', 'list'], flags: [...GLOBAL_FLAGS, ...LIST_FLAGS, ...STORE_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
+  { path: ['ticket', 'filters'], flags: [...GLOBAL_FLAGS, ...FILTERS_FLAGS, ...STORE_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
+  { path: ['ticket', 'count'], flags: [...GLOBAL_FLAGS, ...COUNT_FLAGS, ...STORE_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
 ]
 
 /** 组帮助/未知子命令文案里的可用子命令清单（派生自 specs，不另写一份）。 */
@@ -72,13 +100,19 @@ function readSpec(sub: string): CommandSpec {
   return spec
 }
 
-const TICKET_READ_USAGE = `用法：qiyu ticket <search|get|logs> [参数]
+const TICKET_READ_USAGE = `用法：qiyu ticket <search|get|logs|list|filters|count> [参数]
 
   qiyu ticket search [--since <时间>] [--until <时间>]
                      [--op-since <时间> --op-until <时间>]
                      [--status <n>] [--template-id <n>] [--limit <n>] [--offset <n>] [--profile <档>]
-  qiyu ticket get  --ticket-id <id> [--profile <档>]
-  qiyu ticket logs --ticket-id <id> [--profile <档>]
+  qiyu ticket get     --ticket-id <id> [--profile <档>]
+  qiyu ticket logs    --ticket-id <id> [--profile <档>]
+  qiyu ticket list    --staff <客服> --filter-id <id> [--limit <n>] [--offset <n>]
+                      [--db <路径>] [--profile <档>] [--backend <名>]
+  qiyu ticket filters [--staff <客服>] [--status 0|1]
+                      [--db <路径>] [--profile <档>] [--backend <名>]
+  qiyu ticket count   --staff <客服> --filter-id <id>
+                      [--db <路径>] [--profile <档>] [--backend <名>]
 
 get / logs（全 id、不打开本地库）：
   get   工单详情（{data:{…}} 原样透传，不裁剪厂商键；follower 在本端点是对象）
@@ -113,6 +147,25 @@ search 参数：
 （创建轴 → --since/--until，op 轴 → --op-since/--op-until），窗口才不随当前时钟漂移。
 限流：本命令不回退本地库（本地库与凭证的租户归属无法确认）——稍后再试或缩小时间窗。
 
+list / filters / count（保存视图查询；--staff 支持名字或数字 id）：
+  list    某客服的某个过滤器（保存视图）下的工单页。--staff/--filter-id 必填；
+          --limit 默认 50、上限 50（实测服务端对更大的值硬钳到 50，本命令不静默降级）；
+          返回 0 行但 offset < total 时 meta.warning 带短读说明（不原地重试、不自动翻页）
+  filters 过滤器（视图）列表。--staff 缺省 = 管理员视角、给定 = 该客服视角；
+          --status 0=所有 / 1=已启用（筛视图，与客服状态同名不同义）；空数组 → not_found + warning
+  count   某客服的某个过滤器下的工单数。data 是 {count:N} 包层；
+          0 是正常业务答案（视图匹配 0 条），不是 not_found
+
+--staff      客服名字（本地库快照解析）或数字 id。数字 id 零开库；名字解析零命中退出 2、
+             重名 kind:ambiguous（candidates 交人类选定，不替 Agent 选）。快照归属无法确认
+             （环境凭证在效、--db/QIYU_DB_PATH 覆盖库路径、或档未配显式 store.path 落
+             多档共享的内置默认路径）时，meta.warning 带归属披露
+--db         只影响本地库；相对路径按 HOME 解析（不是当前目录）
+--backend    只影响本地库
+--profile    以上三条命令里同时决定凭证与本地库的选档（两者取同一档），与 search/get/logs
+             的「仅凭证」语义不同。与环境凭证（QIYU_APP_KEY/QIYU_APP_SECRET 任一非空）
+             互斥，同给报用法错误（退出码 2）
+
 出错时 stdout 是 {"ok":false,"error":{code,kind,retryable,message,hint?}}；按 kind 分支，不要按 code。
 退出码：0 成功 · 1 业务错误 · 2 用法错误 · 3 网络错误
 `
@@ -128,6 +181,10 @@ const DEFAULT_WINDOW_MS = 30 * DAY_MS
 /** `--limit` 的 CLI 默认（实测 500 精确兑现：501→500、1000→500，设计稿 §4.3）。 */
 const DEFAULT_LIMIT = 100
 const MAX_LIMIT = 500
+
+/** `list` 的 limit 默认与硬上限（实测 51/100/500/1000 全部只返回 50，设计稿 §4.3）。 */
+const LIST_DEFAULT_LIMIT = 50
+const LIST_MAX_LIMIT = 50
 
 /** `planSearchWindow` 的产物：请求体（轴键 + 其余参数由调用方补齐）、同轴回显、警告。 */
 interface SearchPlan {
@@ -302,13 +359,13 @@ interface TicketsPage { total: number; tickets: unknown[] }
  *   · `tickets` 必须是数组。
  * 载荷本身**原样透传**（调用方用 `r.payload`，不用本函数的返回值）。
  */
-function ticketsPageOf(r: CallResult): TicketsPage {
+function ticketsPageOf(r: CallResult, endpointId: string): TicketsPage {
   const scanned = scanTopLevelValueToken(r.messageText, 'total')
   if (scanned.kind === 'not_object') {
-    throw driftError('响应形态漂移：内层报文不是 JSON 对象（ticket.search 应返回 {total, tickets}）')
+    throw driftError(`响应形态漂移：内层报文不是 JSON 对象（${endpointId} 应返回 {total, tickets}）`)
   }
   if (scanned.kind === 'missing') {
-    throw driftError('响应形态漂移：内层报文缺少 total 键（ticket.search 应返回 {total, tickets}）')
+    throw driftError(`响应形态漂移：内层报文缺少 total 键（${endpointId} 应返回 {total, tickets}）`)
   }
   if (scanned.kind === 'duplicate') {
     throw driftError(
@@ -318,22 +375,24 @@ function ticketsPageOf(r: CallResult): TicketsPage {
   }
   if (!INT_LEXICAL.test(scanned.token)) {
     throw driftError(
-      `响应形态漂移：total 的原始数词不是非负整数（原始词 ${shortToken(scanned.token)}）—— `
+      `响应形态漂移：total 的原始数词不是非负整数（${endpointId}，原始词 ${shortToken(scanned.token)}）—— `
       + 'JSON.parse 会把小数/指数形态静默舍入，本命令按原文拒绝',
     )
   }
   const total = Number(scanned.token)
   if (!Number.isSafeInteger(total)) {
-    throw driftError(`响应形态漂移：total 超出安全整数范围（原始词 ${shortToken(scanned.token)}）`)
+    throw driftError(
+      `响应形态漂移：total 超出安全整数范围（${endpointId}，原始词 ${shortToken(scanned.token)}）`,
+    )
   }
   const payload = r.payload
   if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
-    throw driftError('响应形态漂移：内层载荷不是对象（ticket.search 应返回 {total, tickets}）')
+    throw driftError(`响应形态漂移：内层载荷不是对象（${endpointId} 应返回 {total, tickets}）`)
   }
   const tickets = (payload as Record<string, unknown>)['tickets']
   if (!Array.isArray(tickets)) {
     throw driftError(
-      '响应形态漂移：tickets 不是数组（ticket.search 应返回 {total, tickets}）',
+      `响应形态漂移：tickets 不是数组（${endpointId} 应返回 {total, tickets}）`,
     )
   }
   return { total, tickets }
@@ -377,6 +436,66 @@ const CREDENTIAL_SELECTION_NOTE = '⚠️ 凭证按 --profile 选档（仅凭证
   + '与环境凭证（QIYU_APP_KEY/QIYU_APP_SECRET 任一非空）互斥，同给拒发（退出码 2）。'
   + '未带该 flag 时按 QIYU_PROFILE/默认档选档 —— 写命令用了 --profile <档> 的，复核必须带'
   + '同一个 --profile <档>，否则会落到环境默认档、把另一租户的同 id 单据当成复核结果'
+
+/**
+ * `list`/`filters`/`count` 的存储定位披露（`applied` 图例共用同一句）：
+ * 这三条命令的 `--profile` 同时决定凭证与本地库（两者取同一档），与 search/get/logs 的
+ * 「仅凭证」语义不同 —— 不写进图例，Agent 会把「复核命令不带 --profile」的纪律套错。
+ */
+const STORE_SELECTION_NOTE = '⚠️ 本命令的 --profile 同时决定凭证与本地库的选档（两者取同一档），'
+  + '与 search/get/logs 的「仅凭证」语义不同。--db/--backend 只影响本地库。'
+  + '环境凭证（QIYU_APP_KEY/QIYU_APP_SECRET 任一非空）与 --profile 互斥，同给拒发（退出码 2）'
+
+/**
+ * 归属披露的恒含句（设计稿 §3）：`meta.warning` 与三个图例共用同一句，避免两处措辞漂移。
+ * ⚠️ 不得含全角分号 `；` —— 它是警告叠加的拼接符（§6），披露句里出现会把
+ * 「两因连接成一条」的段数判据弄错。
+ */
+const ATTRIBUTION_SENTENCE = '快照归属无法确认，建议以当前凭证先 `sync run` 再解析，或直接用数字 id'
+
+/** 归属不可确认的 `meta.warning` 披露（触发条件见 `attributionUnconfirmable`）。 */
+const ATTRIBUTION_WARNING = ATTRIBUTION_SENTENCE
+  + '（触发原因：环境凭证在效、库路径被 --db/QIYU_DB_PATH 覆盖、或所在档未配置显式 '
+  + 'store.path、落多档共享的内置默认路径 —— 本地库只承诺当前快照的内容，不承诺与本次请求同租户）'
+
+/** 三个图例 `resolved` 的恒含句（§3：不承诺与本次请求同租户）。 */
+const ATTRIBUTION_LEGEND = '⚠️ 本地库只承诺「当前快照的内容」、不承诺与本次请求同租户。'
+  + ATTRIBUTION_SENTENCE
+
+/** `filters` 空数组的说明（§4.6：措辞限定在实测范围内）。 */
+const FILTERS_EMPTY_WARNING = '响应 data 为空数组：是「该视角下没有可见的筛选器」还是别的'
+  + '厂商语义未实测，可用管理员视角（不带 --staff）复核'
+
+/**
+ * 多因警告合成（§6）：按调用方给定的固定顺序用全角分号连接成**一条**字符串
+ * （`meta.warning` 是单个字符串，不随条数变形）；缺席的原因跳过，全缺席 → undefined。
+ */
+function joinWarning(parts: Array<string | undefined>): string | undefined {
+  const present = parts.filter((p): p is string => p !== undefined && p !== '')
+  return present.length === 0 ? undefined : present.join('；')
+}
+
+/**
+ * 归属不可确认判据（§3 三个触发条件）：
+ *   ① 环境凭证在效（QIYU_APP_KEY/QIYU_APP_SECRET 任一非空）——凭证来源与库来源无法对应；
+ *   ② 库路径被 `--db`/`QIYU_DB_PATH` 覆盖；
+ *   ③ 档未配显式 `store.path`、落多档共享的内置默认路径（任何一档都能写到同一文件）。
+ * `ctx.pathSource === undefined` 精确表示「零开库（数字 id 路径）」→ 不披露。
+ * ⚠️ 不在这里比较路径字符串重新推导来源 —— `pathSource` 是唯一判据（设计稿 §3 注释）。
+ */
+function attributionUnconfirmable(ctx: Ctx): boolean {
+  if (ctx.pathSource === undefined) return false
+  const env = currentCredentialEnv()
+  if (nonEmptyValue(env.appKey) !== undefined || nonEmptyValue(env.appSecret) !== undefined) return true
+  return ctx.pathSource !== 'config'
+}
+
+/** 短读判据（与 sync 的 searchAllPages 同源语义；`search` 与 `list` 共用同一句）。 */
+function shortReadWarning(offset: number, total: number): string {
+  return `本页返回 0 行，但 offset（${offset}）小于 total（${total}）：这是单次调用能`
+    + '观测到的唯一失败形态，不原地重试。若 total 与上一页不一致，说明遍历期间上游'
+    + '数据变更，不要拼接两次结果，重跑'
+}
 
 /**
  * 图例：`ticket search` 的 data 与 meta 键（设计稿 §6 输出契约）。
@@ -474,6 +593,76 @@ export function ticketLogsFieldNotes(): Record<string, string> {
   }
 }
 
+/**
+ * 图例：`ticket list` 的 data 与 meta 键（设计稿 §6 输出契约；形态约束同 search）。
+ */
+export function ticketListFieldNotes(): Record<string, string> {
+  return {
+    total: '该客服在该过滤器（保存视图）下匹配的工单总数（服务端按自己时钟计算）。与 '
+      + 'ticket count 在同一配对下实测 7/7 个筛选器一致',
+    tickets: '本页的工单行（不透明厂商对象，行内字段以响应为准、不裁剪）。follower 在本端点'
+      + '是 JSON 数组字符串（与 ticket get 的 follower 对象形态不同 —— 同名字段形状随命令不同）。'
+      + '翻页按「返回行数」推进 offset，不按投影后的行数',
+    endpoint: '本次调用的接口 id',
+    applied: '本次实际发送的请求体参数（键名转 snake_case，含默认值）。' + STORE_SELECTION_NOTE,
+    'applied.staff_id': '本次解析出的客服数字 id（数字输入原样、名字输入经本地库快照解析）',
+    'applied.filter_id': '本次的保存视图（过滤器）id（回显输入）',
+    'applied.limit': '本次请求的每页条数（CLI 默认 50，硬上限 50 —— 实测服务端对更大的值'
+      + '硬钳到 50，本命令不静默降级）',
+    'applied.offset': '本次请求的偏移量（恒显式发送，含 0）',
+    resolved: '--staff 的解析结果（数字输入带 source:id，名字输入带 matched_by 与本地库水位 '
+      + 'synchronized_at）。' + ATTRIBUTION_LEGEND,
+    'resolved.staff': '同上，--staff 的解析分片（结构复用写族：entity/input/id/matched_by/'
+      + 'source?/synchronized_at?）',
+    warning: '人读软告警（单个字符串，多因按固定顺序用全角分号连接成一条）：可能包含归属'
+      + '不可确认披露与短读说明（返回 0 行但 offset < total —— 单次调用能观测到的唯一'
+      + '失败形态，不原地重试、不自动翻页）',
+  }
+}
+
+/**
+ * 图例：`ticket filters` 的筛选器元素字段与 meta 键（data 是根数组，图例键 = 元素字段名）。
+ * 元素字段语义出自 Apifox 文档、**未实测**（§5.3 注明）。
+ */
+export function ticketFiltersFieldNotes(): Record<string, string> {
+  return {
+    id: '筛选器（保存视图）id。供 ticket list --filter-id 与 ticket count --filter-id 使用',
+    name: '筛选器名称（人读）',
+    status: '视图的启用状态（1=已启用，2=禁用）。⚠️ 与 14100 hint 里的客服 status=1（在职）'
+      + '同名不同义：这里是视图状态、那里是客服状态。语义出自厂商文档、未实测',
+    crossType: '视图的跨企业标记（0=企业内，1=跨企业）。语义出自厂商文档、未实测',
+    endpoint: '本次调用的接口 id',
+    applied: '本次实际发送的请求体参数（键名转 snake_case）。空对象 = 管理员视角、不筛状态。'
+      + STORE_SELECTION_NOTE,
+    'applied.staff_id': '本次的客服视角（数字输入原样、名字输入经本地库快照解析）。未出现 = '
+      + '管理员视角（服务端语义）',
+    'applied.status': '本次的视图状态筛选（0=所有视图，1=仅已启用的视图 —— 筛的是视图，'
+      + '不是客服状态）',
+    resolved: '--staff 的解析结果。未出现 = 未给 --staff、按管理员视角查询。' + ATTRIBUTION_LEGEND,
+    'resolved.staff': '同上，--staff 的解析分片（结构复用写族）',
+    warning: '人读软告警（单个字符串，多因按固定顺序用全角分号连接成一条）：可能包含归属'
+      + '不可确认披露与空数组说明（data 为空数组 → not_found，厂商语义未实测）',
+  }
+}
+
+/**
+ * 图例：`ticket count` 的 data 与 meta 键（`{count}` 包层保证根标量有锚，§6）。
+ */
+export function ticketCountFieldNotes(): Record<string, string> {
+  return {
+    count: '该客服在该过滤器（保存视图）下的工单数（服务端计算，与 ticket list 的 total 在 '
+      + '7/7 个筛选器上实测一致）。0 是正常业务答案（视图匹配 0 条），不是 not_found',
+    endpoint: '本次调用的接口 id',
+    applied: '本次实际发送的请求体参数（键名转 snake_case）。' + STORE_SELECTION_NOTE,
+    'applied.staff_id': '本次解析出的客服数字 id（数字输入原样、名字输入经本地库快照解析）',
+    'applied.filter_id': '本次的保存视图（过滤器）id（回显输入）',
+    resolved: '--staff 的解析结果（结构复用写族）。' + ATTRIBUTION_LEGEND,
+    'resolved.staff': '同上，--staff 的解析分片',
+    warning: '人读软告警（单个字符串，多因按固定顺序用全角分号连接成一条）：可能包含归属'
+      + '不可确认披露与计数形态漂移纠正说明（计数字段以带引号的字符串返回时，已按数字解读）',
+  }
+}
+
 /** `get` 的容器判据（设计稿 §6）：data 必须是对象或 null/缺键；空对象同样是「结构为空」。 */
 function detailEmptyOf(r: CallResult): boolean {
   const p = r.payload
@@ -491,6 +680,49 @@ function logsRowsOf(r: CallResult): unknown[] {
     throw driftError('响应形态漂移：data 不是数组（ticket.log 应返回 {code, data:[…]}）')
   }
   return p
+}
+
+/** `filters` 的容器判据（设计稿 §6）：data 必须是数组（空数组合法，not_found 在命令层统一判）。 */
+function filtersRowsOf(r: CallResult): unknown[] {
+  const p = r.payload
+  if (!Array.isArray(p)) {
+    throw driftError('响应形态漂移：data 不是数组（ticket.filter.list 应返回筛选器数组）')
+  }
+  return p
+}
+
+interface CountResult { count: number; warning?: string }
+
+/**
+ * `count` 的 N 类型守卫（设计稿 §6，七型）：**先按原始报文文本分支**
+ * （`CallResult.messageText`，去首尾空白）——
+ *   · 合法 JSON 整数词法 `/^(0|[1-9]\d*)$/` → `Number()` 且必须非负安全整数
+ *     （309 位数字串会落到有限巨值或 Infinity、超 2^53−1 会丢精度，一并拒绝）；
+ *   · 被引号包裹的纯数字串 `/^"(0|[1-9]\d*)"$/` → 同法转换 + 形态漂移纠正 warning；
+ *   · 其余（小数/指数/舍入陷阱/空文）→ 形态漂移错误（kind:internal，retryable:false）。
+ * **不允许把越界或舍入后的数悄悄输出成 null/近似值**。
+ * 分工边界：`0007` 这类非法词法在**信封层**就以 unknown 退出、到不了这里（§6）。
+ */
+function countOf(r: CallResult): CountResult {
+  const raw = (r.messageText ?? '').trim()
+  const quoted = /^"(0|[1-9]\d*)"$/.exec(raw)
+  if (INT_LEXICAL.test(raw) || quoted !== null) {
+    const digits = quoted !== null ? quoted[1]! : raw
+    const n = Number(digits)
+    if (!Number.isSafeInteger(n) || n < 0) {
+      throw driftError(
+        `响应形态漂移：计数字段超出安全整数范围（原始词 ${shortToken(digits)}）—— `
+        + '不允许把越界或舍入后的数悄悄输出成近似值',
+      )
+    }
+    return quoted !== null
+      ? { count: n, warning: '计数字段形态漂移（字符串），已按数字解读' }
+      : { count: n }
+  }
+  throw driftError(
+    `响应形态漂移：计数字段不是非负整数（原始词 ${shortToken(raw)}）—— `
+    + 'JSON.parse 会把小数/指数形态静默舍入，本命令按原文拒绝',
+  )
 }
 
 /** `get` 的空形说明（设计稿 §6 要求 warning；措辞限定在实测范围内）。 */
@@ -568,15 +800,11 @@ async function ticketSearch(argv: string[]): Promise<number> {
     const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile })
     if (!credOutcome.ok) return fail(credOutcome.error)
     const r = await call(endpoint, body, { credentials: credOutcome.creds })
-    const page = ticketsPageOf(r)
+    const page = ticketsPageOf(r, 'ticket.search')
     const warnings = [...plan.warnings]
     if (page.tickets.length === 0 && offset < page.total) {
       // 短读判据（与 sync 的 searchAllPages 同源）：不原地重试、不自动翻页，只报告。
-      warnings.push(
-        `本页返回 0 行，但 offset（${offset}）小于 total（${page.total}）：这是单次调用能`
-        + '观测到的唯一失败形态，不原地重试。若 total 与上一页不一致，说明遍历期间上游'
-        + '数据变更，不要拼接两次结果，重跑',
-      )
+      warnings.push(shortReadWarning(offset, page.total))
     }
     return ok(r.payload, {
       endpoint: endpoint.id,
@@ -650,13 +878,200 @@ async function ticketById(
   }
 }
 
+/**
+ * `list`/`filters`/`count` 共用的参数壳：解析 flag、处理 `--help`/`--pretty`、
+ * 执行调用方给的纯参数校验。返回值二选一：已渲染的退出码，或解析结果。
+ * ⚠️ 校验顺序（写族裁决）：纯参数校验（含调用方的 requireFlags/闭集/取值）→
+ * `profileFlagProblem` → 名字解析（才开库）→ 凭证 → 调用。参数错误必然先于
+ * 「库打不开」的环境错误，且两条分支（数字/名字）都零开库零 fetch。
+ */
+async function parseViewFlags(
+  argv: string[],
+  which: 'list' | 'filters' | 'count',
+  check: (parsed: ReturnType<typeof parseValueFlags>) => void,
+): Promise<ReturnType<typeof parseValueFlags> | { exit: number }> {
+  let parsed: ReturnType<typeof parseValueFlags>
+  try {
+    parsed = parseValueFlags(argv, readSpec(which).flags, { command: `ticket ${which}` })
+    if (parsed.bools.has('--help') || parsed.bools.has('-h')) {
+      process.stdout.write(TICKET_READ_USAGE)
+      return { exit: EXIT.OK }
+    }
+    check(parsed)
+  } catch (e) {
+    if (e instanceof ValueFlagError) return { exit: usageFail(sanitizeControlChars(e.message)) }
+    throw e
+  }
+  if (parsed.bools.has('--pretty')) setPretty(true)
+  const profile = parsed.values.get('--profile')
+  const profileProblem = profileFlagProblem(profile)
+  if (profileProblem !== undefined) return { exit: usageFail(profileProblem.message, profileProblem.hint) }
+  return parsed
+}
+
+/** `--staff` 的空串判据（必填语义下的空串同样是用法错误，不能掉进名字分支去开库）。 */
+function requireStaffNonEmpty(values: Map<string, string>): void {
+  if (values.get('--staff') === '') {
+    throw new ValueFlagError('--staff 不能为空：需要客服名字或数字 id')
+  }
+}
+
+async function ticketList(argv: string[]): Promise<number> {
+  let filterId = 0
+  let limit = LIST_DEFAULT_LIMIT
+  let offset = 0
+  const parsed = await parseViewFlags(argv, 'list', (p) => {
+    requireFlags(p.values, ['--staff', '--filter-id'])
+    requireStaffNonEmpty(p.values)
+    filterId = parsePositiveInt(p.values.get('--filter-id')!, '--filter-id')
+    const rawLimit = p.values.get('--limit')
+    if (rawLimit !== undefined) {
+      limit = parsePositiveInt(rawLimit, '--limit')
+      if (limit > LIST_MAX_LIMIT) {
+        throw new ValueFlagError(
+          `--limit 超出上限 ${LIST_MAX_LIMIT}（收到 ${limit}）：上限来自实测（服务端对更大的值`
+          + '硬钳到 50），本命令不替你静默降级',
+        )
+      }
+    }
+    const rawOffset = p.values.get('--offset')
+    if (rawOffset !== undefined) offset = parseNonNegativeInt(rawOffset, '--offset')
+  })
+  if ('exit' in parsed) return parsed.exit
+
+  const profile = parsed.values.get('--profile')
+  const ctx = nameCtx({ db: parsed.values.get('--db'), profile, backend: parsed.values.get('--backend') })
+  let endpoint: EndpointSpec | undefined
+  try {
+    const ref = await resolveRef(ctx, parsed.values.get('--staff')!, 'staff', '--staff')
+    if ('exit' in ref) return ref.exit
+    const body = { staffId: ref.id, filterId, limit, offset }
+    endpoint = byId('ticket.list')
+    // `--profile` 必须同时传给凭证解析与 nameCtx（同一选档，设计稿 §3）。
+    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile })
+    if (!credOutcome.ok) return fail(credOutcome.error)
+    const r = await call(endpoint, body, { credentials: credOutcome.creds })
+    const page = ticketsPageOf(r, 'ticket.list')
+    const warning = joinWarning([
+      attributionUnconfirmable(ctx) ? ATTRIBUTION_WARNING : undefined,
+      page.tickets.length === 0 && offset < page.total ? shortReadWarning(offset, page.total) : undefined,
+    ])
+    return ok(r.payload, {
+      endpoint: endpoint.id,
+      field_notes: ticketListFieldNotes(),
+      applied: appliedOf(body),
+      resolved: { staff: ref.resolved },
+      ...(warning !== undefined ? { warning } : {}),
+    })
+  } catch (e) {
+    return mapReadThrownToExit(e, endpoint, 'list')
+  } finally {
+    if (ctx.session !== undefined) await ctx.session.close()
+  }
+}
+
+async function ticketFilters(argv: string[]): Promise<number> {
+  let status: number | undefined
+  const parsed = await parseViewFlags(argv, 'filters', (p) => {
+    requireStaffNonEmpty(p.values)
+    const rawStatus = p.values.get('--status')
+    if (rawStatus !== undefined) {
+      status = parseNonNegativeInt(rawStatus, '--status')
+      if (status !== 0 && status !== 1) {
+        throw new ValueFlagError(
+          `--status 只接受 0（所有视图）或 1（仅已启用的视图）（收到 ${status}）：`
+          + '筛的是视图状态，与客服 status（1=在职）同名不同义',
+        )
+      }
+    }
+  })
+  if ('exit' in parsed) return parsed.exit
+
+  const profile = parsed.values.get('--profile')
+  const ctx = nameCtx({ db: parsed.values.get('--db'), profile, backend: parsed.values.get('--backend') })
+  let endpoint: EndpointSpec | undefined
+  try {
+    const staffRaw = parsed.values.get('--staff')
+    const body: Record<string, unknown> = {}
+    let resolved: Record<string, unknown> | undefined
+    if (staffRaw !== undefined) {
+      const ref = await resolveRef(ctx, staffRaw, 'staff', '--staff')
+      if ('exit' in ref) return ref.exit
+      body.staffId = ref.id
+      resolved = { staff: ref.resolved }
+    }
+    if (status !== undefined) body.status = status
+    endpoint = byId('ticket.filter.list')
+    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile })
+    if (!credOutcome.ok) return fail(credOutcome.error)
+    const r = await call(endpoint, body, { credentials: credOutcome.creds })
+    const rows = filtersRowsOf(r)
+    const empty = rows.length === 0
+    const warning = joinWarning([
+      attributionUnconfirmable(ctx) ? ATTRIBUTION_WARNING : undefined,
+      empty ? FILTERS_EMPTY_WARNING : undefined,
+    ])
+    return ok(r.payload, {
+      endpoint: endpoint.id,
+      field_notes: ticketFiltersFieldNotes(),
+      applied: appliedOf(body),
+      ...(resolved !== undefined ? { resolved } : {}),
+      ...(empty ? { not_found: true } : {}),
+      ...(warning !== undefined ? { warning } : {}),
+    })
+  } catch (e) {
+    return mapReadThrownToExit(e, endpoint, 'filters')
+  } finally {
+    if (ctx.session !== undefined) await ctx.session.close()
+  }
+}
+
+async function ticketCount(argv: string[]): Promise<number> {
+  let filterId = 0
+  const parsed = await parseViewFlags(argv, 'count', (p) => {
+    requireFlags(p.values, ['--staff', '--filter-id'])
+    requireStaffNonEmpty(p.values)
+    filterId = parsePositiveInt(p.values.get('--filter-id')!, '--filter-id')
+  })
+  if ('exit' in parsed) return parsed.exit
+
+  const profile = parsed.values.get('--profile')
+  const ctx = nameCtx({ db: parsed.values.get('--db'), profile, backend: parsed.values.get('--backend') })
+  let endpoint: EndpointSpec | undefined
+  try {
+    const ref = await resolveRef(ctx, parsed.values.get('--staff')!, 'staff', '--staff')
+    if ('exit' in ref) return ref.exit
+    const body = { staffId: ref.id, filterId }
+    endpoint = byId('ticket.filter.count')
+    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile })
+    if (!credOutcome.ok) return fail(credOutcome.error)
+    const r = await call(endpoint, body, { credentials: credOutcome.creds })
+    const counted = countOf(r)
+    const warning = joinWarning([
+      attributionUnconfirmable(ctx) ? ATTRIBUTION_WARNING : undefined,
+      counted.warning,
+    ])
+    return ok({ count: counted.count }, {
+      endpoint: endpoint.id,
+      field_notes: ticketCountFieldNotes(),
+      applied: appliedOf(body),
+      resolved: { staff: ref.resolved },
+      ...(warning !== undefined ? { warning } : {}),
+    })
+  } catch (e) {
+    return mapReadThrownToExit(e, endpoint, 'count')
+  } finally {
+    if (ctx.session !== undefined) await ctx.session.close()
+  }
+}
+
 export async function ticketReadCommand(argv: string[]): Promise<number> {
   setPretty(false) // 每条命令入口重置输出格式（同进程多次 run 不残留）。
   const [sub, ...rest] = argv
   if (sub === undefined) {
     // ⚠️ 可用子命令必须写进 message：usageFail 只把 message 打到 stderr，
     // hint 仅出现在 stdout 的 JSON 信封里（Agent 从 stderr 读到的是不完整信息）。
-    return usageFail(`用法：qiyu ticket <search|get|logs> [参数]（\`qiyu ticket --help\` 查看全部）`
+    return usageFail(`用法：qiyu ticket <search|get|logs|list|filters|count> [参数]（\`qiyu ticket --help\` 查看全部）`
       + `\n可用子命令：${READ_SUBCOMMANDS}`)
   }
   if (sub === '--help' || sub === '-h') {
@@ -679,6 +1094,9 @@ export async function ticketReadCommand(argv: string[]): Promise<number> {
   if (sub === 'search') return ticketSearch(rest)
   if (sub === 'get') return ticketById(rest, 'get', 'ticket.new.detail', ticketGetFieldNotes)
   if (sub === 'logs') return ticketById(rest, 'logs', 'ticket.log', ticketLogsFieldNotes)
+  if (sub === 'list') return ticketList(rest)
+  if (sub === 'filters') return ticketFilters(rest)
+  if (sub === 'count') return ticketCount(rest)
   return usageFail(`未知子命令：${describeArgs([sub])}\n可用子命令：${READ_SUBCOMMANDS}`,
     '`qiyu ticket --help` 查看完整用法')
 }

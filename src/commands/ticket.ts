@@ -19,20 +19,17 @@ import type { EndpointSpec } from '../core/registry/index.js'
 import { call } from '../core/http.js'
 import {
   ok, fail, usageFail, sanitizeControlChars, describeArgs, setPretty, EXIT,
-  storeLocationOf, metadataTimeoutHint, dbTablesCommand, syncStatusCommand, syncRunCommand,
 } from '../output.js'
 import {
   GLOBAL_FLAGS, helpArgsError, REJECTED_FLAGS, STORE_FLAGS,
   prettyAfterSubcommand, prettyPositionalProblem,
 } from './spec-types.js'
 import type { CommandSpec, FlagSpec } from './spec-types.js'
-import { parseValueFlags, requireFlags, parsePositiveInt, parseNonNegativeInt, ValueFlagError } from './value-flags.js'
+import { parseValueFlags, parsePositiveInt, parseNonNegativeInt, ValueFlagError } from './value-flags.js'
 import type { ParsedValueFlags } from './value-flags.js'
 import { mapThrownToExit } from './api.js'
 import { resolveCredentialsUsingFile, currentCredentialEnv } from './credentials-source.js'
-import { openGuardedSession } from './db.js'
-import type { SandboxSession } from '../query/sandbox.js'
-import { resolveStaff, resolveGroups, requireBaseTables } from './name-resolve.js'
+import { type Ctx, nameCtx, resolveRef } from './name-resolve-ctx.js'
 
 const YES: FlagSpec = { name: '--yes', kind: 'bool' }
 
@@ -218,89 +215,6 @@ function requiredValue(values: Map<string, string>, flag: string): string {
   const v = values.get(flag)
   if (v === undefined || v === '') throw new ValueFlagError(`${flag} 必填（这条子命令需要它）`)
   return v
-}
-
-/**
- * 名字解析上下文：本地库会话**惰性打开**（第一次名字解析时才开）。
- * 纯 id 调用全程零 DuckDB；更重要的是**校验顺序**：builder 里的纯参数校验
- * （必填/长度/闭集/二选一）都发生在任何名字解析之前 —— 参数错误必然先于
- * 「库打不开/缺表」这类环境错误（仓库既有裁决：参数错误排在环境错误之前）。
- */
-interface Ctx {
-  session: SandboxSession | undefined
-  dbPath?: string
-  profileFlag?: string
-  backendFlag?: string
-  /** 本地库水位（staff.synchronized_at，取一条）；解析结果里回显，点破快照可能过期。 */
-  stamp?: string
-  /** 惰性打开本地库；返回 undefined = 已就绪，否则是已渲染的退出码。 */
-  ensureOpened: () => Promise<number | undefined>
-}
-
-/**
- * 把 `--staff`/`--assignee`/`--group` 的一个取值解析成数字 id。
- * 数字 → 直接作为 id（不查库）；非数字 → 复用 name-resolve 的判据（歧义**拒发**）。
- * 解析失败时直接写错误信封并返回退出码。
- */
-async function resolveRef(
-  ctx: Ctx, input: string, kind: 'staff' | 'group', flag: string,
-): Promise<{ id: number; resolved: Record<string, unknown> } | { exit: number }> {
-  if (/^\d+$/.test(input)) {
-    try {
-      return { id: parsePositiveInt(input, flag), resolved: { entity: kind, input, id: input, matched_by: ['id'], source: 'id' } }
-    } catch (e) {
-      if (e instanceof ValueFlagError) return { exit: usageFail(sanitizeControlChars(e.message)) }
-      throw e
-    }
-  }
-  const openErr = await ctx.ensureOpened()
-  if (openErr !== undefined) return { exit: openErr }
-  const session = ctx.session!
-  const dbPath = ctx.dbPath!
-  const opened = { dbPath, profileFlag: ctx.profileFlag, backendFlag: ctx.backendFlag }
-  const loc = storeLocationOf(dbPath, ctx.profileFlag, ctx.backendFlag)
-  const missing = await requireBaseTables(session, kind === 'group' ? ['staff_groups'] : ['staff'], opened)
-  if (missing !== undefined) return { exit: missing }
-
-  if (kind === 'staff') {
-    const hits = await resolveStaff(session, input)
-    if (hits.length === 0) {
-      return { exit: usageFail(`${flag}：${describeArgs([input])} 在本地库里找不到对应客服`,
-        '先 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 同步，或用 `qiyu resolve --name` 查 id；也可直接传数字 id。'
-        + '用 `' + syncStatusCommand(loc) + '` 看水位') }
-    }
-    if (hits.length > 1) {
-      return { exit: fail({
-        code: 'ambiguous', kind: 'ambiguous', retryable: false,
-        message: `${flag}：${describeArgs([input])} 匹配到 ${hits.length} 个客服（realname/nickname 是展示名，重名正常）`,
-        hint: '把 candidates 原样交给人类选定 —— **不要自行选择**（写错人会派错工单）。选定后改用数字 id 传参',
-        candidates: hits.map((h) => ({ entity: 'staff', id: h.row.id, username: h.row.username,
-          realname: h.row.realname, nickname: h.row.nickname, role: h.row.role, status: h.row.status, matched_by: h.fields })),
-      }) }
-    }
-    const h = hits[0]!
-    return { id: Number(h.row.id), resolved: { entity: 'staff', input, id: h.row.id,
-      matched_by: h.fields, ...(ctx.stamp !== undefined ? { synchronized_at: ctx.stamp } : {}) } }
-  }
-
-  const groups = await resolveGroups(session, input)
-  if (groups.length === 0) {
-    return { exit: usageFail(`${flag}：${describeArgs([input])} 在本地库里找不到对应组`,
-      '组名用完整 `/` 路径（如 上级/下级）；先 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 同步。'
-      + '用 `' + syncStatusCommand(loc) + '` 看水位') }
-  }
-  if (groups.length > 1) {
-    return { exit: fail({
-      code: 'ambiguous', kind: 'ambiguous', retryable: false,
-      message: `${flag}：${describeArgs([input])} 匹配到 ${groups.length} 个组（裸叶子名可能跨父节点撞名）`,
-      hint: '把候选的完整路径交给人类选定 —— 不要自行选择；选定后改用数字 id 或完整路径',
-      candidates: groups.map((g) => ({ entity: 'group', id: g.ref.id, name: g.ref.name })),
-    }) }
-  }
-  const g = groups[0]!
-  return { id: Number(g.ref.id), resolved: { entity: 'group', input, id: g.ref.id,
-    matched_by: [g.leaf ? 'name-leaf' : 'name'],
-    ...(ctx.stamp !== undefined ? { synchronized_at: ctx.stamp } : {}) } }
 }
 
 /** 一条子命令的 body 构造结果：body + 需要回显的解析结果（`meta.resolved` 的子集）。 */
@@ -551,7 +465,6 @@ function ticketFieldNotes(): Record<string, string> {
 }
 
 async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
-  let ctxOpenError: unknown = undefined
   const flags = [...GLOBAL_FLAGS, ...s.flags, YES, ...STORE_FLAGS]
   if (argv.includes('--help') || argv.includes('-h')) {
     const problem = helpArgsError(argv, flags, '。--help 不接受额外参数')
@@ -574,33 +487,9 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
 
   // 本地库**惰性打开**：builder 先做完纯参数校验，第一次名字解析才真正开库
   // （纯 id 调用零 DuckDB；参数错误必然先于「库打不开」的环境错误）。
-  const ctx: Ctx = {
-    session: undefined,
-    ensureOpened: async (): Promise<number | undefined> => {
-      if (ctx.session !== undefined) return undefined
-      let opened: Awaited<ReturnType<typeof openGuardedSession>>
-      try {
-        opened = await openGuardedSession({
-          db: parsed.values.get('--db'), profile: parsed.values.get('--profile'), backend: parsed.values.get('--backend'),
-        }, 'ticket-name-resolution', metadataTimeoutHint)
-      } catch (e) {
-        ctxOpenError = e
-        return mapThrownToExit(e)
-      }
-      if ('exit' in opened) return opened.exit
-      ctx.session = opened.session
-      ctx.dbPath = opened.dbPath
-      ctx.profileFlag = opened.profileFlag
-      ctx.backendFlag = opened.backendFlag
-      // 水位是**声明**而不是保证：拿不到就缺席，不伪造时间（与 hint 里的「快照可能过期」一致）。
-      try {
-        const r = await opened.session.run('SELECT "synchronized_at" FROM "staff" LIMIT 1', {})
-        const v = (r.rows[0] as Record<string, unknown> | undefined)?.synchronized_at
-        if (typeof v === 'string' && v !== '') ctx.stamp = v
-      } catch { /* 缺表/异常：水位缺席，解析仍可用 */ }
-      return undefined
-    },
-  }
+  const ctx: Ctx = nameCtx({
+    db: parsed.values.get('--db'), profile: parsed.values.get('--profile'), backend: parsed.values.get('--backend'),
+  })
 
   try {
     let built: Built | { exit: number }

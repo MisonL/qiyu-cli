@@ -1,0 +1,187 @@
+// src/commands/name-resolve-ctx.ts —— 名字解析上下文（Ctx）与 `resolveRef` 的**共享实现**。
+//
+// 两个消费者：写族 `ticket.ts`（`--staff`/`--assignee`/`--group`）与读族
+// `ticket-read.ts`（`list`/`count`/`filters` 的 `--staff`）。此前 `resolveRef` 内联在
+// 写族里，读族要用只能复制一份 —— 同一判据两份实现必然漂移（本仓库反复的教训），
+// 所以抽到这里做**唯一实现点**。
+//
+// 为什么独立于 `name-resolve.ts`：那个文件是**纯匹配内核**（SQL 判据），被
+// `resolve.ts` 引用；本文件依赖 `db.ts`（openGuardedSession）与 `api.ts`（错误出口），
+// 混进去会把这些重依赖拖给所有匹配内核的使用者。而写族/读族本来就都依赖 db/api。
+import type { SandboxSession } from '../query/sandbox.js'
+import type { PathSource } from '../store/config.js'
+import {
+  fail, usageFail, sanitizeControlChars, describeArgs,
+  storeLocationOf, metadataTimeoutHint, syncStatusCommand, syncRunCommand,
+} from '../output.js'
+import { mapThrownToExit } from './api.js'
+import { openGuardedSession } from './db.js'
+import { parsePositiveInt, ValueFlagError } from './value-flags.js'
+import { resolveStaff, resolveGroups, requireBaseTables } from './name-resolve.js'
+
+/**
+ * 名字解析上下文：本地库会话**惰性打开**（第一次名字解析时才开）。
+ * 纯 id 调用全程零 DuckDB；更重要的是**校验顺序**：调用方的纯参数校验
+ * （必填/长度/闭集/二选一）都发生在任何名字解析之前 —— 参数错误必然先于
+ * 「库打不开/缺表」这类环境错误（仓库既有裁决：参数错误排在环境错误之前）。
+ */
+export interface Ctx {
+  session: SandboxSession | undefined
+  dbPath?: string
+  profileFlag?: string
+  backendFlag?: string
+  /**
+   * 库路径的来源层（`openGuardedSession` 透传 `resolveStoreConfig().pathSource`）。
+   * 读族据此判断「凭证来源与库来源能否对应」——`'config'` 之外的来源
+   * （`--db`/`QIYU_DB_PATH`/内置默认）都意味着归属不可确认（设计稿 §3）。
+   */
+  pathSource?: PathSource
+  /** 本地库水位（staff.synchronized_at，取一条）；解析结果里回显，点破快照可能过期。 */
+  stamp?: string
+  /** 惰性打开本地库；返回 undefined = 已就绪，否则是已渲染的退出码。 */
+  ensureOpened: () => Promise<number | undefined>
+}
+
+/**
+ * 构造名字解析上下文（写族与读族共用，**不要**在调用方各自内联一份）。
+ * `store` 是解析后的 `--db`/`--profile`/`--backend` 取值（缺省 = 按环境/配置解析）。
+ */
+export function nameCtx(store: { db?: string; profile?: string; backend?: string }): Ctx {
+  const ctx: Ctx = {
+    session: undefined,
+    ensureOpened: async (): Promise<number | undefined> => {
+      if (ctx.session !== undefined) return undefined
+      let opened: Awaited<ReturnType<typeof openGuardedSession>>
+      try {
+        opened = await openGuardedSession({
+          db: store.db, profile: store.profile, backend: store.backend,
+        }, 'ticket-name-resolution', metadataTimeoutHint)
+      } catch (e) {
+        return mapThrownToExit(e)
+      }
+      if ('exit' in opened) return opened.exit
+      ctx.session = opened.session
+      ctx.dbPath = opened.dbPath
+      ctx.profileFlag = opened.profileFlag
+      ctx.backendFlag = opened.backendFlag
+      ctx.pathSource = opened.pathSource
+      // 水位是**声明**而不是保证：拿不到就缺席，不伪造时间（与 hint 里的「快照可能过期」一致）。
+      try {
+        const r = await opened.session.run('SELECT "synchronized_at" FROM "staff" LIMIT 1', {})
+        const v = (r.rows[0] as Record<string, unknown> | undefined)?.synchronized_at
+        if (typeof v === 'string' && v !== '') ctx.stamp = v
+      } catch { /* 缺表/异常：水位缺席，解析仍可用 */ }
+      return undefined
+    },
+  }
+  return ctx
+}
+
+/**
+ * 数字形态判定（`resolveRef` 的纯前段，导出供**单元级**验证）。
+ *
+ * 必须覆盖带符号形态：`+1` 能通过 `parseValueFlags`（不以 `-` 开头，不会被当 flag），
+ * 漏掉正号会让它掉进名字分支去**开库**；`-1`/`-99` 会被解析器当「flag 缺取值」先行
+ * 拒掉、端到端测不到，但数字分支仍要兜住它们（判定与拒绝分开：这里只回答「是不是
+ * 数字形态」，合法性由 `parsePositiveInt` 判）。
+ */
+export function isNumericRef(input: string): boolean {
+  return /^[+-]?\d+$/.test(input)
+}
+
+/**
+ * 把 `--staff`/`--assignee`/`--group` 的一个取值解析成数字 id。
+ * 数字 → 直接作为 id（不查库）；非数字 → 复用 name-resolve 的判据（歧义**拒发**）。
+ * 解析失败时直接写错误信封并返回退出码。
+ */
+export async function resolveRef(
+  ctx: Ctx, input: string, kind: 'staff' | 'group', flag: string,
+): Promise<{ id: number; resolved: Record<string, unknown> } | { exit: number }> {
+  if (isNumericRef(input)) {
+    try {
+      return { id: parsePositiveInt(input, flag), resolved: { entity: kind, input, id: input, matched_by: ['id'], source: 'id' } }
+    } catch (e) {
+      if (e instanceof ValueFlagError) return { exit: usageFail(sanitizeControlChars(e.message)) }
+      throw e
+    }
+  }
+  const openErr = await ctx.ensureOpened()
+  if (openErr !== undefined) return { exit: openErr }
+  const session = ctx.session!
+  const dbPath = ctx.dbPath!
+  const opened = { dbPath, profileFlag: ctx.profileFlag, backendFlag: ctx.backendFlag }
+  const loc = storeLocationOf(dbPath, ctx.profileFlag, ctx.backendFlag)
+  const missing = await requireBaseTables(session, kind === 'group' ? ['staff_groups'] : ['staff'], opened)
+  if (missing !== undefined) return { exit: missing }
+
+  if (kind === 'staff') {
+    const hits = await resolveStaff(session, input)
+    if (hits.length === 0) {
+      return { exit: usageFail(`${flag}：${describeArgs([input])} 在本地库里找不到对应客服`,
+        '先 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 同步，或用 `qiyu resolve --name` 查 id；也可直接传数字 id。'
+        + '用 `' + syncStatusCommand(loc) + '` 看水位') }
+    }
+    if (hits.length > 1) {
+      return { exit: fail({
+        code: 'ambiguous', kind: 'ambiguous', retryable: false,
+        message: `${flag}：${describeArgs([input])} 匹配到 ${hits.length} 个客服（realname/nickname 是展示名，重名正常）`,
+        hint: '把 candidates 原样交给人类选定 —— **不要自行选择**（写错人会派错工单）。选定后改用数字 id 传参',
+        candidates: hits.map((h) => ({ entity: 'staff', id: h.row.id, username: h.row.username,
+          realname: h.row.realname, nickname: h.row.nickname, role: h.row.role, status: h.row.status, matched_by: h.fields })),
+      }) }
+    }
+    const h = hits[0]!
+    const rawId = String(h.row.id)
+    let staffId: number
+    try {
+      // ⚠️ 必须用**原始字符串**过 parsePositiveInt：VARCHAR 里的
+      // `7.0000000000000001` 先 Number() 会被舍入成 7 并通过一切整数判据，
+      // 发出去的 id 与库里的值不符（同一判据只许一个实现点）。
+      staffId = parsePositiveInt(rawId, 'staff.id')
+    } catch {
+      return { exit: fail({
+        code: 'internal', kind: 'internal', retryable: false,
+        message: `本地库 staff.id 形态异常：${describeArgs([rawId])} 不是正安全整数。`
+          + '直接 Number() 会把小数尾数静默舍入（如 7.0000000000000001 → 7），'
+          + '本命令拒绝用舍入后的 id 发请求',
+        hint: '先用 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 重新同步该表，'
+          + '或改用数字 id 直接传参',
+      }) }
+    }
+    return { id: staffId, resolved: { entity: 'staff', input, id: h.row.id,
+      matched_by: h.fields, ...(ctx.stamp !== undefined ? { synchronized_at: ctx.stamp } : {}) } }
+  }
+
+  const groups = await resolveGroups(session, input)
+  if (groups.length === 0) {
+    return { exit: usageFail(`${flag}：${describeArgs([input])} 在本地库里找不到对应组`,
+      '组名用完整 `/` 路径（如 上级/下级）；先 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 同步。'
+      + '用 `' + syncStatusCommand(loc) + '` 看水位') }
+  }
+  if (groups.length > 1) {
+    return { exit: fail({
+      code: 'ambiguous', kind: 'ambiguous', retryable: false,
+      message: `${flag}：${describeArgs([input])} 匹配到 ${groups.length} 个组（裸叶子名可能跨父节点撞名）`,
+      hint: '把候选的完整路径交给人类选定 —— 不要自行选择；选定后改用数字 id 或完整路径',
+      candidates: groups.map((g) => ({ entity: 'group', id: g.ref.id, name: g.ref.name })),
+    }) }
+  }
+  const g = groups[0]!
+  const rawGroupId = String(g.ref.id)
+  let groupId: number
+  try {
+    // 与 staff 分支同一判据（唯一实现点）：原始字符串过 parsePositiveInt。
+    groupId = parsePositiveInt(rawGroupId, 'staff_groups.id')
+  } catch {
+    return { exit: fail({
+      code: 'internal', kind: 'internal', retryable: false,
+      message: `本地库 staff_groups.id 形态异常：${describeArgs([rawGroupId])} 不是正安全整数。`
+        + '直接 Number() 会静默舍入，本命令拒绝用舍入后的 id 发请求',
+      hint: '先用 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 重新同步该表，'
+        + '或改用数字 id 直接传参',
+    }) }
+  }
+  return { id: groupId, resolved: { entity: 'group', input, id: g.ref.id,
+    matched_by: [g.leaf ? 'name-leaf' : 'name'],
+    ...(ctx.stamp !== undefined ? { synchronized_at: ctx.stamp } : {}) } }
+}
