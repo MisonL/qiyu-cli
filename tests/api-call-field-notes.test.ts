@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apiCommand } from '../src/commands/api.js'
-import { callFieldNotes } from '../src/commands/api-notes.js'
+import { callFieldNotes, repairedWarningText } from '../src/commands/api-notes.js'
 
 vi.setConfig({ testTimeout: 30_000 })
 
@@ -53,7 +53,7 @@ function stubBody(body: unknown): void {
  * 才输出。它「确实会出现」由 `tests/commands/api.test.ts` 的正向用例钉住
  * （`ticket.finish` 未实测 → 必须出现），这里只登记它为条件键。
  */
-const CONDITIONAL = ['warnings', 'not_found', 'warning', 'note', 'unverified_endpoint']
+const CONDITIONAL = ['warnings', 'not_found', 'warning', 'repaired', 'note', 'unverified_endpoint']
 
 describe('api call 的图例与真实输出', () => {
   it('成功响应：非条件键都在输出里，meta 的每个键都有释义（双向）', async () => {
@@ -128,5 +128,25 @@ describe('api call 的图例与真实输出', () => {
       expect(v, `${k} 含 **`).not.toContain('**')
       expect(v, `${k} 含分隔符 ；`).not.toContain('；')
     }
+  })
+
+  it('修复报文（ticket.new.detail 畸形 follower）：repaired 与 warning 在场、not_found 缺席、释义同时在场', async () => {
+    // 设计稿 §7 f：修复成功是条件键 repaired 的唯一出现路径。CONDITIONAL 不加
+    // repaired、或 warning 释义不跟着改，这条会红 —— 两个动作必须同批。
+    const malformed = '{"code":200,"data":{"id":1,"content":"示例,123:说明",' +
+      '"follower":{5000004:"Zhang San",5000001:"Some Department-Li Si"}}}'
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(malformed, { status: 200 }))))
+    expect(await apiCommand(['call', 'ticket.new.detail', '--body', '{"ticketId":1}']), out.slice(0, 400)).toBe(0)
+    expect(meta().repaired).toBe(true)
+    // warning 与 ticket get 同一文案构造点（repairedWarningText）
+    expect(meta().warning).toBe(repairedWarningText())
+    expect(meta().not_found).toBeUndefined()
+    // 双向图例：repaired 与 warning 的释义都在 field_notes 里
+    expect(notes().repaired).toBeTruthy()
+    expect(notes().warning).toMatch(/not_found 或 repaired/)
+    // 载荷透出且正文字节不变（字符串感知定点修复的核心承诺）
+    const data = envelope().data as Record<string, any>
+    expect(data.content).toBe('示例,123:说明')
+    expect(data.follower['5000004']).toBe('Zhang San')
   })
 })

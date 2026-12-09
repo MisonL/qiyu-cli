@@ -12,7 +12,7 @@ import { loadParams } from '../core/registry/params.js'
 import { effectiveBodyParams, normalizeAliases, validateBody } from '../core/validate.js'
 import { ok, fail, usageFail, describeArgs, setPretty, EXIT } from '../output.js'
 import { localFallbackFor } from './local-fallback.js'
-import { callFieldNotes } from './api-notes.js'
+import { callFieldNotes, repairedWarningText } from './api-notes.js'
 import { GLOBAL_FLAGS, prettyAfterSubcommand, prettyPositionalProblem, REJECTED_FLAGS, renderFlagNames } from './spec-types.js'
 import type { CommandSpec, FlagSpec } from './spec-types.js'
 
@@ -757,11 +757,19 @@ async function callOne(argv: string[]): Promise<number> {
     // Agent 会把这批数据当成"我这个窗口的精确结果"向人类汇报。
     // 该接口的 note 恰恰逐字写明了这个坑，而它就在注册表里，只差没被读。
     // 只给有 note 的接口输出（`api list` 已是这个口径），保持两处一致。
+    // 修复发生时的 warning 与 ticket get 同一文案构造点（设计稿 §4.4）：
+    // 输出条件扩为 notFound || repaired；结构门保证两者不会同时出现（修复成功的
+    // payload 必然非空），这里的次序只是兜底。
+    const warningText = r.notFound
+      ? '接口返回成功但无数据'
+      : (r.repaired === true ? repairedWarningText() : undefined)
     return ok(r.payload, {
       field_notes: callFieldNotes(),
       endpoint: spec.id,
       ...(warnings.length ? { warnings } : {}),
-      ...(r.notFound ? { not_found: true, warning: '接口返回成功但无数据' } : {}),
+      ...(warningText !== undefined ? { warning: warningText } : {}),
+      ...(r.notFound ? { not_found: true } : {}),
+      ...(r.repaired === true ? { repaired: true } : {}),
       ...(spec.note ? { note: spec.note } : {}),
       // ⚠️ `verified === false` 必须在**调用时**说，不能只写在 `api list` 里
       // （2026-11-13 审计）：注册表 154 条里 74 条危险接口有 73 条未实测信封，

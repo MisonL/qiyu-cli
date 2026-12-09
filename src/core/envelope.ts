@@ -285,3 +285,176 @@ export function normalize(raw: unknown, envelope?: EnvelopeShape): Normalized {
   return { ok: codeOk, code, payload: undefined, messageText,
            notFound: codeOk && envelope !== null && envelope !== undefined && envelope !== 'D' }
 }
+
+// ————————————————————————————————————————————————————————————————
+// ticket.new.detail 的 follower 定点修复（设计稿 §4.4）
+//
+// 为什么不用上面 `repairUnquotedIntKeys` 的整段正则：正则对整段文本生效，正文
+// `content` 若恰好含 `,123:` 会被误加引号（评审探针：与畸形 follower 共存时二次
+// 解析失败），且修复面无法限定。写坏正文比修不好更糟 —— 所以这里做**字符串感知
+// 的路径定向扫描**：只在顶层 `data` 的直接子键 `follower` 的对象内部、**键位**上给
+// 裸十进制整数补引号；字符串字面量内部与其余位置一个字节都不动（输出 = 原文 +
+// 插入的引号字符）。
+//
+// 拒绝条件（一律返回 null，由调用方回落原乙类错误）：
+//   · 找不到唯一的顶层 `data`（含**重复顶层 data 键**——JSON.parse 只保留最后一个，
+//     修的可能是一份没人消费的原词）；
+//   · data 内找不到唯一的 `follower`（含重复键）/ data 或 follower 不是对象；
+//   · 键位出现非十进制形态（负数、标识符等 —— 观测到的畸形只有非负整数键）；
+//   · 修复后 JSON.parse 仍失败，或过不了结构门：根是对象、含 `code`、`data` 是
+//     **唯一数据载体**（`result`/`staffInfo` 都不在——envelope 先看 result 再看
+//     data，两载体共存时被消费的是 result）、data 非 null 对象、data.follower 为对象。
+// ————————————————————————————————————————————————————————————————
+
+/** 跳过 JSON 空白；返回下一个非空白位置。 */
+function skipWs(t: string, i: number): number {
+  while (i < t.length && (t[i] === ' ' || t[i] === '\t' || t[i] === '\n' || t[i] === '\r')) i++
+  return i
+}
+
+/** `i` 指向开引号；返回闭引号之后的位置。中途 EOF → null。 */
+function stringEnd(t: string, i: number): number | null {
+  i++
+  while (i < t.length) {
+    const c = t[i]
+    if (c === '\\') { i += 2; continue }
+    if (c === '"') return i + 1
+    i++
+  }
+  return null
+}
+
+/** 跳过一个完整的 JSON 值（字符串/对象/数组/数字/字面量）；返回其后位置。 */
+function valueEnd(t: string, i: number): number | null {
+  i = skipWs(t, i)
+  const c = t[i]
+  if (c === undefined) return null
+  if (c === '"') return stringEnd(t, i)
+  if (c === '{' || c === '[') {
+    let depth = 0
+    while (i < t.length) {
+      const ch = t[i]
+      if (ch === '"') {
+        const e = stringEnd(t, i)
+        if (e === null) return null
+        i = e
+        continue
+      }
+      if (ch === '{' || ch === '[') depth++
+      else if (ch === '}' || ch === ']') {
+        depth--
+        if (depth === 0) return i + 1
+      }
+      i++
+    }
+    return null
+  }
+  // 数字/true/false/null：扫到结构分隔符或空白为止（宽容：畸形只可能出现在
+  // follower 对象内部，而那里我们不经过本函数）。
+  while (i < t.length && !',}] \t\n\r'.includes(t[i])) i++
+  return i
+}
+
+interface Member { key: string; valueStart: number }
+
+/**
+ * 把一个对象的成员枚举成 `{key, valueStart}`（键必须是字符串字面量。
+ * 畸形裸键只可能出现在 data.follower 内部，而那条路径不走本函数）。宽容但不发明：
+ * 结构不符 → null。
+ */
+function objectMembers(t: string, start: number): Member[] | null {
+  if (t[start] !== '{') return null
+  const members: Member[] = []
+  let i = start + 1
+  for (;;) {
+    i = skipWs(t, i)
+    if (t[i] === '}') return members
+    if (t[i] !== '"') return null
+    const ke = stringEnd(t, i)
+    if (ke === null) return null
+    let key: string
+    try { key = JSON.parse(t.slice(i, ke)) as string } catch { return null }
+    i = skipWs(t, ke)
+    if (t[i] !== ':') return null
+    const vs = skipWs(t, i + 1)
+    const ve = valueEnd(t, vs)
+    if (ve === null) return null
+    members.push({ key, valueStart: vs })
+    i = skipWs(t, ve)
+    if (t[i] === ',') { i++; continue }
+    if (t[i] === '}') return members
+    return null
+  }
+}
+
+/**
+ * 对 `ticket.new.detail` 的畸形响应体做定点修复并重解析。
+ * 返回：通过结构门的根对象；任一条件不满足 → null（调用方按原乙类处理）。
+ * ⚠️ 只表示**外层重解析成功**，不承诺数据语义无损（调用方据此给出 repaired 标记）。
+ */
+export function tryRepairDetailFollower(text: string): unknown | null {
+  const top = objectMembers(text, skipWs(text, 0))
+  if (top === null) return null
+  const datas = top.filter((m) => m.key === 'data')
+  if (datas.length !== 1) return null
+  const dataStart = skipWs(text, datas[0].valueStart)
+  if (text[dataStart] !== '{') return null
+  const dataMembers = objectMembers(text, dataStart)
+  if (dataMembers === null) return null
+  const followers = dataMembers.filter((m) => m.key === 'follower')
+  if (followers.length !== 1) return null
+  const fStart = skipWs(text, followers[0].valueStart)
+  if (text[fStart] !== '{') return null
+
+  // follower 对象体：逐成员遍历；键位上的裸十进制整数补引号。
+  const insertions: number[] = []
+  let i = fStart + 1
+  for (;;) {
+    i = skipWs(text, i)
+    const c = text[i]
+    if (c === '}') break
+    if (c === ',') { i++; continue }
+    if (c === '"') {
+      const end = stringEnd(text, i)
+      if (end === null) return null
+      i = end
+    } else if (c >= '0' && c <= '9') {
+      let j = i
+      while (j < text.length && text[j] >= '0' && text[j] <= '9') j++
+      // 键位上的裸整数：数字前后各插一个引号；下一非空白必须是冒号（否则不是键位）。
+      if (text[skipWs(text, j)] !== ':') return null
+      insertions.push(i, j)
+      i = j
+    } else {
+      return null
+    }
+    i = skipWs(text, i)
+    if (text[i] !== ':') return null
+    const ve = valueEnd(text, skipWs(text, i + 1))
+    if (ve === null) return null
+    i = ve
+  }
+
+  let out = ''
+  let prev = 0
+  for (const pos of insertions) {
+    out += text.slice(prev, pos) + '"'
+    prev = pos
+  }
+  out += text.slice(prev)
+
+  let root: unknown
+  try { root = JSON.parse(out) } catch { return null }
+
+  // 结构门（设计稿 §4.4）：修复只对已登记的详情形状负责。
+  if (typeof root !== 'object' || root === null || Array.isArray(root)) return null
+  const o = root as Record<string, unknown>
+  if (!('code' in o)) return null
+  if ('result' in o || 'staffInfo' in o) return null
+  if (!('data' in o)) return null
+  const d = o.data
+  if (typeof d !== 'object' || d === null || Array.isArray(d)) return null
+  const f = (d as Record<string, unknown>).follower
+  if (typeof f !== 'object' || f === null || Array.isArray(f)) return null
+  return root
+}

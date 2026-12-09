@@ -47,7 +47,13 @@ export function callFieldNotes(): Record<string, string> {
       + 'staffInfo 形状恒不置位。'
       + '⚠️ 只覆盖结构性为空：业务为空（如 ticket.search 查到 0 条返回 {total:0,tickets:[]}）'
       + '不会置位 —— 没有 not_found 不等于有数据',
-    warning: '与 not_found 同时出现的一句话说明（固定文案）',
+    warning: '随 not_found 或 repaired 出现的一句话说明（固定文案）：前者的文案是'
+      + '「接口返回成功但无数据」，后者见 repaired',
+    repaired: 'true = 响应体 JSON 解析失败后，经「未加引号整数键」的定点修复重解析成功'
+      + '（仅登记了该能力的端点会出现，当前只有 ticket.new.detail）。'
+      + '修复只动顶层 data.follower 对象内部的裸整数键键位，字符串字面量与其余字节零改动。'
+      + '⚠️ 它只表示外层重解析成功，不承诺数据语义无损 —— 请把本响应的字段当作'
+      + '「结构可能被修复过」的数据来用。与 warning 同时出现（固定文案）。',
     unverified_endpoint: 'true = 该接口的响应信封形状从未实测（注册表 `verified:false`），'
       + '本次的 `not_found` 判定、`data` 解包与错误分类都只有文档依据。'
       + '具体后果：整条 200 响应没有载荷键时，信封未实测的接口不判 not_found —— '
@@ -67,4 +73,12 @@ export function callFieldNotes(): Record<string, string> {
     note: '该接口的已知坑（来自注册表，只在登记了 note 的接口上出现）。'
       + '⚠️ 它是静态说明、不是本次调用的结果',
   }
+}
+
+/**
+ * 修复发生时的固定 warning 文案 —— 设计稿 §4.4：`api call` 与 `ticket get` 必须用
+ * **同一个构造点**产出同一句话（同一 call 路径一个口径，不搞两入口两套说法）。
+ */
+export function repairedWarningText(): string {
+  return '响应体含未加引号的整数键，已定点修复后重解析（仅表示外层重解析成功，不承诺数据语义无损）'
 }

@@ -1,7 +1,7 @@
 // src/core/http.ts
 import { signedQuery } from './sign.js'
 import { classify, type QiyuError } from './errors.js'
-import { normalize } from './envelope.js'
+import { normalize, tryRepairDetailFollower } from './envelope.js'
 import { TokenBucket, limitFor, registeredRateLimit, type RateLimit } from './ratelimit.js'
 import { redact, type Credentials } from './credentials.js'
 import type { EndpointSpec } from './registry/index.js'
@@ -65,6 +65,12 @@ export interface CallResult {
   messageText: string
   /** 「成功但查无此物」——由注册表的 envelope 形状判定，见 envelope.ts */
   notFound: boolean
+  /**
+   * `true` = 响应体 JSON 解析失败后，经「未加引号整数键」的**定点修复**重解析成功
+   * （设计稿 §4.4；仅登记了 `repairUnquotedIntKeys` 的端点会出现）。
+   * ⚠️ 只表示外层重解析成功，**不承诺数据语义无损**；正常报文时该键缺席。
+   */
+  repaired?: true
 }
 
 /**
@@ -383,16 +389,41 @@ export async function call(
     }
 
     let raw: unknown
+    let repaired = false
+    // 读取替换（设计稿 §4.4）：res.text() + JSON.parse 两段，替代原先唯一的
+    // res.json() 读取点。**分类逻辑完全不动** —— 下面的处理块仍按异常类型分流
+    // （SyntaxError → 乙；其余，含 text() 的 TimeoutError/AbortError/TypeError
+    // 与极端解析错误 → 甲），所以替换对甲/乙两类行为逐字等价（评审轮一用 Node 24
+    // 原生 Response 合成探针验证过 BOM 解码与两路异常一致）。
+    let text: string | undefined
+    let parseError: unknown
     try {
-      // 读取替换（设计稿 §4.4）：res.text() + JSON.parse 两段，替代原先唯一的
-      // res.json() 读取点。**分类逻辑完全不动** —— 下面的 catch 仍按异常类型分流
-      // （SyntaxError → 乙；其余，含 text() 的 TimeoutError/AbortError/TypeError
-      // 与极端解析错误 → 甲），所以替换对甲/乙两类行为逐字等价（评审轮一用 Node 24
-      // 原生 Response 合成探针验证过 BOM 解码与两路异常一致）。JSON.parse 的错误
-      // 恰好是 SyntaxError —— 两段读在同一 try 内不改变判据。
-      const text = await res.text()
-      raw = JSON.parse(text)
+      text = await res.text()
     } catch (e) {
+      parseError = e
+    }
+    if (parseError === undefined) {
+      try {
+        raw = JSON.parse(text as string)
+      } catch (e) {
+        parseError = e
+      }
+    }
+    // 定点修复门（设计稿 §4.4）：乙类（SyntaxError）+ HTTP **2xx** + 端点登记了
+    // repairUnquotedIntKeys 三者同时满足才尝试。非 2xx 不修 —— 评审探针：HTTP 429
+    // 携带「可修复」的 200 详情体时，若先修再走正常路径，会把限流误报成成功。
+    // 修复失败一律回落下面的原乙类分派（错误文案保持「响应不是合法 JSON」）。
+    if (parseError instanceof SyntaxError && text !== undefined &&
+        res.status >= 200 && res.status < 300 && spec.repairUnquotedIntKeys === true) {
+      const fixed = tryRepairDetailFollower(text)
+      if (fixed !== null) {
+        raw = fixed
+        repaired = true
+        parseError = undefined
+      }
+    }
+    if (parseError !== undefined) {
+      const e = parseError
       // ⚠️ 走到这里的原因有**两大类**，判据不能只看 HTTP 状态码：
       //
       //  【甲】响应体读取本身失败（不是"body 不是 JSON"）—— `res.text()` 抛
@@ -568,7 +599,7 @@ export async function call(
       // 脱敏结果原样冲掉，脱敏形同虚设。
       throw Object.assign(new Error(), err, { message: redact(err.message, creds) })
     }
-    return norm
+    return repaired ? { ...norm, repaired: true } : norm
   }
 }
 
