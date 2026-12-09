@@ -2059,6 +2059,7 @@
     "auth": "checksum",
     "verified": true,
     "envelope": "A",
+    "repairUnquotedIntKeys": true,
     "category": "工单系统",
     "note": "成功信封已实测（2026-10-30）：`{code:200, data:{…}}`（data 是工单对象，含 attachments/content/customField/follower/questionType 等），顶层只有 code 与 data、没有 message；失败路径与 ticket.log 相同（14106 Invalid worksheet）。⚠️ `follower` 在本端点是**对象**、在 ticket.list 行里却是**字符串**（同名字段形状随命令不同）。⚠️ 此前记载历史工单的 follower 可能含**整数键未加引号**的畸形 JSON（会让整个响应体 JSON.parse 失败，信封层的修复只覆盖 message 载荷、覆盖不到它）；本次 5 个样本（含最早 19 张工单里 follower 非空者）全部解析正常，未复现。"
   },

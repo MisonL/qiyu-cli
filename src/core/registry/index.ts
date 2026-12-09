@@ -49,6 +49,14 @@ export interface EndpointSpec {
    */
   maxWindowDays?: number
   /**
+   * 读族 follower 定点修复的开关（设计稿 §4.4）：HTTP 200 且响应体 JSON.parse 失败时，
+   * 允许按 JSON 路径在顶层 `data.follower` 对象内部给裸整数键补引号后重解析
+   * （`ticket.new.detail` 的历史畸形报文；结构门只认 `data` 唯一数据载体）。
+   * **只接受字面量 true**；省略 = 关闭修复。显式 `false` 也拒 —— 「未输出该键」与
+   * 「输出 false」两种写法表达同一语义，只留一种：关掉修复必须删键，diff 里看得见。
+   */
+  repairUnquotedIntKeys?: true
+  /**
    * 文档页所属分组（Apifox 目录路径，如 `工单系统`、`机器人/知识库管理`）。
    * 来源是生成脚本抓取的 `x-apifox-folder`；**不是稳定契约** —— 厂商可能随时
    * 调整文档目录结构。4 个文档外接口（export.session 一族）没有该键。
@@ -182,6 +190,15 @@ export function loadSpecs(raw: unknown): EndpointSpec[] {
             `（省略 = 文档页无分组）；不接受 null。实际是 ${JSON.stringify(o.category)}。`,
         )
       }
+    }
+    // ⚠️ 修复开关的判据与 maxWindowDays/category 同型：`null !== undefined`，
+    // 不校验会漏到调用方。修复只对详情形状负责（结构门只认 data.follower），多开
+    // 一条会让别的端点的畸形报文也进修复分支 —— 值必须在加载时钉死为字面量 true。
+    if (o.repairUnquotedIntKeys !== undefined && o.repairUnquotedIntKeys !== true) {
+      throw new Error(
+        `specs.json[${o.id}] 的 repairUnquotedIntKeys 只接受字面量 true，或整个省略该键` +
+          `（省略 = 关闭修复）；不接受 false/null。实际是 ${JSON.stringify(o.repairUnquotedIntKeys)}。`,
+      )
     }
     // ⚠️ 入站推送（`direction: 'inbound'`）是七鱼回调我方，**不存在可主动调用的 URL**。
     // 它的 path 是占位符 `"/"`（truthy），上面那条 `callable && !path` 拦不住它 ——

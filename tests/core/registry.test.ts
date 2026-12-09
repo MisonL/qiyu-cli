@@ -163,6 +163,16 @@ describe('注册表', () => {
     expect(note, 'note 必须提到 90 天跨度硬限').toMatch(/90/)
   })
 
+  it('repairUnquotedIntKeys 经真实 byId 直达运行时，且全表仅 ticket.new.detail 一家', () => {
+    // 读族 follower 定点修复的开关（设计稿 §4.4 交付链的第 3 步）——属性从 attrs.json
+    // 经 lib.mjs 投影进 specs.json、由 loadSpecs 校验、byId 直达调用方。
+    // ⚠️ 用全表遍历钉住「仅此一家」：多开一条会让别的端点的畸形报文也进修复分支，
+    // 而修复只对详情形状负责（结构门只认 data.follower）。
+    expect(byId('ticket.new.detail').repairUnquotedIntKeys).toBe(true)
+    const on = allEndpoints().filter((e) => e.repairUnquotedIntKeys !== undefined)
+    expect(on.map((e) => e.id)).toEqual(['ticket.new.detail'])
+  })
+
   it('未实测过信封的接口，envelope 为 null 而不是猜一个', () => {
     expect(byId('message.send').envelope).toBeNull()
     expect(byId('settings.wxTemplates').envelope).toBeNull()
@@ -723,6 +733,18 @@ describe('loadSpecs —— 加载期校验（唯一挡住门禁 fail-open 的地
     // 反向：省略合法（4 个文档外接口没有文档页）、正常值合法
     expect(() => loadSpecs([base])).not.toThrow()
     expect(() => loadSpecs([{ ...base, category: '工单系统' }])).not.toThrow()
+  })
+
+  it('repairUnquotedIntKeys 只接受字面量 true —— false/null/字符串在加载时炸', () => {
+    // 设计稿 §4.4：省略即关闭；存在时必须是布尔 true。显式 false 也拒 ——
+    // 「未输出该键」与「输出 false」两种写法表达同一语义，只留一种；将来谁想关掉
+    // 修复，必须删键而不是改值，diff 里看得见"这条端点的修复被撤了"。
+    expect(() => loadSpecs([base])).not.toThrow()
+    expect(() => loadSpecs([{ ...base, repairUnquotedIntKeys: true }])).not.toThrow()
+    for (const bad of [false, null, 'true', 1]) {
+      expect(() => loadSpecs([{ ...base, repairUnquotedIntKeys: bad }]), String(bad))
+        .toThrow(/repairUnquotedIntKeys/)
+    }
   })
 
   it('loadSpecs 的抛错消息不得含 Markdown —— 崩溃栈也是纯文本通道', () => {

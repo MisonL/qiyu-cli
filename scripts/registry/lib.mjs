@@ -213,12 +213,17 @@ export function validateOverrides(tables, knownPageIds, knownIds) {
     if (a.envelope !== undefined && a.envelope !== null && a.verified !== true) {
       throw new Error(`attrs.json[${id}] 登记了 envelope 却未标 verified:true —— 没实测过就不该登记形状`)
     }
+    // ⚠️ 与 loadSpecs 的运行期校验同一判据（字面量 true；省略 = 关闭）：两处必须
+    // 同时拦住，否则 attrs.json 里写了 false 的端点会经投影链静默关闭修复。
+    if (a.repairUnquotedIntKeys !== undefined && a.repairUnquotedIntKeys !== true) {
+      throw new Error(`attrs.json[${id}] 的 repairUnquotedIntKeys 只接受字面量 true，或整个省略（省略 = 关闭修复）：${JSON.stringify(a.repairUnquotedIntKeys)}`)
+    }
   }
 }
 
 /** EndpointSpec 的字段顺序 —— 固定顺序才有稳定的 diff。 */
 const FIELD_ORDER = ['id','pageId','title','method','path','direction','callable','dangerous',
-                     'auth','verified','envelope','maxWindowDays','category','note']
+                     'auth','verified','envelope','repairUnquotedIntKeys','maxWindowDays','category','note']
 
 /**
  * @typedef {Object} GeneratedSpec
@@ -233,6 +238,7 @@ const FIELD_ORDER = ['id','pageId','title','method','path','direction','callable
  * @property {'checksum'|'eventType'|'none'} auth
  * @property {boolean} verified
  * @property {'A'|'B'|'C'|'D'|'D-nf'|'M'|null} envelope
+ * @property {true} [repairUnquotedIntKeys]
  * @property {number} [maxWindowDays]
  * @property {string|null} [category]
  * @property {string} [note]
@@ -282,6 +288,7 @@ export function applyOverrides(raw, tables, usedIds = new Set()) {
     auth,
     verified,
     envelope,
+    ...(a.repairUnquotedIntKeys !== undefined ? { repairUnquotedIntKeys: a.repairUnquotedIntKeys } : {}),
     ...(a.maxWindowDays !== undefined ? { maxWindowDays: a.maxWindowDays } : {}),
     category: a.category ?? raw.folder,
     ...(a.note !== undefined ? { note: a.note } : {}),

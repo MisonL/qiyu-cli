@@ -205,6 +205,19 @@ describe('validateOverrides', () => {
       .toThrow(/verified/)
   })
 
+  it('repairUnquotedIntKeys 只接受字面量 true —— 生成脚本侧同一条判据', () => {
+    const okTables = { ids: { 'api-1': 'a.b' }, paths: {}, attrs: {
+      'a.b': { dangerous: false, verified: true, envelope: 'A', repairUnquotedIntKeys: true },
+    } }
+    expect(() => validateOverrides(okTables, new Set(['api-1']))).not.toThrow()
+    // 省略合法（关闭修复）；其余写法一律拒 —— 与 loadSpecs 的运行期校验同一判据，
+    // 两处必须同时拦住，否则 attrs.json 里写了 false 的端点会经投影链静默关闭修复。
+    for (const bad of [false, null, 'true', 1]) {
+      const t = { ids: { 'api-1': 'a.b' }, paths: {}, attrs: { 'a.b': { repairUnquotedIntKeys: bad } } }
+      expect(() => validateOverrides(t, new Set(['api-1'])), String(bad)).toThrow(/repairUnquotedIntKeys/)
+    }
+  })
+
   it('合法的三张表通过', () => {
     expect(() => validateOverrides(
       { ids: { 'api-1': 'a.b' }, paths: { 'api-2': null },
@@ -240,6 +253,19 @@ describe('applyOverrides', () => {
     const a = parsePage(load('10845464'), 'api-10845464')
     expect(() => applyOverrides(a, { ids: {}, paths: {}, attrs: {} }, new Set(['message.send'])))
       .toThrow(/id 冲突/)
+  })
+
+  it('repairUnquotedIntKeys 透传进 spec 并紧排 envelope 之后；省略时 spec 不带该键', () => {
+    const page = parsePage(load('10845443'), 'api-10845443')
+    const { spec } = applyOverrides(page, {
+      ids: {}, paths: {}, attrs: { 'tag.all': { repairUnquotedIntKeys: true } },
+    })
+    expect(spec.repairUnquotedIntKeys).toBe(true)
+    const keys = Object.keys(spec)
+    expect(keys.indexOf('repairUnquotedIntKeys')).toBe(keys.indexOf('envelope') + 1)
+    // 省略 = 关闭：键整个不出现（FIELD_ORDER 只重排、不补键；「有键但为 false」非法）
+    const { spec: bare } = applyOverrides(page, TABLES)
+    expect('repairUnquotedIntKeys' in bare).toBe(false)
   })
 
   it('入站覆盖生效：direction/callable/auth', () => {
