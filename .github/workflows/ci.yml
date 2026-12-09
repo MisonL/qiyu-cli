@@ -16,6 +16,8 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # 正常全程约 4–6 分钟；挂死时 30 分钟见红，而不是 GitHub 默认的 6 小时。
+    timeout-minutes: 30
     # C2-pg：集成批需要真 PostgreSQL ≥16；service 容器只对 job 内可见，无真实凭据。
     services:
       postgres:
@@ -94,6 +96,8 @@ jobs:
   # 完整 auth login 全链（含首次登录无 ~/.config）在 Windows 真机手工执行，不在 CI 里。
   test-windows:
     runs-on: windows-latest
+    # 同 test job：正常数分钟，挂死 30 分钟见红。
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
