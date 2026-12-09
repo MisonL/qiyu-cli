@@ -89,6 +89,7 @@ qiyu sync status
 | 刚刚发生的事、单条记录明细 | 实时 API | `qiyu api list` 找接口 → `qiyu api call <接口id>` |
 | 知识库检索/看一条知识/看分类树（实时） | 实时 API（知识库语义命令） | `qiyu kb search`（三条子命令，见 `qiyu kb detail --help`） |
 | 只有人名/组名，要拿 id 去查或指派 | 本地同步库（名称解析，零外呼） | `qiyu resolve --name <名字>` |
+| 工单检索/详情/操作日志/保存视图（列表、筛选器、计数，实时） | 实时 API（ticket 读命令，只读、无 `--yes`） | `qiyu ticket search`（另有 get/logs/list/filters/count，见 `qiyu ticket search --help`） |
 | 工单的建/回/关/重开/转交/认领/改字段/催单/关注（10 条语义命令） | 实时 API（ticket 写命令，--yes 门禁 + preview） | `qiyu ticket create`（另有 reply/finish/reopen/transfer/apply/modify/reminder/followers/batch-modify，见 `qiyu ticket create --help`） |
 | 其他写操作（未包成语义命令的接口） | 实时 API（有确认闸门） | `qiyu api call <接口id> --body <JSON>` |
 | 本地库里没有要的表 | 先补同步，或走实时 API | `qiyu db tables` 确认 → `qiyu sync run` 或 `qiyu api call <接口id>` |
@@ -108,16 +109,23 @@ qiyu sync status
   响应没有 `total`/`isEnd`）；本地的知识库表是**企业级全量并集**，且「行数 ≠ 知识条数」
   （相似问占多数，见 metrics.md）。两者不要互相推断。
 - `qiyu kb search` / `qiyu kb detail` / `qiyu kb categories` 都要求 `--robot-id`，该编号必须由人类提供（见 setup.md）。
-- **工单写操作优先用 `qiyu ticket create` 等 10 条语义子命令，不要用 `api call` 手拼 ticket 写接口**。三条纪律：
+- **工单查询优先用 `qiyu ticket search` 等读族六条（search/get/logs/list/filters/count，实时只读、无 `--yes`），不要用 `api call` 手拼 ticket 读接口**。search 的创建/操作两条时间轴、op 轴的成对与跨度纪律由命令校验（手拼 body 会把 `opEnd:0`、倒序对发出去并拿到合法的全量响应）；分页与限流口径见 `qiyu ticket search --help`。
+- **工单写操作优先用 `qiyu ticket create` 等 10 条语义子命令，不要用 `api call` 手拼 ticket 写接口**。四条纪律：
   ① 未给 `--yes` 时命令**不发请求**，返回退出码 4 + `error.preview`（将要发送的完整请求体）——
   把 preview 与目标复述给人类，得到许可后才加 `--yes`，**绝不自动追加**；
   ② 写端点的响应信封从未实测：`ok:true` 只代表 HTTP 200 且按宽松规则解包成功，**不代表工单状态
-  符合预期**（服务端把限流/错误塞进纯文本 message 时可能显示成功）——写完务必用只读接口
-  （`qiyu ticket create` 后查 `api call ticket.search` 或本地表）复核结果；
+  符合预期**（服务端把限流/错误塞进纯文本 message 时可能显示成功）——写完务必用读族命令
+  （`qiyu ticket get --ticket-id <id>` / `qiyu ticket logs --ticket-id <id>` / `qiyu ticket search`）
+  或本地表复核结果；
   ③ `--staff`/`--assignee`/`--group`/`--follower` 的名字解析走**本地同步快照**，id 可能已失效
   （离职/调组）——需要最新时先 `qiyu sync run`；重名返回 `kind: ambiguous` + 候选、**拒绝发送**，
   把候选交给人类选定后改用数字 id。确认后重跑会**重新解析**名字（快照可能已变）——
-  最稳的做法是确认后把名字换成 `preview` 里的数字 id 再重跑。
+  最稳的做法是确认后把名字换成 `preview` 里的数字 id 再重跑；
+  ④ **复核沿用写命令的凭证上下文**：写命令用了 `--profile <档>` 的，复核命令带同一个
+  `--profile <档>`；没显式给档时，`QIYU_PROFILE` 与默认档在写与复核两个进程里必须一致；
+  用环境凭证（`QIYU_APP_KEY`/`QIYU_APP_SECRET`）的，复核时保持环境变量不变。读族
+  search/get/logs 的 `--profile` **仅凭证选档**（不读写本地库），与写命令的选档语义对齐——
+  换了档等于换了租户，会查不到刚写的工单或查到别人的。
 
 ## 输出与退出码
 

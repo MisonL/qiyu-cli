@@ -13,6 +13,7 @@ import { skillCommand } from '../../src/commands/skill.js'
 import { kbCommand } from '../../src/commands/kb.js'
 import { resolveCommand } from '../../src/commands/resolve.js'
 import { ticketCommand } from '../../src/commands/ticket.js'
+import { TICKET_READ_SPECS } from '../../src/commands/ticket-read.js'
 import { SKILL_SPECS } from '../../src/commands/skill-specs.js'
 import { DB_PATH_HELP } from '../../src/commands/store-flags.js'
 import { run } from '../../src/cli.js'
@@ -60,7 +61,7 @@ describe('--db 的相对路径语义必须在各命令 --help 里写明（2026-1
 })
 
 describe('COMMAND_TREE', () => {
-  it('覆盖全部 35 条叶命令（含 skill 三条、auth 两条、kb 三条、resolve 一条、ticket 十条、sync 七条）', () => {
+  it('覆盖全部 41 条叶命令（含 skill 三条、auth 两条、kb 三条、resolve 一条、ticket 十六条、sync 七条）', () => {
     // 16 → 19：`skill install/check/where` 是 cli.ts 正式注册的真实命令，此前不在树里，
     // 正文写 `` `qiyu skill install` `` 会被 check 判 unknown_command、退 1（假阳性）。
     // 19 → 20：G1 交付 `auth login`（此前只有 `auth whoami`）。
@@ -68,14 +69,16 @@ describe('COMMAND_TREE', () => {
     // 与 `resolve`（本地库名称解析，§9.4 读侧化）。
     // 24 → 34：2026-12-01 工单写族（G2b）—— 10 条 ticket 写端点。
     // 34 → 35：2026-12-04 月报取数 —— `sync coverage`（本地覆盖自检）。
+    // 35 → 41：2026-12-10 工单实时读族 —— search/get/logs/list/filters/count。
     expect(paths).toEqual([
       'api call', 'api list', 'api schema', 'auth login', 'auth whoami', 'db describe', 'db tables',
       'kb categories', 'kb detail', 'kb search',
       'query', 'resolve', 'skill check', 'skill install', 'skill where', 'stats fields',
       'store init', 'store status',
       'sync coverage', 'sync install', 'sync run', 'sync status', 'sync tasks', 'sync uninstall', 'sync verify',
-      'ticket apply', 'ticket batch-modify', 'ticket create', 'ticket finish', 'ticket followers',
-      'ticket modify', 'ticket reminder', 'ticket reopen', 'ticket reply', 'ticket transfer',
+      'ticket apply', 'ticket batch-modify', 'ticket count', 'ticket create', 'ticket filters',
+      'ticket finish', 'ticket followers', 'ticket get', 'ticket list', 'ticket logs',
+      'ticket modify', 'ticket reminder', 'ticket reopen', 'ticket reply', 'ticket search', 'ticket transfer',
     ])
   })
   it('每条 spec 都带 --help/-h，且 rejected 为空（G1 起 --pretty 已实现、机制保留）', () => {
@@ -124,8 +127,15 @@ describe('COMMAND_TREE', () => {
     }
     const extra = readFileSync(join(srcRoot, 'sync-run.ts'), 'utf8')
     const shared = readFileSync(join(srcRoot, 'spec-types.ts'), 'utf8')
+    // 读族六条的 flag 声明在 `ticket-read.ts`（与写族 `ticket.ts` 分文件、同属 ticket 命令组）。
+    // 按**完整子命令路径**选声明文件，不按顶层命令名一刀切 —— 否则读族的
+    // `--since`/`--ticket-id` 会去 `ticket.ts` 里找字面量，必然假红。
+    const readPaths = new Set(TICKET_READ_SPECS.map((s) => s.path.join(' ')))
     for (const s of COMMAND_TREE) {
-      const file = s.path[0] === 'sync' && s.path[1] === 'run' ? extra : readFileSync(join(srcRoot, fileOf[s.path[0]]), 'utf8')
+      const key = s.path.join(' ')
+      const file = s.path[0] === 'sync' && s.path[1] === 'run' ? extra
+        : readPaths.has(key) ? readFileSync(join(srcRoot, 'ticket-read.ts'), 'utf8')
+          : readFileSync(join(srcRoot, fileOf[s.path[0]]), 'utf8')
       for (const f of s.flags) {
         if (GLOBAL_FLAGS.some((g) => g.name === f.name)) continue
         const target = sharedSource[f.name] === undefined ? file : shared

@@ -141,6 +141,12 @@ describe('skill 文档', () => {
         file: 'protocols.md',
         pattern: /mysql 后端同理由连接级 `GET_LOCK` 命名锁/,
       },
+      {
+        since: 10,
+        name: '工单读族：路由表指向 ticket 读命令，写后复核沿用写命令的凭证上下文',
+        file: 'SKILL.md',
+        pattern: /`qiyu ticket search`/,
+      },
     ]
 
     it('标记条数 == 契约号 - 1（版本 1 为初版，无标记）', () => {

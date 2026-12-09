@@ -58,17 +58,22 @@
 - 定时任务生成（crontab / launchd / systemd / Task Scheduler）
 - 配套 skill（Agent 手册）
 
-> **⚠️ 交付状态（2026-12-01 回写；首版注 2026-10-30、2026-11-30 更新）**：本节是**范围声明**，不是交付清单 —— 两者曾被混读。
+> **⚠️ 交付状态（2026-12-01 回写、2026-12-10 补读族；首版注 2026-10-30、2026-11-30 更新）**：本节是**范围声明**，不是交付清单 —— 两者曾被混读。
 > 本阶段交付了前六个子项目（见 README「当前状态」）：鉴权与签名层、通用 API 逃生通道、
 > 本地数据仓库、同步引擎、Agent 查询接口与只读沙箱、配套 skill，外加本地数据库自描述
 > （`db tables` / `db describe`）与定时任务生成（`sync install` / `sync uninstall`）。
-> **两条**语义化命令**均已交付**，但**形态与原清单不同，不要合并读**：
+> **语义化命令均已交付**，但**形态与原清单不同，不要合并读**：
 > · **工单领域的语义化命令** —— **已交付**（2026-12-01，G2b）：`qiyu ticket` 的 10 条写子命令
 >   （create/reply/finish/reopen/transfer/apply/modify/reminder/followers/batch-modify，逐一对应
 >   registry 的 10 条 ticket 写端点），带 `--yes` 门禁 + `preview` 预发送体、名称解析（复用
 >   `resolve` 判据）与 `unverified_endpoint` 诚实标注。⚠️ 写端点的响应信封**从未实测**
 >   （envelope:null）；真实建单 E2E 与 GET 路由探针按 spec（2026-12-01 工单写命令族设计 §9）
 >   仍待用户单独授权。设计详见 `docs/superpowers/specs/2026-12-01-工单写命令族-design.md`。
+> · **工单领域的读命令（实时查询）** —— **已交付**（2026-12-10）：`qiyu ticket` 的 6 条只读子命令
+>   （search/get/logs/list/filters/count，逐一对应已实测的 6 条 ticket 只读端点），带双时间轴
+>   语义校验、容器形态校验（原始数词层拒绝舍入陷阱）与短读说明；**只读、无 `--yes`**，
+>   限流出口不消费本地回退建议。设计详见
+>   `docs/superpowers/specs/2026-12-09-工单实时读命令族-design.md`。
 > **数据两条通道仍然成立**（语义命令只是包装）：工单的**数据**都能拿到 —— 远程走
 > `api call <接口 id>`（如 `v2/ticket/search`），落库后走 `query --table` / `query --sql`
 > （`tickets` / `ticket_logs` 等都在 `TABLES` 里、都有对应同步任务）。

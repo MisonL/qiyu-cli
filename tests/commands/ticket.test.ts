@@ -300,3 +300,77 @@ describe('ticket —— 通用行为', () => {
     }
   })
 })
+
+// ————————————————————————————————————————————————————————————————
+// Task 9：组级集成 —— 读写两族共用 `ticket` 组入口（单一分派点）
+// ————————————————————————————————————————————————————————————————
+//
+// 背景：读族六条（search/get/logs/list/filters/count）的实现在 `ticket-read.ts`，
+// 但真实 CLI 只有 `ticket: ticketCommand` 一个入口（cli.ts）。组级帮助、未知子命令
+// 清单、`--pretty` 前缀诊断必须合并两族声明 —— 否则 `qiyu ticket search` 在真实
+// CLI 里是「未知子命令」，读族等于没接线。
+describe('ticket 组级：读写两族合并声明', () => {
+  const READ_SUBS = ['search', 'get', 'logs', 'list', 'filters', 'count']
+
+  it('组 --help 接受读族 flag（--op-since），未知 flag 仍退出 2', async () => {
+    // 合并前：`ticket --help --op-since 1d` 因 --op-since 不在写族声明里退出 2。
+    out = ''; err = ''
+    expect(await ticketCommand(['--help', '--op-since', '1d'])).toBe(0)
+    expect(out).toContain('--op-since')
+    // 合并后未知 flag 仍必须被拦（合并不能变成「什么都认」）。
+    out = ''; err = ''
+    expect(await ticketCommand(['--help', '--zzz-nope'])).toBe(2)
+    expect(err).toContain('--zzz-nope')
+  })
+
+  it('组 --help 正文含两族 usage（写族 create + 读族 search 同在）', async () => {
+    out = ''; err = ''
+    expect(await ticketCommand(['--help'])).toBe(0)
+    expect(out).toContain('create')
+    expect(out).toContain('search')
+    expect(out).toContain('--ticket-id')
+  })
+
+  it('读族子命令经 ticketCommand 分派：叶级 --help 写明 --profile 的凭证作用', async () => {
+    for (const sub of ['search', 'get', 'logs']) {
+      out = ''; err = ''
+      expect(await ticketCommand([sub, '--help']), sub).toBe(0)
+      expect(out, sub).toContain('--profile')
+      expect(out, sub).toContain('仅凭证')
+    }
+  })
+
+  it('search/get/logs 叶级拒绝 --db/--backend（全 id、不打开业务库，不留死参数）', async () => {
+    for (const sub of ['search', 'get', 'logs']) {
+      for (const flag of ['--db', '--backend']) {
+        out = ''; err = ''
+        expect(await ticketCommand([sub, flag, 'x', '--zzz-nope']), `${sub} ${flag}`).toBe(2)
+        expect(err, `${sub} ${flag}`).toContain('未知参数')
+        expect(err, `${sub} ${flag}`).toContain(flag)
+      }
+    }
+  })
+
+  it('无子命令与未知子命令的可用列表都含读族六条', async () => {
+    out = ''; err = ''
+    expect(await ticketCommand([])).toBe(2)
+    for (const sub of READ_SUBS) expect(err, `无子命令缺 ${sub}`).toContain(sub)
+    expect(err).toContain('create')
+
+    out = ''; err = ''
+    expect(await ticketCommand(['serch'])).toBe(2)
+    for (const sub of READ_SUBS) expect(err, `未知子命令缺 ${sub}`).toContain(sub)
+    expect(err).toContain('create')
+  })
+
+  it('--pretty 前缀诊断读合并声明：读族子命令合法（打印帮助），未知子命令仍 2', async () => {
+    // 合并前：`ticket --pretty search --help` 因 search 不在写族子命令集合里，
+    // 被 prettyPositionalProblem 判「未知参数：'search'」退出 2。
+    out = ''; err = ''
+    expect(await ticketCommand(['--pretty', 'search', '--help'])).toBe(0)
+    expect(out).toContain('仅凭证') // 合并帮助里读族 usage 在场
+    out = ''; err = ''
+    expect(await ticketCommand(['--pretty', 'bogus'])).toBe(2)
+    expect(err).toContain('bogus')
+  })
+})

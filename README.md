@@ -340,8 +340,8 @@ qiyu api list
 # 连同不可主动调用的接口（入站推送等）一起列出
 qiyu api list --all
 
-# 调用一个接口
-qiyu api call ticket.search --body '{"opStart":1730000000000,"opEnd":1730100000000}'
+# 实时检索工单（双时间轴语义校验，比手拼 body 安全）
+qiyu ticket search --op-since yesterday --op-until 0d
 
 # 危险接口（写/破坏性操作）必须显式确认
 qiyu api call message.send --body '{...}' --yes
@@ -387,6 +387,20 @@ qiyu kb detail --robot-id <id> --knowledge-id <id>
 qiyu kb categories --robot-id <id>   知识库分类树（按 robotId 隔离）
 qiyu resolve --name <名字> [--by auto|username|realname|nickname]
                                      名字 → id（客服/客服组；本地库零外呼，重名返回候选不替你选）
+qiyu ticket search [--since T] [--until T] [--op-since T] [--op-until T] [--status n]
+                                     [--template-id n] [--limit n] [--offset n] [--profile <档>]
+                                     工单检索（实时；双时间轴语义校验：op 轴成对且跨度≤90 天、
+                                     opStart 不早于 now−31d；翻页与限流纪律见 --help）
+qiyu ticket get --ticket-id <id> [--profile <档>]
+                                     工单详情（实时；--profile 仅凭证选档）
+qiyu ticket logs --ticket-id <id> [--profile <档>]
+                                     工单操作日志（时间降序、无分页）
+qiyu ticket list --staff <客服> --filter-id <id> [--limit <n>] [--offset <n>]
+                                     某客服某保存视图下的工单页（默认/上限 50）
+qiyu ticket filters [--staff <客服>] [--status 0|1]
+                                     筛选器（保存视图）列表；缺省 = 管理员视角
+qiyu ticket count --staff <客服> --filter-id <id>
+                                     某客服某保存视图下的工单数（data 为 {count:N}）
 qiyu ticket create --title T --content C --unique-id U --staff S (--uid I | --user-mobile M) [...]
                                      建工单（title≤30、content≤3000；uid/userMobile 至少一个）
 qiyu ticket reply --ticket-id <id> --staff S --comment C
@@ -409,6 +423,7 @@ qiyu ticket batch-modify --ticket-id <id> --staff S --custom-fields JSON
                                      批量修改自定义字段（≤20 项）
 
 工单写命令不可逆：全部需要 --yes 确认（未给时返回 needs_confirmation + preview，不发请求）；
+工单读命令（search/get/logs/list/filters/count）实时只读、无 --yes；
 名字参数（--staff/--assignee/--group/--follower）走本地库解析，歧义拒绝发送。
 qiyu skill install [--dir <path>] [--link <agent>]... [--no-link] [--force] [--dry-run]
                                      安装 skill 正文并链接进各 Agent 的 skills 目录

@@ -66,7 +66,8 @@ const COMMANDS: Record<string, (argv: string[]) => Promise<number>> = {
   // 只读语义层（2026-11-30）：kb = 知识库实时通道；resolve = 名字 → id（本地库，零外呼）。
   kb: kbCommand,
   resolve: resolveCommand,
-  // 工单写命令族（2026-12-01，G2b）：10 条写端点，每条 --yes 门禁 + preview。
+  // 工单命令族：写族 10 条（2026-12-01，G2b；每条 --yes 门禁 + preview）与读族 6 条
+  // （2026-12-10；实时只读、无 --yes）。组级声明与单点分派在 `commands/ticket.ts`。
   ticket: ticketCommand,
   // skill 是 F 子项目对用户的正式门面（install/check/where 三子命令）。
   // `commands/skill.ts` 是全仓唯一允许 import `skill/` 的 commands 文件（分层豁免）。
@@ -131,8 +132,8 @@ const USAGE = `用法：qiyu <子命令> [参数]
                            知识库分类树（按 robotId 隔离）
   resolve --name <名字> [--by auto|username|realname|nickname]
                            名字 → id（客服/客服组；本地库零外呼；重名返回候选，不替你选）
-  ticket <子命令> [参数] [--yes]
-                           工单写命令（10 条：create/reply/finish/reopen/transfer/apply/
+  ticket <子命令> [参数]   工单命令两族：读族 6 条（search/get/logs/list/filters/count，实时只读、
+                           无 --yes）；写族 10 条（create/reply/finish/reopen/transfer/apply/
                            modify/reminder/followers/batch-modify；不可逆，--yes 门禁 + preview）
   skill install [--dir <path>] [--link <agent>]... [--no-link] [--force] [--dry-run]
                            安装 skill 正文并链接到已存在的 agent 目录

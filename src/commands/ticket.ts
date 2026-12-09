@@ -1,6 +1,12 @@
-// src/commands/ticket.ts —— 工单写命令族（G2b，设计稿 §9.4 的写侧宿主）。
+// src/commands/ticket.ts —— 工单写命令族（G2b，设计稿 §9.4 的写侧宿主）+ `ticket` 组级入口。
 //
-// 10 条子命令与 registry 的 10 条 ticket 写端点一一对应（spec §3）。每条命令的固定流程：
+// 组级入口（2026-12-10，读族集成）：`cli.ts` 只有 `ticket: ticketCommand` 一个入口，
+// 读族六条（search/get/logs/list/filters/count）的实现在 `ticket-read.ts`。本文件负责
+// 组级声明与**单点分派**：组帮助/未知子命令清单/`--pretty` 前缀诊断读两族**合并声明**
+// （`ALL_TICKET_SPECS`，由两份 spec 派生、不手写第二份），读族子命令经 `READ_SUBS`
+// 转发给 `ticketReadCommand`。写族的门禁、preview、控制字符检查一概不动。
+//
+// 10 条写子命令与 registry 的 10 条 ticket 写端点一一对应（spec §3）。每条命令的固定流程：
 //   解析参数 → 本地校验（必填/长度上限/闭集/二选一）→ 名称解析（复用 name-resolve.ts）
 //   → 构造 body → assertConfirmed(spec, --yes)（门禁的**唯一实现点**；call() 本身没有闸门）
 //       · 未给 --yes → 捕获 needsConfirmation → fail(needs_confirmation + preview)，**不发请求**
@@ -29,6 +35,9 @@ import { parseValueFlags, parsePositiveInt, parseNonNegativeInt, ValueFlagError 
 import type { ParsedValueFlags } from './value-flags.js'
 import { mapThrownToExit } from './api.js'
 import { resolveCredentialsUsingFile, currentCredentialEnv } from './credentials-source.js'
+// 读族（2026-12-10）：`ticket-read.ts` 不 import 本文件，无环。
+// 这里只取它的三样东西：specs（组级声明合并）、usage（组级帮助合并）、命令入口（单点分派）。
+import { TICKET_READ_SPECS, TICKET_READ_USAGE, ticketReadCommand } from './ticket-read.js'
 import { type Ctx, nameCtx, resolveRef } from './name-resolve-ctx.js'
 
 const YES: FlagSpec = { name: '--yes', kind: 'bool' }
@@ -142,7 +151,23 @@ export const TICKET_SPECS: CommandSpec[] = SUBSPECS.map((s) => ({
   rejected: REJECTED_FLAGS,
 }))
 
-const TICKET_USAGE = `用法：qiyu ticket <子命令> [参数] [--yes]
+/**
+ * 读族子命令名集合（从 `TICKET_READ_SPECS` 派生，不手写第二份清单 —— 追加读子命令时
+ * 分派与清单自动跟上）。
+ */
+const READ_SUBS: ReadonlySet<string> = new Set(TICKET_READ_SPECS.map((s) => s.path[1]!))
+
+/**
+ * 组级合并声明：写 + 读两族 spec 的并集，是组帮助 `helpArgsError`、`--pretty` 前缀
+ * 诊断与「可用子命令」清单的**唯一来源**。两族各自仍是自己 flag 的唯一声明处，
+ * 这里只做并集、不改写任何 spec。
+ */
+const ALL_TICKET_SPECS: CommandSpec[] = [...TICKET_SPECS, ...TICKET_READ_SPECS]
+
+/** 组级「可用子命令」清单（写族在前、读族在后；`ticket --help` 与两处报错共用）。 */
+const ALL_TICKET_SUBS = ALL_TICKET_SPECS.map((s) => s.path[1]!)
+
+const TICKET_USAGE = `用法：qiyu ticket <子命令> [参数]（写命令另需 --yes）
 
 工单写命令（10 条，逐一对应 registry 的 ticket 写端点）。每条都是一次 HTTP 写调用：
   ${SUBSPECS.map((s) => 'ticket ' + s.usage).join('\n  ')}
@@ -158,6 +183,12 @@ kind: "ambiguous" + 候选、拒绝发送）。⚠️ 本地库是同步快照�
 出错时 stdout 是 {"ok":false,"error":{code,kind,retryable,message,hint?,preview?}}；按 kind 分支。
 退出码：0 成功 · 1 业务错误 · 2 用法错误 · 3 网络错误 · 4 需要确认
 `
+
+/**
+ * 组级帮助正文：写族 usage + 读族 usage（读族正文来自 `ticket-read.ts` 的同一份常量）。
+ * 组级只拼接、不另写摘要 —— 两套说法必然漂移。
+ */
+const TICKET_GROUP_USAGE = `${TICKET_USAGE}\n${TICKET_READ_USAGE}`
 
 // ─────────────────────────── 校验与解析工具 ───────────────────────────
 
@@ -557,29 +588,33 @@ export async function ticketCommand(argv: string[]): Promise<number> {
   setPretty(false) // 每条命令入口重置输出格式（同进程多次 run 不残留）。
   const [sub, ...rest] = argv
   if (sub === undefined) {
-    return usageFail('用法：qiyu ticket <子命令> [参数]（`qiyu ticket --help` 查看全部）',
-      `可用子命令：${SUBSPECS.map((s) => s.sub).join('、')}`)
+    // ⚠️ 可用子命令必须写进 message：usageFail 只把 message 打到 stderr，
+    // hint 仅出现在 stdout 的 JSON 信封里（Agent 从 stderr 读到的是不完整信息）。
+    return usageFail('用法：qiyu ticket <子命令> [参数]（`qiyu ticket --help` 查看全部）'
+      + `\n可用子命令：${ALL_TICKET_SUBS.join('、')}`)
   }
   if (sub === '--help' || sub === '-h') {
-    const problem = helpArgsError(rest, TICKET_SPECS.flatMap((sp) => sp.flags), '。--help 不接受额外参数')
+    const problem = helpArgsError(rest, ALL_TICKET_SPECS.flatMap((sp) => sp.flags), '。--help 不接受额外参数')
     if (problem !== undefined) return usageFail(problem)
-    process.stdout.write(TICKET_USAGE)
+    process.stdout.write(TICKET_GROUP_USAGE)
     return EXIT.OK
   }
   if (sub === '--pretty') {
-    const problem = helpArgsError(rest, TICKET_SPECS.flatMap((sp) => sp.flags))
+    const problem = helpArgsError(rest, ALL_TICKET_SPECS.flatMap((sp) => sp.flags))
     if (problem !== undefined) return usageFail(`${problem}。--pretty 不接受额外参数`)
-    const badPos = prettyPositionalProblem(rest, TICKET_SPECS)
+    const badPos = prettyPositionalProblem(rest, ALL_TICKET_SPECS)
     if (badPos !== undefined) return usageFail(badPos)
     if (rest.includes('--help') || rest.includes('-h')) {
-      process.stdout.write(TICKET_USAGE)
+      process.stdout.write(TICKET_GROUP_USAGE)
       return EXIT.OK
     }
     return usageFail(prettyAfterSubcommand('ticket'))
   }
+  // 读族**单点分派**：组级声明（帮助/清单/前缀诊断）已在上面的合并声明里，这里只转发。
+  if (READ_SUBS.has(sub)) return ticketReadCommand([sub, ...rest])
   const s = SUBSPECS.find((x) => x.sub === sub)
   if (s === undefined) {
-    return usageFail(`未知子命令：${describeArgs([sub])}\n可用子命令：${SUBSPECS.map((x) => x.sub).join('、')}`,
+    return usageFail(`未知子命令：${describeArgs([sub])}\n可用子命令：${ALL_TICKET_SUBS.join('、')}`,
       '`qiyu ticket --help` 查看完整用法')
   }
   return runTicket(s, rest)

@@ -725,6 +725,12 @@ describe('PR5 文档一致性回写 —— 陈旧声明与承诺收窄（2026-10
     // 工单族必须点名 10 条子命令与未实测边界（否则读者以为信封已实测）
     expect(block, '状态注必须点名 ticket 的 10 条写子命令').toMatch(/create\/reply\/finish\/reopen\/transfer\/apply\/[\s\S]{0,60}batch-modify/)
     expect(block, '状态注必须写明写端点信封从未实测').toMatch(/响应信封\*\*从未实测\*\*/)
+    // 2026-12-10：工单实时读族交付 —— 正锚点名六条读子命令与「只读、无 --yes」，
+    // 反向钉：读族已交付后，状态注里不得再出现「读命令未交付」这类旧口径。
+    expect(block, '状态注必须点名读族六条子命令（2026-12-10 回写）')
+      .toMatch(/search\/get\/logs\/list\/filters\/count/)
+    expect(block, '状态注必须写明读族只读、无 --yes').toMatch(/只读、无 `--yes`/)
+    expect(block, '读族已交付后不得再写「读命令未交付」').not.toMatch(/读命令[^\n]*\*\*未交付\*\*/)
     expect(block, '状态注必须点名知识库领域').toMatch(/知识库领域的语义化命令（只读）/)
     expect(block, '状态注必须点名已交付的 kb 三条').toMatch(/`kb search` \/ `kb detail` \/[\s\S]{0,40}`kb categories`/)
     expect(block, '状态注必须写明 group_id 聚合等没有做成独立命令').toMatch(/\*\*没有\*\*做成独立命令/)

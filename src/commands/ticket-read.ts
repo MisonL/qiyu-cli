@@ -100,7 +100,11 @@ function readSpec(sub: string): CommandSpec {
   return spec
 }
 
-const TICKET_READ_USAGE = `用法：qiyu ticket <search|get|logs|list|filters|count> [参数]
+/**
+ * 读族六条的用法正文。**导出**给 `ticket.ts` 的组级帮助合并（`qiyu ticket --help`
+ * 必须同时列出读写两族）—— 帮助文本只有这一份，组级不另写摘要（两套说法必然漂移）。
+ */
+export const TICKET_READ_USAGE = `用法：qiyu ticket <search|get|logs|list|filters|count> [参数]
 
   qiyu ticket search [--since <时间>] [--until <时间>]
                      [--op-since <时间> --op-until <时间>]

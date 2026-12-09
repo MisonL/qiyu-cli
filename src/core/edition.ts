@@ -49,8 +49,13 @@
  *     与 `protocols.md` 的 locked 章增补 mysql 语义（连接级 `GET_LOCK`、连接失败成因、
  *     版本下限）。**必须递增**：旧 CLI 不认 `--backend mysql`，新正文引用的后端取值与
  *     错误成因它都没有。
+ *   · 10 —— 2026-12-10：工单实时读族交付。`SKILL.md` 路由表新增 ticket 读族行，写族
+ *     纪律的复核入口从 `api call ticket.search` 改指读族命令，并新增「复核沿用写命令的
+ *     凭证上下文」纪律（`--profile` / `QIYU_PROFILE` / 环境凭证在写与复核之间必须一致）。
+ *     **必须递增**：旧 CLI 没有 `ticket search/get/logs/list/filters/count`，新正文会把
+ *     Agent 引向不存在的入口。
  */
-export const SKILL_CONTRACT_VERSION = 9
+export const SKILL_CONTRACT_VERSION = 10
 
 /** 包版本占位值；构建期被 copy-assets.mjs 替换为 package.json 的 version。 */
 export const PACKAGE_VERSION = '0.0.0-dev'
