@@ -132,6 +132,63 @@ export function shanghaiDayKey(ms: number): string {
 }
 
 /**
+ * `YYYY-MM-DD` → 上海该日 00:00 的 epoch 毫秒；无法解析 → null。
+ * `parseTimeArg` 与 `parseTimePoint` 共用（同一解码规则只许一个实现点）。
+ *
+ * ⚠️ 回验（正确性 P1 / edge F4）：`Date.UTC` 会把越界的月/日**静默进位**
+ * （2026-02-30 → 2026-03-02、2026-13-45 → 2027-02-14），也会把 0–99 年映射到
+ * 1900+（0000-01-01 → 1900-01-01）。旧实现直接返回进位结果、退出码 0 且无警告：
+ * Agent 拿到一条与输入对不上的区间，甚至把「输入了不存在的日期」误读成「同步缺口」。
+ * 回验不一致即视为无法解析（红线 3「未知 ≠ 猜」），由调用方走 usage。
+ */
+function shanghaiDateInstant(arg: string): number | null {
+  const date = /^(\d{4})-(\d{2})-(\d{2})$/.exec(arg)
+  if (!date) return null
+  const y = Number(date[1])
+  const m = Number(date[2])
+  const d = Number(date[3])
+  const ms = shanghaiMidnightUtc(y, m, d)
+  const back = new Date(ms + SHANGHAI_OFFSET_MS)
+  if (back.getUTCFullYear() !== y || back.getUTCMonth() + 1 !== m || back.getUTCDate() !== d) {
+    return null
+  }
+  return ms
+}
+
+/**
+ * 完整 ISO 8601 → epoch 毫秒；无时区后缀按 Asia/Shanghai 解释；无法解析 → null。
+ * `parseTimeArg` 与 `parseTimePoint` 共用（同一解码规则只许一个实现点）。
+ */
+function isoInstant(arg: string): number | null {
+  // ⚠️ 无时区后缀的 ISO 必须显式按 Asia/Shanghai 解释（edge F5）：`Date.parse` 对
+  // 无偏移量的 ISO 使用**进程时区**，在 CI（常为 UTC）上同一输入会偏 8 小时，
+  // 而本 CLI 的全部时间语义是 Asia/Shanghai（spec §三），且偏了没有任何警告。
+  //
+  // ⚠️ 且只接受**两种 ISO 形态**（CodeRabbit 终审 minor）：`Date.parse` 的遗留解析器
+  // 还接受 `2026/09/15`、`Sep 15 2026` 这类非 ISO 写法，并按进程时区解释 ——
+  // 同一个 F5 缺陷的另一扇门。契约（README / --help）只承诺 ISO 8601，故其余一律拒绝。
+  const tzless = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(arg)
+  const zoned = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/i.test(arg)
+  if (!tzless && !zoned) return null
+  // ⚠️ 带时刻的 ISO 同样要回验日历日（正确性审查 F7）：`Date.parse('2026-02-30T00:00:00')`
+  // 静默进位成 3/2，退出码 0 —— 与纯日期分支已修的那类缺陷是同一扇门的另一半。
+  // 回验的是**日期字段**（年/月/日）；时刻字段（24:00、60 秒）由下面的 Number 范围校验兜。
+  const ymd = /^(\d{4})-(\d{2})-(\d{2})/.exec(arg)
+  if (ymd) {
+    const y = Number(ymd[1]); const m = Number(ymd[2]); const d = Number(ymd[3])
+    const probe = new Date(Date.UTC(y, m - 1, d))
+    if (probe.getUTCFullYear() !== y || probe.getUTCMonth() + 1 !== m || probe.getUTCDate() !== d) {
+      return null
+    }
+  }
+  const full = Date.parse(tzless ? `${arg.replace(' ', 'T')}+08:00` : arg.replace(' ', 'T'))
+  // ⚠️ gap 2：上界与 `shanghaiIso` 同源（偏移后的量）—— 本函数接受的值必须
+  // 恰好是「能回显成 +08:00 ISO」的值，否则 resolved_range 会退化成裸数字。
+  if (Number.isNaN(full) || Math.abs(full) > MAX_SHANGHAI_SAFE_MS) return null
+  return full
+}
+
+/**
  * 时间参数解析（spec §九.3：相对时间与日期按 Asia/Shanghai 解析，回显 resolved_range）：
  *   · Nd（如 30d）→ 相对时长：end=clock 当前、start=end−N 天（纯时长与时区无关，
  *     按上海自然日切分由引擎窗口逻辑吸收）；
@@ -162,47 +219,33 @@ export function parseTimeArg(arg: string, clock: () => number,
     const todayStart = shanghaiMidnightUtc(ty, tm, td)
     return { start: todayStart - DAY_MS, end: todayStart }
   }
-  const date = /^(\d{4})-(\d{2})-(\d{2})$/.exec(arg)
-  if (date) {
-    const y = Number(date[1])
-    const m = Number(date[2])
-    const d = Number(date[3])
-    // ⚠️ 回验（正确性 P1 / edge F4）：`Date.UTC` 会把越界的月/日**静默进位**
-    // （2026-02-30 → 2026-03-02、2026-13-45 → 2027-02-14），也会把 0–99 年映射到
-    // 1900+（0000-01-01 → 1900-01-01）。旧实现直接返回进位结果、退出码 0 且无警告：
-    // Agent 拿到一条与输入对不上的区间，甚至把「输入了不存在的日期」误读成「同步缺口」。
-    // 回验不一致即视为无法解析（红线 3「未知 ≠ 猜」），由调用方走 usage。
-    const ms = shanghaiMidnightUtc(y, m, d)
-    const back = new Date(ms + SHANGHAI_OFFSET_MS)
-    if (back.getUTCFullYear() !== y || back.getUTCMonth() + 1 !== m || back.getUTCDate() !== d) {
-      return null
-    }
-    return ms
+  if (/^\d{4}-\d{2}-\d{2}$/.test(arg)) return shanghaiDateInstant(arg)
+  return isoInstant(arg)   // 解析失败 → 调用方 usage
+}
+
+/**
+ * 读族单点时间解析（设计稿 §4.1）：与 `parseTimeArg` 并列、共用同一组解码规则
+ * （`shanghaiDateInstant` / `isoInstant`，日期回验与溢出上界同源），但恒返回
+ * **单个毫秒时刻**——`parseTimeArg` 对 `Nd`/`yesterday` 返回**区间**、对日期/ISO
+ * 返回时刻，两种形状混进 flag 解析正是 v1 的缺陷（评审 P2-1）。
+ *
+ *   · `Nd`（如 7d）        → now − N 天（时刻）
+ *   · `yesterday`          → 上海昨日 00:00
+ *   · `YYYY-MM-DD`         → 上海该日 00:00
+ *   · 完整 ISO 8601        → 该时刻（无时区后缀按 Asia/Shanghai）
+ *
+ * 无法解析 → null（与 `parseTimeArg` 同一拒绝集合），由调用方走 usage。
+ * `1970-01-01T00:00:00Z` **合法**解析为 0 —— 「两端有限且 >0」是命令层的时间轴
+ * 校验（epoch 端点会让服务端按零宽/缺省处理，设计稿 §4.1），不在本函数拒。
+ */
+export function parseTimePoint(raw: string, clock: () => number): number | null {
+  const dur = /^(\d+)d$/.exec(raw)
+  if (dur) {
+    const t = clock() - Number(dur[1]) * DAY_MS
+    if (!Number.isFinite(t) || Math.abs(t) > MAX_SHANGHAI_SAFE_MS) return null
+    return t
   }
-  // ⚠️ 无时区后缀的 ISO 必须显式按 Asia/Shanghai 解释（edge F5）：`Date.parse` 对
-  // 无偏移量的 ISO 使用**进程时区**，在 CI（常为 UTC）上同一输入会偏 8 小时，
-  // 而本 CLI 的全部时间语义是 Asia/Shanghai（spec §三），且偏了没有任何警告。
-  //
-  // ⚠️ 且只接受**两种 ISO 形态**（CodeRabbit 终审 minor）：`Date.parse` 的遗留解析器
-  // 还接受 `2026/09/15`、`Sep 15 2026` 这类非 ISO 写法，并按进程时区解释 ——
-  // 同一个 F5 缺陷的另一扇门。契约（README / --help）只承诺 ISO 8601，故其余一律拒绝。
-  const tzless = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(arg)
-  const zoned = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/i.test(arg)
-  if (!tzless && !zoned) return null
-  // ⚠️ 带时刻的 ISO 同样要回验日历日（正确性审查 F7）：`Date.parse('2026-02-30T00:00:00')`
-  // 静默进位成 3/2，退出码 0 —— 与纯日期分支已修的那类缺陷是同一扇门的另一半。
-  // 回验的是**日期字段**（年/月/日）；时刻字段（24:00、60 秒）由下面的 Number 范围校验兜。
-  const ymd = /^(\d{4})-(\d{2})-(\d{2})/.exec(arg)
-  if (ymd) {
-    const y = Number(ymd[1]); const m = Number(ymd[2]); const d = Number(ymd[3])
-    const probe = new Date(Date.UTC(y, m - 1, d))
-    if (probe.getUTCFullYear() !== y || probe.getUTCMonth() + 1 !== m || probe.getUTCDate() !== d) {
-      return null
-    }
-  }
-  const full = Date.parse(tzless ? `${arg.replace(' ', 'T')}+08:00` : arg.replace(' ', 'T'))
-  // ⚠️ gap 2：上界与 `shanghaiIso` 同源（偏移后的量）—— 本函数接受的值必须
-  // 恰好是「能回显成 +08:00 ISO」的值，否则 resolved_range 会退化成裸数字。
-  if (Number.isNaN(full) || Math.abs(full) > MAX_SHANGHAI_SAFE_MS) return null
-  return full   // 解析失败 → 调用方 usage
+  if (raw === 'yesterday') return shanghaiYesterdayStart(clock())
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return shanghaiDateInstant(raw)
+  return isoInstant(raw)
 }

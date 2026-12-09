@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import {
-  shanghaiIso, shanghaiDayStart, shanghaiDayIso, parseTimeArg, msToShanghaiIso,
+  shanghaiIso, shanghaiDayStart, shanghaiDayIso, parseTimeArg, parseTimePoint, msToShanghaiIso,
   MAX_DATE_MS, MAX_SHANGHAI_SAFE_MS, SHANGHAI_OFFSET_MS,
 } from '../../src/core/time.js'
 
@@ -139,5 +139,56 @@ describe('core/time —— 上海时间（E 与 D 同源）', () => {
     const atSafe = shanghaiDayIso(MAX_SHANGHAI_SAFE_MS)
     expect(() => new Date(atSafe)).not.toThrow()
     expect(atSafe).toMatch(/Z$/)
+  })
+
+  // 读族（ticket.search）四个时间 flag 的单点解析：`parseTimeArg` 对 `Nd`/`yesterday`
+  // 返回**区间**、对日期/ISO 返回**时刻**，两种形状直接塞进 flag 解析正是 v1 的缺陷
+  // （设计稿 §4.1）。`parseTimePoint` 恒返回单个毫秒时刻。
+  describe('parseTimePoint（读族单点时间解析）', () => {
+    it('四形态都回落成单个时刻（冻结时钟）', () => {
+      // Nd → now − N 天（时刻，不是 {start,end}）
+      expect(parseTimePoint('7d', () => T)).toBe(T - 7 * 86_400_000)
+      expect(parseTimePoint('0d', () => T)).toBe(T)
+      // yesterday → 上海昨日 00:00（T = 上海 9/15 12:00 → 9/14 00:00）
+      expect(parseTimePoint('yesterday', () => T)).toBe(Date.UTC(2026, 8, 13, 16))
+      // YYYY-MM-DD → 上海该日 00:00
+      expect(parseTimePoint('2026-09-15', () => T)).toBe(Date.UTC(2026, 8, 14, 16))
+      // 完整 ISO → 该时刻；无时区后缀按 Asia/Shanghai（与 parseTimeArg 同判据）
+      expect(parseTimePoint('2026-09-15T12:00:00+08:00', () => T)).toBe(Date.UTC(2026, 8, 15, 4))
+      expect(parseTimePoint('2026-09-15T12:00:00', () => T)).toBe(Date.UTC(2026, 8, 15, 4))
+      expect(parseTimePoint('2026-09-15T12:00:00Z', () => T)).toBe(Date.UTC(2026, 8, 15, 12))
+    })
+
+    it('epoch ISO 合法解析为 0（>0 是调用侧的时间轴校验，不在这里拒）', () => {
+      expect(parseTimePoint('1970-01-01T00:00:00Z', () => T)).toBe(0)
+    })
+
+    it('非法形态与 parseTimeArg 同判据（null），不落到遗留解析器', () => {
+      for (const bad of [
+        '不是时间', '30x', '-5d', '2026/09/15', 'Sep 15 2026', '2026-09-15T12',
+        // 日历回验（进位即拒）
+        '2026-02-30', '2026-13-45', '0000-01-01', '2026-02-30T00:00:00Z',
+        // 溢出上界（与 shanghaiIso 同源）
+        '999999999d',
+      ]) {
+        expect(parseTimePoint(bad, () => T), bad).toBeNull()
+      }
+    })
+
+    it('与 parseTimeArg 共用同一解码规则（时刻 = 区间起点，拒绝集合一致）', () => {
+      // 同一实现点的不变量：Nd/yesterday 的区间起点就是单点值；
+      // 日期/ISO 的数值结果两边逐字相等；拒绝集合一致。
+      for (const raw of ['30d', '0d', 'yesterday', '2026-09-15', '2024-02-29',
+        '2026-09-15T12:00:00', '2026-09-15T12:00:00Z', '2026-09-15 12:00:00+0800']) {
+        const arg = parseTimeArg(raw, () => T, '--since')
+        expect(arg, raw).not.toBeNull()
+        const point = parseTimePoint(raw, () => T)
+        expect(point, raw).toBe(typeof arg === 'number' ? arg : arg!.start)
+      }
+      for (const raw of ['2026-02-30', '2026/09/15', '999999999d', '']) {
+        expect(parseTimeArg(raw, () => T, '--since'), raw).toBeNull()
+        expect(parseTimePoint(raw, () => T), raw).toBeNull()
+      }
+    })
   })
 })
