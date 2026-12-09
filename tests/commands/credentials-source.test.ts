@@ -189,15 +189,42 @@ describe('profileFlagProblem：--profile 前置校验（读族与写族 10 条�
     expect(two!.hint).not.toContain('都设为环境变量')
   })
 
-  it('hint 的清除命令按平台给方言（POSIX unset / Windows Remove-Item）', () => {
-    // hint 里的命令会被 Agent 真的执行：PowerShell 没有 unset（2026-12-10 复评 P3-7）。
+  it('hint 的清除命令按平台给可执行方言（POSIX unset / Windows 双方言）', () => {
+    // hint 里的命令会被 Agent 真的执行：PowerShell 没有 unset，Git Bash 没有
+    // Remove-Item —— win32 必须两种方言都给并各自标注（2026-12-10 复评 P3-7 /
+    // CodeRabbit 复审：只给 Remove-Item 在 Git Bash 下不可执行）。
     const hint = profileFlagProblem('beta', { appKey: 'k', appSecret: 's' })!.hint!
     if (process.platform === 'win32') {
       expect(hint).toContain('Remove-Item Env:QIYU_APP_KEY, Env:QIYU_APP_SECRET')
-      expect(hint).not.toContain('unset')
+      expect(hint).toContain('（PowerShell）')
+      expect(hint).toContain('unset QIYU_APP_KEY QIYU_APP_SECRET')
+      expect(hint).toContain('（Git Bash）')
     } else {
       expect(hint).toContain('unset QIYU_APP_KEY QIYU_APP_SECRET')
       expect(hint).not.toContain('Remove-Item')
+    }
+  })
+
+  it('win32 方言分支在任意平台都能被钉住（伪造 process.platform，两个出口都走 unsetHint）', () => {
+    // 本机通常是 POSIX，win32 分支在常规跑里永远不执行 —— 不钉住的话，
+    // 有人把某个出口改回硬编码 `unset` 也全绿（方言守卫形同虚设）。
+    // process.platform 是 configurable 的数据属性（不是 getter），defineProperty 伪造，
+    // finally 里按原描述符还原。
+    const orig = Object.getOwnPropertyDescriptor(process, 'platform')!
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+    try {
+      const conflict = profileFlagProblem('beta', { appKey: 'k', appSecret: 's' })!.hint!
+      expect(conflict).toContain('Remove-Item Env:QIYU_APP_KEY, Env:QIYU_APP_SECRET')
+      expect(conflict).toContain('（PowerShell）')
+      expect(conflict).toContain('unset QIYU_APP_KEY QIYU_APP_SECRET')
+      expect(conflict).toContain('（Git Bash）')
+
+      const blank = resolveCredentialsUsingFile({ appKey: '   ' }, { configPath: cfgPath() })
+      const hint = (blank as { error: { hint: string } }).error.hint
+      expect(hint).toContain('Remove-Item Env:QIYU_APP_KEY')
+      expect(hint).toContain('（Git Bash）')
+    } finally {
+      Object.defineProperty(process, 'platform', orig)
     }
   })
 

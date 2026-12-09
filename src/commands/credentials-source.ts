@@ -13,7 +13,7 @@
 // 不能因为 env 恰好齐备就替用户瞒下它。读文件的前提（env 缺项）意味着
 // 这条只会在「真的要用的文件」上触发。
 
-import { resolveCredentials } from '../core/credentials.js'
+import { resolveCredentials, unsetHint } from '../core/credentials.js'
 import type { Credentials } from '../core/credentials.js'
 import { fileCredentials, isWhitespaceOnly, nonEmptyValue } from '../core/config.js'
 
@@ -87,15 +87,12 @@ export function profileFlagProblem(
       ? '或先把 QIYU_APP_KEY 与 QIYU_APP_SECRET 都设为环境变量，再去掉 --profile 使用环境凭证'
         + '（只设一个会与环境/文件凭证混合来源）'
       : '或去掉 --profile 使用环境凭证'
-    // hint 里的命令会被 Agent 真的执行 —— 按平台给可执行方言（PowerShell 没有 unset；
-    // Windows 的 Git Bash 也认 Remove-Item 会失败，但 win32 下 PowerShell 是主方言）。
-    const unsetCmd = process.platform === 'win32'
-      ? `Remove-Item Env:${envNames.join(', Env:')}`
-      : `unset ${envNames.join(' ')}`
+    // hint 里的命令会被 Agent 真的执行 —— 清除命令的 shell 方言由 `unsetHint`
+    // 统一给（唯一实现点：PowerShell 没有 unset，Git Bash 没有 Remove-Item）。
     return {
       message: `环境凭证（${envNames.join('、')}）与 --profile 不能同时使用：`
         + '环境凭证恒覆盖配置文件凭证，--profile 会静默失效 —— 两个信号可能指向不同租户，本命令拒绝猜测',
-      hint: `二选一：\`${unsetCmd}\` 改用配置档位，${dropProfileAdvice}`,
+      hint: `二选一：${unsetHint(envNames)} 改用配置档位，${dropProfileAdvice}`,
     }
   }
   return undefined
@@ -120,8 +117,7 @@ export function resolveCredentialsUsingFile(
       error: {
         code: 'auth_missing', kind: 'auth_missing', retryable: false,
         message: `环境变量 ${blank.join('、')} 只有空白字符（不是有效凭证）`,
-        hint: `请把它们设为真实值；若本意是不设置，用 \`unset ${blank.join(' ')}\``
-          + ' 删除变量，让配置文件的凭证生效',
+        hint: `请把它们设为真实值；若本意是不设置，用 ${unsetHint(blank)} 删除变量，让配置文件的凭证生效`,
       },
     }
   }

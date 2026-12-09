@@ -168,6 +168,23 @@ describe('纯空白值（A12，2026-11-06）', () => {
     expect(msg).not.toContain('整个 credentials 块')
   })
 
+  it('环境变量的空白值：win32 方言同时给 PowerShell 与 Git Bash 两种清除命令', () => {
+    // 四个出口共用 unsetHint（core/credentials 的唯一实现点）。本机是 POSIX，
+    // win32 分支常规跑不到 —— 伪造 process.platform 钉住本文件的出口真的走了它。
+    const orig = Object.getOwnPropertyDescriptor(process, 'platform')!
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+    try {
+      let msg = ''
+      try { resolveCredentials({ appKey: ' ', appSecret: 's' }) } catch (e) { msg = (e as Error).message }
+      expect(msg).toContain('Remove-Item Env:QIYU_APP_KEY')
+      expect(msg).toContain('（PowerShell）')
+      expect(msg).toContain('unset QIYU_APP_KEY')
+      expect(msg).toContain('（Git Bash）')
+    } finally {
+      Object.defineProperty(process, 'platform', orig)
+    }
+  })
+
   it('两个字段都为空白时一起点名；来源不同时各给各的动作', () => {
     let both = ''
     try { resolveCredentials({ appKey: ' ', appSecret: '\t' }) } catch (e) { both = (e as Error).message }

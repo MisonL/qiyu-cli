@@ -5,6 +5,22 @@ export interface Credentials { appKey: string; appSecret: string }
 type PartialCreds = Partial<Credentials>
 
 /**
+ * 「删除环境变量」的**可执行** hint 片段（唯一实现点，四个出口共用：
+ * 本文件的空白值报错、credentials-source 的空白值与 `--profile` 冲突 hint、
+ * whoami 的空白值 hint）。
+ *
+ * hint 里的命令会被 Agent 真的执行 —— 必须按 shell 方言给：PowerShell 没有
+ * `unset`（是 `Remove-Item Env:A, Env:B`），而 Windows 上的 Git Bash 只认 `unset`
+ * （没有 `Remove-Item`）。win32 下两种方言都给出并各自标注，让 Agent 按自己所在的
+ * shell 选 —— 只给一种总会有一半环境执行失败（2026-12-10 复评 P3-7 / CodeRabbit 复审）。
+ */
+export function unsetHint(vars: string[]): string {
+  const posix = `\`unset ${vars.join(' ')}\``
+  if (process.platform !== 'win32') return posix
+  return `\`Remove-Item Env:${vars.join(', Env:')}\`（PowerShell）或 ${posix}（Git Bash）`
+}
+
+/**
  * 优先级：环境变量 > 配置文件。
  * ⚠️ **没有「命令行参数」这一层**，而且刻意不加：argv 会留在 shell 历史、`ps` 与 CI
  * 日志里（`auth login --app-key` 被明确拒绝为未知参数，见 commands/auth.ts）。
@@ -38,7 +54,7 @@ export function resolveCredentials(
     problems.push(fromEnv
       // 环境变量层：删掉变量后本命令会回落到配置文件 —— 前提是文件里有这一档的凭证，
       // 没有的话只是把错误挪到「缺少 …」。两条出路都写出来，不替用户假定文件里有什么。
-      ? `${field}（环境变量 ${envVar}）只有空白字符 —— 设为真实值，或 \`unset ${envVar}\``
+      ? `${field}（环境变量 ${envVar}）只有空白字符 —— 设为真实值，或 ${unsetHint([envVar])}`
         + ' 改用配置文件里的凭证（文件里没有的话仍会报缺少）'
       // 配置文件层：不能只删单个键（整份配置会被拒）。要移除就移除整个 credentials 块。
       : `${field}（配置文件）只有空白字符 —— 设为真实值，或删掉该 profile 的整个 credentials 块`

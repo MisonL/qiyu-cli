@@ -543,6 +543,20 @@ describe('纯空白凭证（A12，2026-11-06）', () => {
     expect(e.kind).toBe('auth_missing')
     expect(String(e.message)).toContain('QIYU_APP_KEY')
     expect(String(e.message)).toContain('空白')
+    // hint 的清除命令走 unsetHint（唯一实现点）的双方言。本机是 POSIX，win32 分支
+    // 常规跑不到 —— 伪造 process.platform 钉住它，防某个出口改回硬编码 `unset`。
+    const orig = Object.getOwnPropertyDescriptor(process, 'platform')!
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+    try {
+      out = ''
+      expect(await authCommand(['whoami'])).toBe(1)
+      const w = JSON.parse(out).error as Record<string, unknown>
+      expect(String(w.hint)).toContain('Remove-Item Env:QIYU_APP_KEY')
+      expect(String(w.hint)).toContain('（PowerShell）')
+      expect(String(w.hint)).toContain('（Git Bash）')
+    } finally {
+      Object.defineProperty(process, 'platform', orig)
+    }
   })
 
   it('whoami：变量名带下标的空白 appSecret 也照样点名', async () => {

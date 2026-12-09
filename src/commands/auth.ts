@@ -1,6 +1,6 @@
 // src/commands/auth.ts
 import { dirname } from 'node:path'
-import { resolveCredentials } from '../core/credentials.js'
+import { resolveCredentials, unsetHint } from '../core/credentials.js'
 import { ok, fail, usageFail, failFromTagged, describeArgs, setPretty, EXIT } from '../output.js'
 import {
   configPathFor, loadConfigFile, loadConfigChecked, writeConfigFile, checkPermissions,
@@ -487,8 +487,7 @@ function whoami(): number {
     return fail({
       code: 'auth_missing', kind: 'auth_missing', retryable: false,
       message: `环境变量 ${blankEnv.join('、')} 只有空白字符（不是有效凭证）`,
-      hint: `请把它们设为真实值；若本意是不设置，用 \`unset ${blankEnv.join(' ')}\``
-        + ' 删除变量，让配置文件的凭证生效',
+      hint: `请把它们设为真实值；若本意是不设置，用 ${unsetHint(blankEnv)} 删除变量，让配置文件的凭证生效`,
     })
   }
   // ⚠️ 档名解析**必须走共用点**（2026-10-29 实测）：此前这里是 `envProfile ?? defaultProfile ?? 'default'`，

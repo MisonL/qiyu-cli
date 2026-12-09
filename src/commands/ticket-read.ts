@@ -594,11 +594,12 @@ export function ticketLogsFieldNotes(): Record<string, string> {
       + '不要用两者互相推断）',
     operatorCorpId: '操作人所属企业 id（未文档化字段，实测为数字）—— 与租户/配置档位的'
       + '对应关系未实测',
-    actionLang: 'action 的语言变体（未文档化，177/177 行存在）。实测与 action 同值 —— 读 action 即可',
+    actionLang: 'action 的语言变体（未文档化，177/177 行存在）。本样本与 action 同值 —— 读 action 即可',
     customerSee: '未文档化布尔（177/177 行存在）。语义未实测 —— 不要按字段名推断含义',
     isEditor: '未文档化字段（177/177 行存在，实测取值 0）—— 语义与类型（布尔/枚举）未实测',
     worksheetMailBoo: '未文档化布尔（177/177 行存在，原文如此拼写、少一个字母）。语义未实测',
-    'info.titleLang': '标题的语言变体（未文档化）。实测与 title 同值 —— 读 title 即可',
+    'info.titleLang': '标题的展示变体（未文档化）。实测 12 项里 3 项与 title 不同'
+      + '（如「用户姓名」→「姓名」）—— 需要标题时读 title，不要按本字段对 title 做映射推断',
     connectionId: '关联会话 id 的来源 —— 实测它是 sessionId（传工单 id/userId 去查会话'
       + '会报 14004）',
     custom: '自定义字段数组。value 永远是字符串',
