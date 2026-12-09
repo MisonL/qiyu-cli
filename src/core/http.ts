@@ -384,18 +384,26 @@ export async function call(
 
     let raw: unknown
     try {
-      raw = await res.json()
+      // 读取替换（设计稿 §4.4）：res.text() + JSON.parse 两段，替代原先唯一的
+      // res.json() 读取点。**分类逻辑完全不动** —— 下面的 catch 仍按异常类型分流
+      // （SyntaxError → 乙；其余，含 text() 的 TimeoutError/AbortError/TypeError
+      // 与极端解析错误 → 甲），所以替换对甲/乙两类行为逐字等价（评审轮一用 Node 24
+      // 原生 Response 合成探针验证过 BOM 解码与两路异常一致）。JSON.parse 的错误
+      // 恰好是 SyntaxError —— 两段读在同一 try 内不改变判据。
+      const text = await res.text()
+      raw = JSON.parse(text)
     } catch (e) {
       // ⚠️ 走到这里的原因有**两大类**，判据不能只看 HTTP 状态码：
       //
-      //  【甲】响应体读取本身失败（不是"body 不是 JSON"）—— `res.json()` 抛
+      //  【甲】响应体读取本身失败（不是"body 不是 JSON"）—— `res.text()` 抛
       //       `TimeoutError` / `AbortError` / `TypeError`（undici 的 body 流错误）。
       //       实测（Node 24，本地服务器发一半 body 后挂住 + `timeoutMs` 250ms）：
-      //       `res.status` 此时**已经是 200**，而 `await res.json()` 抛 `TimeoutError`。
+      //       `res.status` 此时**已经是 200**，而读体调用抛 `TimeoutError`。
       //       这类是**瞬时网络故障**，必须 `network`/可重试 —— 否则 Agent 会直接放弃
       //       一个本该退避重试的调用。⚠️ `AbortSignal.timeout` 对"建立连接"与"读取 body"
       //       是**同一个** signal，"接收大结果集时读慢/断流"是常见瞬时故障。
-      //  【乙】body 完整到达但不是合法 JSON —— `res.json()` 抛 `SyntaxError`。
+      //  【乙】body 完整到达但不是合法 JSON —— 读取成功（`res.text()` 返回完整
+      //       字符串）而 `JSON.parse` 抛 `SyntaxError`。
       //       这一类才轮到"看状态码"：404/429/5xx 各有含义，其余是服务端畸形响应。
       //
       // 区分依据是**异常类型**，不是响应体内容：`SyntaxError` → 乙；其余 → 甲。

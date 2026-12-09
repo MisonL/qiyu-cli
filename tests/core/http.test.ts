@@ -254,7 +254,7 @@ describe('call', () => {
 
   it('14003 重试只发生一次，不会无限循环', async () => {
     // ⚠️ 必须用 mockImplementation —— mockReturnValue 会复用同一个 Response，
-    // 第二次 res.json() 抛 "Body is unusable"，测试会以 kind:'internal' 失败，
+    // 第二次读同一个 Response（现在经 res.text()）抛 "Body is unusable"，测试会以 kind:'internal' 失败，
     // 看起来像"重试逻辑坏了"，其实是夹具写错了。
     fetchMock.mockImplementation(() => ok({ code: 14003, message: 'Bad time' }))
     await expect(call(byId('ticket.search'), {}, { credentials: CREDS })).rejects.toMatchObject({
@@ -650,10 +650,11 @@ describe('call', () => {
     // 而"接收大结果集时读慢/断流"正是 Agent 最常见的场景。
     // 判据是**异常类型**：`SyntaxError` → 乙类（看状态码）；其余 → 甲类（可重试网络错误）。
     const bodyReadError = new DOMException('The operation was aborted due to timeout', 'TimeoutError')
-    // 用一个 status=200、json() 直接抛 TimeoutError 的假 Response
+    // 用一个 status=200、text() 直接抛 TimeoutError 的假 Response
+    // （读体已从 res.json() 换成 res.text() + JSON.parse，见设计稿 §4.4）
     const fakeRes = {
       status: 200,
-      json: () => Promise.reject(bodyReadError),
+      text: () => Promise.reject(bodyReadError),
     } as unknown as Response
     let attempts = 0
     fetchMock.mockImplementation(() => { attempts++; return Promise.resolve(fakeRes) })
@@ -663,11 +664,30 @@ describe('call', () => {
     expect(attempts, 'body 读取失败也必须走网络重试预算').toBe(3)
   })
 
+  it('读体只用 res.text()，不再调用 res.json() —— 分类仍按异常类型', async () => {
+    // 设计稿 §4.4 的读取替换：res.text() + JSON.parse 两段。判据仍是**异常类型**
+    // （SyntaxError → 乙；其余 → 甲），所以这层替换对甲/乙行为等价 —— 但"等价"要
+    // 有测试钉住：这里让 json() 一旦被调用就抛出非 SyntaxError 的异常（旧实现会把它
+    // 当甲类走网络重试并最终 reject），断言 call() 正常 resolve 且 json 从未被调用。
+    let jsonCalled = false
+    const fakeRes = {
+      status: 200,
+      // shape C：载荷在 message 的 JSON 字符串里（ticket.search 的信封）
+      text: () => Promise.resolve(JSON.stringify({ code: 200, message: '{"total":0,"tickets":[]}' })),
+      json: () => { jsonCalled = true; throw new Error('res.json must not be used') },
+    } as unknown as Response
+    fetchMock.mockImplementation(() => Promise.resolve(fakeRes))
+    const r = await call(byId('ticket.search'), {}, { credentials: CREDS })
+    expect(jsonCalled, 'call() 不得再经 res.json() 读体').toBe(false)
+    expect(r.code).toBe('200')
+    expect(r.payload).toEqual({ total: 0, tickets: [] })
+  })
+
   it('body 读取失败对**危险**接口不自动重发 —— 与 fetch 抛错同一收窄', async () => {
     // 与上面那条配对：读失败也属于"请求可能已被服务端执行"，危险接口不得自动重发。
     const fakeRes = {
       status: 200,
-      json: () => Promise.reject(new DOMException('aborted', 'AbortError')),
+      text: () => Promise.reject(new DOMException('aborted', 'AbortError')),
     } as unknown as Response
     let attempts = 0
     fetchMock.mockImplementation(() => { attempts++; return Promise.resolve(fakeRes) })
