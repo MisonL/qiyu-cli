@@ -516,16 +516,11 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
   }
   if (parsed.bools.has('--pretty')) setPretty(true)
 
-  // 凭证上下文前置校验（唯一实现点 `profileFlagProblem`，与读族同一条）：
-  //   · `--profile ''` 会被当成「未设置」静默回落 QIYU_PROFILE/默认档 —— 用户以为
-  //     指定了档位，实际可能用另一份凭证；
-  //   · 环境凭证（任一非空）恒覆盖文件凭证，与 --profile 同给会静默失效。
-  // 两条都拒发（退出码 2），且发生在名字解析（开库）与凭证读取之前。
-  const profileProblem = profileFlagProblem(parsed.values.get('--profile'))
-  if (profileProblem !== undefined) return usageFail(profileProblem.message, profileProblem.hint)
-
   // 本地库**惰性打开**：builder 先做完纯参数校验，第一次名字解析才真正开库
   // （纯 id 调用零 DuckDB；参数错误必然先于「库打不开」的环境错误）。
+  // 凭证上下文校验（profileFlagProblem）不在入口：有名字解析的 builder 在
+  // resolveRef 入口校验（纯参数之后、开库之前），无名字解析的 builder 在
+  // BUILDERS 之后兜底 —— 两处都在门禁与凭证读取之前，且参数错误恒排在最前。
   const ctx: Ctx = nameCtx({
     db: parsed.values.get('--db'), profile: parsed.values.get('--profile'), backend: parsed.values.get('--backend'),
   })
@@ -539,6 +534,12 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
       throw e
     }
     if ('exit' in built) return built.exit
+
+    // 凭证上下文校验兜底（唯一实现点 `profileFlagProblem`）：有名字解析的 builder 已在
+    // resolveRef 入口校验过；这里覆盖**无名字解析**的 builder（如 create）——仍发生在
+    // 门禁与凭证读取之前。校验是幂等的，重复调用不改变结果。
+    const profileProblem = profileFlagProblem(parsed.values.get('--profile'))
+    if (profileProblem !== undefined) return usageFail(profileProblem.message, profileProblem.hint)
 
     // 控制字符检查必须在门禁与发送之前：它保证 preview（净化前原文）与真实发送体一致。
     try {
@@ -555,16 +556,21 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
     } catch (e) {
       const err = e as { needsConfirmation?: true; target?: string }
       if (err.needsConfirmation) {
+        // 同一数字 id 的写命令在不同档位下 preview 与 target 完全相同、只有凭证不同——
+        // 显式给了 --profile 时把它一并披露，人类确认的才是「哪个租户的哪个操作」。
+        const profileInput = parsed.values.get('--profile')
         return fail({
           code: 'confirm_required', kind: 'needs_confirmation', retryable: false,
           message: e instanceof Error ? e.message : String(e),
           hint: '这是不可逆的写操作。**必须由人类确认**后再执行 —— 不要自动追加 --yes。'
-            + '请把 error.preview 里的操作内容与目标复述给人类，得到许可后才可重试。'
+            + '请把 error.preview 里的操作内容、目标与凭证档位（error.profile，若出现）'
+            + '复述给人类，得到许可后才可重试。'
             + '⚠️ 确认后重跑同一命令时，名字参数会**重新解析**（本地库可能已同步变化，'
             + '解析出的 id 未必与 preview 相同）—— 最稳的做法是确认后把名字换成 '
             + 'preview 里的数字 id 再重跑。',
           confirmRequired: true, target: err.target ?? s.endpoint,
           preview: built.body,
+          ...(profileInput !== undefined ? { profile: profileInput } : {}),
         })
       }
       return mapThrownToExit(e, spec)

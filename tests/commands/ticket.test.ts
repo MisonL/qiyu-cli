@@ -323,11 +323,12 @@ describe('ticket 组级：读写两族合并声明', () => {
     expect(err).toContain('--zzz-nope')
   })
 
-  it('组 --help 正文含两族 usage（写族 create + 读族 search 同在）', async () => {
+  it('组 --help 正文含两族 usage（写族 create + 读族六条同在）', async () => {
     out = ''; err = ''
     expect(await ticketCommand(['--help'])).toBe(0)
     expect(out).toContain('create')
-    expect(out).toContain('search')
+    // 六条逐个查：只查 3 条时「logs 从组帮助里掉了」不会红（2026-12-10 双路评审）。
+    for (const sub of READ_SUBS) expect(out, `组帮助缺 ${sub}`).toContain(sub)
     expect(out).toContain('--ticket-id')
   })
 
@@ -396,14 +397,18 @@ describe('ticket 写族：--profile 选档（凭证与本地库同档）', () =>
   async function seedStaffAt(path: string, realname: string): Promise<void> {
     const s = await createDuckDbStore(
       { backend: 'duckdb', path, readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
-    await s.init()
-    await s.upsert('staff', [{
-      id: '1001', username: 'u001', realname, nickname: null, role: '0', roleId: null, status: '1',
-      createtime: null, updateTime: null, email: null, phone: null, workNumber: null,
-      maxServiceCount: null, skillScoreChat: null, skillScoreIpcc: null, groupInfo: null,
-      synchronized_at: '2026-12-10T00:00:00.000Z',
-    }])
-    await s.close()
+    // try/finally：init/upsert 失败时也要关库，否则临时目录带着打开的 DuckDB 被删。
+    try {
+      await s.init()
+      await s.upsert('staff', [{
+        id: '1001', username: 'u001', realname, nickname: null, role: '0', roleId: null, status: '1',
+        createtime: null, updateTime: null, email: null, phone: null, workNumber: null,
+        maxServiceCount: null, skillScoreChat: null, skillScoreIpcc: null, groupInfo: null,
+        synchronized_at: '2026-12-10T00:00:00.000Z',
+      }])
+    } finally {
+      await s.close()
+    }
   }
 
   it('QIYU_PROFILE=alpha + --profile beta：凭证取 beta，名字解析也读 beta 的库', async () => {
@@ -449,6 +454,42 @@ describe('ticket 写族：--profile 选档（凭证与本地库同档）', () =>
     out = ''; err = ''
     expect(await ticketCommand(['apply', '--ticket-id', '1', '--staff', '1', '--yes', '--profile', 'beta'])).toBe(2)
     expect(err).toContain('QIYU_APP_KEY')
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('--profile 纯空白 → 退出 2、报「不能为空」（与 store 侧 trim 判据同口径）', async () => {
+    // 清环境凭证：本用例测空白档名本身（否则先撞互斥）。此前凭证侧只拒空串，
+    // '   ' 会被当成档名去查——纯 id 路径最终报「缺凭证」，归因不到真正的成因。
+    vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', '')
+    const spy = stubFetch()
+    expect(await ticketCommand(['apply', '--ticket-id', '1', '--staff', '1', '--yes', '--profile', '   '])).toBe(2)
+    expect(err).toContain('--profile 不能为空')
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('preview 带 profile：确认流程能复述租户档位', async () => {
+    // 同一数字 id 的写命令在 beta/prod 两档下 preview 与 endpoint 完全相同，
+    // 只有凭证不同——不披露档位时，人类确认的是一个「看不出租户」的操作。
+    vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', '')
+    writeCredConfig({ profiles: { beta: { credentials: { appKey: 'bk-beta', appSecret: 'bs-beta' } } } })
+    const spy = stubFetch()
+    expect(await ticketCommand(['apply', '--ticket-id', '42', '--staff', '1', '--profile', 'beta'])).toBe(4)
+    expect(errorOf().profile).toBe('beta')
+    expect(errorOf().preview).toBeDefined()
+    expect(spy).not.toHaveBeenCalled()
+    // 未给 --profile 时不出现该字段（租户由 QIYU_PROFILE/默认档/环境凭证决定）。
+    out = ''; err = ''
+    expect(await ticketCommand(['apply', '--ticket-id', '42', '--staff', '1'])).toBe(4)
+    expect('profile' in errorOf()).toBe(false)
+  })
+
+  it('纯参数错误先于 profile 冲突（与读族同一顺序）', async () => {
+    // 环境凭证（beforeEach 已设）+ --profile：若 profile 校验先跑会报「环境凭证」，
+    // 而真正该先修的是 --ticket-id。读族的顺序是「纯参数 → profile → 名字解析」。
+    const spy = stubFetch()
+    expect(await ticketCommand(['apply', '--ticket-id', '0', '--staff', '1', '--yes', '--profile', 'beta'])).toBe(2)
+    expect(err).toContain('--ticket-id')
+    expect(err).not.toContain('环境凭证')
     expect(spy).not.toHaveBeenCalled()
   })
 })

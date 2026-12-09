@@ -246,6 +246,14 @@ describe('ticket search：时间边界（冻结时钟）', () => {
     expect(bodyOf(spy)).toMatchObject({ start: T - 90 * DAY, end: T })
   })
 
+  it('跨度 90d+1ms 的拒绝文案保留毫秒余量（不能渲染成「90 天超过 90 天」）', async () => {
+    // fmtSpan 的 toFixed(4) 曾把 90.0000000116 天剥成「90 天」，拒绝文案自相矛盾。
+    stubSearch(EMPTY)
+    expect(await ticketReadCommand(['search', '--since', iso(T - 90 * DAY - 1), '--until', iso(T)])).toBe(2)
+    expect(err).toContain('90 天 1 毫秒')
+    expect(err).not.toContain('跨度 90 天超过')
+  })
+
   it('opStart 恰 now−31d 过（且落在边界带 → 带警告）；早 1ms 拒', async () => {
     const spy = stubSearch(EMPTY)
     expect(await ticketReadCommand(['search',
@@ -494,7 +502,10 @@ describe('ticket search：帮助', () => {
   it('未知子命令 / 无子命令 → 退出 2 并列出可用子命令', async () => {
     expect(await ticketReadCommand([])).toBe(2)
     expect(err).toContain('可用子命令')
+    // err 是累积捕获：不清掉第一轮的输出，「nope 没有诊断」也会被上一轮的 search 满足。
+    err = ''
     expect(await ticketReadCommand(['nope'])).toBe(2)
+    expect(err).toContain('nope')
     expect(err).toContain('search')
   })
 })
@@ -774,9 +785,13 @@ async function seedStaffDb(path: string, rows: Array<Record<string, unknown>>): 
   mkdirSync(dirname(path), { recursive: true })
   const s = await createDuckDbStore(
     { backend: 'duckdb', path, readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
-  await s.init()
-  await s.upsert('staff', rows)
-  await s.close()
+  // try/finally：init/upsert 失败时也要关库，否则临时目录带着打开的 DuckDB 被删。
+  try {
+    await s.init()
+    await s.upsert('staff', rows)
+  } finally {
+    await s.close()
+  }
 }
 
 /** 内置默认库路径（DEFAULTS.relPath 按 HOME 展开）。 */
@@ -912,6 +927,9 @@ describe('ticket filters：视角、状态闭集与空数组', () => {
     expect(await ticketReadCommand(['filters'])).toBe(0)
     expect(data()).toEqual([])
     expect(meta().not_found).toBe(true)
+    // 只在空态出现的 meta 键也必须有图例：reverse 守卫的 fixture 固定非空，
+    // 空态分支独有的键（not_found）此前两向守卫都覆盖不到。
+    expect(typeof (meta().field_notes as Record<string, string>).not_found).toBe('string')
     const w = String(meta().warning)
     expect(w).toContain('空数组')
     expect(w).toContain('未实测')

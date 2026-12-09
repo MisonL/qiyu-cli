@@ -197,9 +197,15 @@ interface SearchPlan {
   warnings: string[]
 }
 
-/** 天数渲染（错误文案用；保留毫秒级差异，90d+1ms 不能显示成「90 天」）。 */
+/** 天数渲染（错误文案用；保留毫秒级余量，90d+1ms 不能显示成「90 天」）。 */
 function fmtSpan(ms: number): string {
-  return `${(ms / DAY_MS).toFixed(4).replace(/\.?0+$/, '')} 天`
+  const days = Math.floor(ms / DAY_MS)
+  const rest = ms - days * DAY_MS
+  if (rest === 0) return `${days} 天`
+  if (rest % 3_600_000 === 0) return `${days} 天 ${rest / 3_600_000} 小时`
+  if (rest % 60_000 === 0) return `${days} 天 ${rest / 60_000} 分钟`
+  if (rest % 1_000 === 0) return `${days} 天 ${rest / 1_000} 秒`
+  return `${days} 天 ${rest} 毫秒`
 }
 
 /** 单点时间 flag 解析（`parseTimePoint` 的用法错误包装）。 */
@@ -514,7 +520,8 @@ export function ticketSearchFieldNotes(): Record<string, string> {
       + '推进 offset，不按投影后的行数',
     endpoint: '本次调用的接口 id',
     applied: '本次实际发送的请求体参数（键名转 snake_case，含默认值）—— 用来把结果与请求对上。'
-      + '手动翻页时按首屏激活的轴把它作为下一屏的 flag 输入。' + CREDENTIAL_SELECTION_NOTE,
+      + '⚠️ 时间字段是 epoch 毫秒，不能直接作为 flag 输入 —— 手动翻页请复用 resolved_range 的 '
+      + 'ISO 端点（按首屏激活的轴传回对应 flag）。' + CREDENTIAL_SELECTION_NOTE,
     'applied.start': '创建时间轴窗口起点（epoch 毫秒）。未出现 = 本次走操作时间轴（op 轴）',
     'applied.end': '创建时间轴窗口终点（epoch 毫秒）。未出现 = 本次走 op 轴',
     'applied.op_start': '操作时间轴窗口起点（epoch 毫秒）。未出现 = 本次走创建时间轴',
@@ -581,6 +588,8 @@ export function ticketLogsFieldNotes(): Record<string, string> {
     corpName: '厂商文档标注必填，实测 0/177 行存在 —— 不要依赖它',
     staffId: '动作发起客服 id。⚠️ -1 = 无处理人（系统哨兵），统计前必须过滤',
     holderId: '处理人 id。⚠️ -99 = System（系统哨兵），统计前必须过滤',
+    operatorId: '操作人 id（实测与 operator 字段并存，与 staffId 的对应关系未实测 —— '
+      + '不要用两者互相推断）',
     connectionId: '关联会话 id 的来源 —— 实测它是 sessionId（传工单 id/userId 去查会话'
       + '会报 14004）',
     custom: '自定义字段数组。value 永远是字符串',
@@ -644,6 +653,8 @@ export function ticketFiltersFieldNotes(): Record<string, string> {
       + '不是客服状态）',
     resolved: '--staff 的解析结果。未出现 = 未给 --staff、按管理员视角查询。' + ATTRIBUTION_LEGEND,
     'resolved.staff': '同上，--staff 的解析分片（结构复用写族）',
+    not_found: '接口返回成功但 data 是空数组。⚠️ 该位只表示「结构为空」：可能是租户没有'
+      + '任何保存视图，也可能是 --status 1 时没有启用的视图 —— 具体厂商语义未实测',
     warning: '人读软告警（单个字符串，多因按固定顺序用全角分号连接成一条）：可能包含归属'
       + '不可确认披露与空数组说明（data 为空数组 → not_found，厂商语义未实测）',
   }

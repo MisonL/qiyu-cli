@@ -49,16 +49,17 @@ function covered(k: string, keys: string[]): boolean {
  * 断言 data 的每个字段都有释义（或明确列在自明清单里）。
  *
  * ⚠️ 根数组的已知坑（2026-12-10）：`Object.keys([...])` 取到的是下标（`"0"`），不是
- * 元素字段名 —— 直接套会拿一个永远对不上图例的键判红/判绿都是假的。根数组按**首元素**
- * 的键集断言（与 reverse 守卫的 `leaves()` 同口径：行字段名即图例键）。
+ * 元素字段名 —— 直接套会拿一个永远对不上图例的键判红/判绿都是假的。根数组按**所有
+ * 元素**的键集断言：只看首元素时，第二行才出现的字段（如 logs 的 operatorId）会整段
+ * 逃过覆盖检查（2026-12-10 双路评审）。
  */
 function assertAllCovered(where: string, selfEvident: string[] = []): void {
   const keys = Object.keys(notes())
   const d = data()
   const topKeys: string[] = Array.isArray(d)
-    ? (d.length > 0 && d[0] !== null && typeof d[0] === 'object'
-      ? Object.keys(d[0] as Record<string, unknown>)
-      : [])
+    ? [...new Set(d.flatMap((row) => (
+      row !== null && typeof row === 'object' ? Object.keys(row as Record<string, unknown>) : []
+    )))]
     : (d !== null && typeof d === 'object' ? Object.keys(d as Record<string, unknown>) : [])
   for (const k of topKeys) {
     if (selfEvident.includes(k)) continue
@@ -180,6 +181,10 @@ describe('每条有图例的命令：输出字段必须被图例覆盖（反向�
           info: [{ title: '标题', content: '正文' }], corpName: null, staffId: 1001,
           holderId: -99, connectionId: 's1', custom: [{ value: '"x"' }],
           nodeInfoList: [{ name: 'TRIGGER_TASK' }],
+        }, {
+          // 第二行独有字段（operatorId 实测存在于真实日志行）：守卫只看首元素时
+          // 这个字段会整段逃过覆盖检查（2026-12-10 双路评审）。
+          id: 2, time: 1791907300000, action: '转交', actionType: 4, operatorId: 1001,
         }] }),
         { status: 200, headers: { 'content-type': 'application/json' } }))))
       out = ''

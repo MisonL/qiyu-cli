@@ -15,6 +15,7 @@ import {
   storeLocationOf, metadataTimeoutHint, syncStatusCommand, syncRunCommand,
 } from '../output.js'
 import { mapThrownToExit } from './api.js'
+import { profileFlagProblem } from './credentials-source.js'
 import { openGuardedSession } from './db.js'
 import { parsePositiveInt, ValueFlagError } from './value-flags.js'
 import { resolveStaff, resolveGroups, requireBaseTables } from './name-resolve.js'
@@ -30,6 +31,13 @@ export interface Ctx {
   dbPath?: string
   profileFlag?: string
   backendFlag?: string
+  /**
+   * 命令行的 `--profile` **原始取值**（未做任何归一）。`resolveRef` 在名字解析前用它
+   * 跑 `profileFlagProblem`（凭证上下文前置校验）——校验必须发生在开库与凭证读取之前，
+   * 而 builder 的纯参数校验发生在它之前（仓库既有裁决：参数错误排在环境错误之前）。
+   * 与 `profileFlag`（开库后由 store 解析出的**生效档名**）是两个时刻的值，不要混用。
+   */
+  profileFlagInput?: string
   /**
    * 库路径的来源层（`openGuardedSession` 透传 `resolveStoreConfig().pathSource`）。
    * 读族据此判断「凭证来源与库来源能否对应」——`'config'` 之外的来源
@@ -49,6 +57,7 @@ export interface Ctx {
 export function nameCtx(store: { db?: string; profile?: string; backend?: string }): Ctx {
   const ctx: Ctx = {
     session: undefined,
+    profileFlagInput: store.profile,
     ensureOpened: async (): Promise<number | undefined> => {
       if (ctx.session !== undefined) return undefined
       let opened: Awaited<ReturnType<typeof openGuardedSession>>
@@ -97,6 +106,12 @@ export function isNumericRef(input: string): boolean {
 export async function resolveRef(
   ctx: Ctx, input: string, kind: 'staff' | 'group', flag: string,
 ): Promise<{ id: number; resolved: Record<string, unknown> } | { exit: number }> {
+  // 凭证上下文前置校验（唯一实现点 `profileFlagProblem`）：必须发生在开库与凭证读取之前。
+  // 放在这里（而不是命令入口）是为了让 builder 的纯参数校验先跑——两条错误同时存在时
+  // 报参数错误（用户先改参数），与读族「纯参数校验 → profile → 名字解析」同一顺序。
+  // 数字 ref 也要校验：它零开库，但凭证仍会按错误的档位解析。
+  const profileProblem = profileFlagProblem(ctx.profileFlagInput)
+  if (profileProblem !== undefined) return { exit: usageFail(profileProblem.message, profileProblem.hint) }
   if (isNumericRef(input)) {
     try {
       return { id: parsePositiveInt(input, flag), resolved: { entity: kind, input, id: input, matched_by: ['id'], source: 'id' } }

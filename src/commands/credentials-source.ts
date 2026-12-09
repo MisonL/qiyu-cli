@@ -44,9 +44,11 @@ const has = (v: string | undefined): boolean => nonEmptyValue(v) !== undefined
  * message/hint。
  *
  * 两条拒绝（都在网络与读文件**之前**）：
- *   ① `--profile ''` —— `resolveCredentialsUsingFile` 把空串当「未设置」，
- *      会**静默回落** QIYU_PROFILE/defaultProfile。用户以为自己指定了档位，
- *      实际用的是另一份凭证 —— 指向另一个租户，且没有任何提示。拒绝并说明。
+ *   ① `--profile ''`（含纯空白）—— `resolveCredentialsUsingFile` 把空串当「未设置」，
+ *      会**静默回落** QIYU_PROFILE/defaultProfile；纯空白则会被当作档名去查（查不到
+ *      后报「缺凭证」），归因不到真正的成因。判据是 `trim() === ''`，与 store 侧
+ *      `resolveStoreConfig` 的守卫（`flags.profile.trim() === ''`）**同一口径** ——
+ *      同一取值不许两处给出两种解读。
  *   ② 环境凭证（QIYU_APP_KEY/QIYU_APP_SECRET 任一非空）+ `--profile` ——
  *      环境凭证**恒覆盖**文件凭证（`resolveCredentialsUsingFile` 的合流次序），
  *      于是 `--profile beta` 会静默失效、实际用的仍是环境变量那套凭证。
@@ -54,16 +56,20 @@ const has = (v: string | undefined): boolean => nonEmptyValue(v) !== undefined
  *      注意判据是**任一非空**而不是「齐备」：只设了 appKey 的环境同样是
  *      「环境凭证上下文」，此时再给 --profile，凭证来源将是一半环境一半文件 ——
  *      比任何一种单一来源都更难解释。
+ *
+ * ⚠️ 已知边界（2026-12-10 评审）：本函数与凭证/库解析各读一次配置文件，两次读之间
+ * 外部进程改写 config.json 时，库与凭证可能来自不同修订（毫秒级窗口）。本命令不承诺
+ * 单快照一致性 —— 需要绝对一致的场景请在无并发写入时运行。
  */
 export function profileFlagProblem(
   profile: string | undefined,
   env: CredEnv = currentCredentialEnv(),
 ): { message: string; hint?: string } | undefined {
   if (profile === undefined) return undefined
-  if (profile === '') {
+  if (profile.trim() === '') {
     return {
-      message: '--profile 不能为空：空串会被当作「未设置」并静默回落 QIYU_PROFILE/默认档位'
-        + '——你以为指定了凭证，实际用的可能是另一份',
+      message: '--profile 不能为空：空串会被当作「未设置」并静默回落 QIYU_PROFILE/默认档位，'
+        + '纯空白会被当作档名去查 —— 你以为指定了凭证，实际用的可能是另一份',
       hint: '写 `--profile <档名>` 指定配置里的档位，或去掉该 flag 按默认规则选档',
     }
   }
@@ -72,10 +78,17 @@ export function profileFlagProblem(
     ...(has(env.appSecret) ? ['QIYU_APP_SECRET'] : []),
   ]
   if (envNames.length > 0) {
+    // ⚠️ 只设了一个环境变量时**不能**建议「去掉 --profile 使用环境凭证」：合流是
+    // env 优先、缺项由文件补 —— 那会拼出一半环境一半文件的来源，比任何一种单一来源
+    // 都更难解释（2026-12-10 双路评审）。
+    const dropProfileAdvice = envNames.length < 2
+      ? '或先把 QIYU_APP_KEY 与 QIYU_APP_SECRET 都设为环境变量，再去掉 --profile 使用环境凭证'
+        + '（只设一个会与环境/文件凭证混合来源）'
+      : '或去掉 --profile 使用环境凭证'
     return {
       message: `环境凭证（${envNames.join('、')}）与 --profile 不能同时使用：`
         + '环境凭证恒覆盖配置文件凭证，--profile 会静默失效 —— 两个信号可能指向不同租户，本命令拒绝猜测',
-      hint: `二选一：\`unset ${envNames.join(' ')}\` 改用配置档位，或去掉 --profile 使用环境凭证`,
+      hint: `二选一：\`unset ${envNames.join(' ')}\` 改用配置档位，${dropProfileAdvice}`,
     }
   }
   return undefined

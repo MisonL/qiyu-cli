@@ -54,6 +54,13 @@ export interface ErrorInput {
    * 不发请求。与 `candidates` 同样含外部字节（comment 原文/附件 JSON），出口统一净化。
    */
   preview?: unknown
+  /**
+   * 写族确认门禁专用：本次写操作选中的凭证档位（仅当显式给了 `--profile`）。
+   * 同一数字 id 的写命令在 beta/prod 两档下 preview 与 target 完全相同、只有凭证不同——
+   * 不披露档位时，人类确认的是一个「看不出租户」的操作（2026-12-10 双路评审）。
+   * 未给 `--profile` 时不出现：租户由 QIYU_PROFILE/默认档/环境凭证决定。
+   */
+  profile?: string
 }
 
 /** 真正写进 stdout 的形态：下划线命名。这是 Agent 契约的一部分，不可随意改名。 */
@@ -77,6 +84,8 @@ export interface ErrorPayload {
   candidates?: unknown[]
   /** 将要发送的请求体（见 `ErrorInput.preview`）。只在写族 `needs_confirmation` 里出现。 */
   preview?: unknown
+  /** 本次写操作选中的凭证档位（见 `ErrorInput.profile`）。只在显式给了 `--profile` 时出现。 */
+  profile?: string
 }
 
 /**
@@ -552,6 +561,7 @@ export function fail(error: ErrorInput): number {
   if (error.hint) e.hint = sanitizeMessage(withDbArgContract(error.hint))
   if (error.candidates) e.candidates = sanitizeDeep(error.candidates) as unknown[]
   if (error.preview) e.preview = sanitizeDeep(error.preview)
+  if (error.profile !== undefined) e.profile = sanitizeMessage(error.profile)
   if (error.retryAfter) e.retry_after = error.retryAfter
   if (error.retryStrategy) e.retry_strategy = error.retryStrategy
   if (error.fallback) e.fallback = error.fallback
