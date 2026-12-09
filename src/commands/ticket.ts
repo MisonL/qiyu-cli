@@ -26,7 +26,7 @@ import {
   prettyAfterSubcommand, prettyPositionalProblem,
 } from './spec-types.js'
 import type { CommandSpec, FlagSpec } from './spec-types.js'
-import { parseValueFlags, requireFlags, parsePositiveInt, ValueFlagError } from './value-flags.js'
+import { parseValueFlags, requireFlags, parsePositiveInt, parseNonNegativeInt, ValueFlagError } from './value-flags.js'
 import type { ParsedValueFlags } from './value-flags.js'
 import { mapThrownToExit } from './api.js'
 import { resolveCredentialsUsingFile, currentCredentialEnv } from './credentials-source.js'
@@ -183,13 +183,8 @@ function parseJsonArray(raw: string | undefined, flag: string, maxItems?: number
   return parsed
 }
 
-/** 非负整数（typeId 的 0 合法；其余 id 用 parsePositiveInt）。 */
-function parseNonNegativeInt(raw: string, flag: string): number {
-  if (!/^\d+$/.test(raw)) throw new ValueFlagError(`${flag} 必须是非负整数 id（收到 ${describeArgs([raw])}）`)
-  const n = Number(raw)
-  if (!Number.isSafeInteger(n)) throw new ValueFlagError(`${flag} 超出安全整数范围（收到 ${describeArgs([raw])}）`)
-  return n
-}
+// 非负整数（typeId 的 0 合法；其余 id 用 parsePositiveInt）—— 判据收在
+// value-flags.ts（读族 --status/--offset 共用同一实现点，两处各写一份必然漂移）。
 
 /**
  * 发送前拒绝**控制字符**（除了换行与制表符）。

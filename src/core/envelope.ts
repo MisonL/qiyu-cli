@@ -458,3 +458,36 @@ export function tryRepairDetailFollower(text: string): unknown | null {
   if (typeof f !== 'object' || f === null || Array.isArray(f)) return null
   return root
 }
+
+// ————————————————————————————————————————————————————————————————
+// 读族容器校验的原始 token 扫描（设计稿 §6）
+// ————————————————————————————————————————————————————————————————
+
+/** `scanTopLevelValueToken` 的结果：取到词 / 重复键 / 缺键 / 不是可枚举对象。 */
+export type TopLevelValueToken =
+  | { kind: 'ok'; token: string }
+  | { kind: 'duplicate' }
+  | { kind: 'missing' }
+  | { kind: 'not_object' }
+
+/**
+ * 顶层对象某键的**原始值 token** 扫描：读族拿到 shape C 的 `CallResult.messageText`
+ * （原始内层报文）后，用它取 `total` 值位的原文 —— `JSON.parse` 会把
+ * `9007199254740991.1` 舍入成整数、把 `-1e-400` 舍成 `-0`，只看解析结果无法拒绝
+ * 这类静默舍入（设计稿 §6 容器校验）。
+ *
+ * 键按**解码后**的名字匹配（用 JSON 转义拼写的同名键与 `total` 是同一个键）；重复键返回
+ * `duplicate` —— `JSON.parse` 只保留最后一个，取首个 token 校验的会是一份
+ * 没被消费的原词。只做取词，不做词法判断（合法词法与安全整数由调用方判）。
+ */
+export function scanTopLevelValueToken(text: string, key: string): TopLevelValueToken {
+  const members = objectMembers(text, skipWs(text, 0))
+  if (members === null) return { kind: 'not_object' }
+  const hits = members.filter((m) => m.key === key)
+  if (hits.length === 0) return { kind: 'missing' }
+  if (hits.length > 1) return { kind: 'duplicate' }
+  const start = hits[0]!.valueStart
+  const end = valueEnd(text, start)
+  if (end === null) return { kind: 'not_object' }
+  return { kind: 'ok', token: text.slice(start, end) }
+}

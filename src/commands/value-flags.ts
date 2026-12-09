@@ -115,8 +115,21 @@ export function requireFlags(values: Map<string, string>, names: readonly string
 export function parsePositiveInt(raw: string, flag: string): number {
   if (!/^\d+$/.test(raw)) throw new ValueFlagError(`${flag} 必须是正整数 id（收到 ${describeArgs([raw])}）`)
   const n = Number(raw)
-  if (!Number.isSafeInteger(n) || n < 1) {
-    throw new ValueFlagError(`${flag} 超出安全整数范围（收到 ${describeArgs([raw])}）`)
-  }
+  // ⚠️ 两个失败分支必须分开点名：0 在安全整数范围内，把它报成「超出安全整数范围」
+  // 是一句与事实相反的话（Agent 会去找一个更小的数字，而它只需要 > 0）。
+  if (!Number.isSafeInteger(n)) throw new ValueFlagError(`${flag} 超出安全整数范围（收到 ${describeArgs([raw])}）`)
+  if (n < 1) throw new ValueFlagError(`${flag} 必须是正整数（收到 ${describeArgs([raw])}）`)
+  return n
+}
+
+/**
+ * 非负整数（ticket 写族的 typeId 与读族的 `--status/--offset` 共用；0 是合法业务值）。
+ * 判据与 `parsePositiveInt` 同源，只是下界放到 0 —— 同一类校验只许一个实现点，
+ * 两个命令族各写一份必然漂移。
+ */
+export function parseNonNegativeInt(raw: string, flag: string): number {
+  if (!/^\d+$/.test(raw)) throw new ValueFlagError(`${flag} 必须是非负整数（收到 ${describeArgs([raw])}）`)
+  const n = Number(raw)
+  if (!Number.isSafeInteger(n)) throw new ValueFlagError(`${flag} 超出安全整数范围（收到 ${describeArgs([raw])}）`)
   return n
 }

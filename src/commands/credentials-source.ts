@@ -38,6 +38,48 @@ export type CredOutcome = { ok: true; creds: Credentials } | { ok: false; error:
 /** env 里该字段是否有**非空**值（空串视为未设置 —— 判据的唯一实现在 core/config.ts）。 */
 const has = (v: string | undefined): boolean => nonEmptyValue(v) !== undefined
 
+/**
+ * `--profile` 的**前置用法校验**（读族 `ticket search/get/logs` 专用，设计稿 §4.2）：
+ * 返回 undefined = 放行；否则是用法错误（退出码 2）的 message/hint。
+ *
+ * 两条拒绝（都在网络与读文件**之前**）：
+ *   ① `--profile ''` —— `resolveCredentialsUsingFile` 把空串当「未设置」，
+ *      会**静默回落** QIYU_PROFILE/defaultProfile。用户以为自己指定了档位，
+ *      实际用的是另一份凭证 —— 指向另一个租户，且没有任何提示。拒绝并说明。
+ *   ② 环境凭证（QIYU_APP_KEY/QIYU_APP_SECRET 任一非空）+ `--profile` ——
+ *      环境凭证**恒覆盖**文件凭证（`resolveCredentialsUsingFile` 的合流次序），
+ *      于是 `--profile beta` 会静默失效、实际用的仍是环境变量那套凭证。
+ *      两个信号可能指向不同租户，本命令拒绝猜测，要求二选一。
+ *      注意判据是**任一非空**而不是「齐备」：只设了 appKey 的环境同样是
+ *      「环境凭证上下文」，此时再给 --profile，凭证来源将是一半环境一半文件 ——
+ *      比任何一种单一来源都更难解释。
+ */
+export function profileFlagProblem(
+  profile: string | undefined,
+  env: CredEnv = currentCredentialEnv(),
+): { message: string; hint?: string } | undefined {
+  if (profile === undefined) return undefined
+  if (profile === '') {
+    return {
+      message: '--profile 不能为空：空串会被当作「未设置」并静默回落 QIYU_PROFILE/默认档位'
+        + '——你以为指定了凭证，实际用的可能是另一份',
+      hint: '写 `--profile <档名>` 指定配置里的档位，或去掉该 flag 按默认规则选档',
+    }
+  }
+  const envNames = [
+    ...(has(env.appKey) ? ['QIYU_APP_KEY'] : []),
+    ...(has(env.appSecret) ? ['QIYU_APP_SECRET'] : []),
+  ]
+  if (envNames.length > 0) {
+    return {
+      message: `环境凭证（${envNames.join('、')}）与 --profile 不能同时使用：`
+        + '环境凭证恒覆盖配置文件凭证，--profile 会静默失效 —— 两个信号可能指向不同租户，本命令拒绝猜测',
+      hint: `二选一：\`unset ${envNames.join(' ')}\` 改用配置档位，或去掉 --profile 使用环境凭证`,
+    }
+  }
+  return undefined
+}
+
 export function resolveCredentialsUsingFile(
   env: CredEnv = currentCredentialEnv(),
   opts: { configPath?: string; profile?: string; envProfile?: string } = {},
