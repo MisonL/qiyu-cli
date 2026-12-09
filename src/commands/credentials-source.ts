@@ -57,9 +57,11 @@ const has = (v: string | undefined): boolean => nonEmptyValue(v) !== undefined
  *      「环境凭证上下文」，此时再给 --profile，凭证来源将是一半环境一半文件 ——
  *      比任何一种单一来源都更难解释。
  *
- * ⚠️ 已知边界（2026-12-10 评审）：本函数与凭证/库解析各读一次配置文件，两次读之间
- * 外部进程改写 config.json 时，库与凭证可能来自不同修订（毫秒级窗口）。本命令不承诺
- * 单快照一致性 —— 需要绝对一致的场景请在无并发写入时运行。
+ * ⚠️ 已知边界（2026-12-10 评审）：本函数只读环境变量；真正的两次配置文件读取发生在
+ * 调用链更下游 —— `openGuardedSession`（库解析，`resolveStoreConfig`）与
+ * `resolveCredentialsUsingFile`（凭证解析，`fileCredentials`）各读一次 config.json。
+ * 两次读之间外部进程改写该文件时，库与凭证可能来自不同修订（毫秒级窗口）。本命令
+ * 不承诺单文件快照一致性 —— 需要绝对一致的场景请在无并发写入时运行。
  */
 export function profileFlagProblem(
   profile: string | undefined,
@@ -85,10 +87,15 @@ export function profileFlagProblem(
       ? '或先把 QIYU_APP_KEY 与 QIYU_APP_SECRET 都设为环境变量，再去掉 --profile 使用环境凭证'
         + '（只设一个会与环境/文件凭证混合来源）'
       : '或去掉 --profile 使用环境凭证'
+    // hint 里的命令会被 Agent 真的执行 —— 按平台给可执行方言（PowerShell 没有 unset；
+    // Windows 的 Git Bash 也认 Remove-Item 会失败，但 win32 下 PowerShell 是主方言）。
+    const unsetCmd = process.platform === 'win32'
+      ? `Remove-Item Env:${envNames.join(', Env:')}`
+      : `unset ${envNames.join(' ')}`
     return {
       message: `环境凭证（${envNames.join('、')}）与 --profile 不能同时使用：`
         + '环境凭证恒覆盖配置文件凭证，--profile 会静默失效 —— 两个信号可能指向不同租户，本命令拒绝猜测',
-      hint: `二选一：\`unset ${envNames.join(' ')}\` 改用配置档位，${dropProfileAdvice}`,
+      hint: `二选一：\`${unsetCmd}\` 改用配置档位，${dropProfileAdvice}`,
     }
   }
   return undefined

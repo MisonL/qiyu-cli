@@ -492,4 +492,46 @@ describe('ticket 写族：--profile 选档（凭证与本地库同档）', () =>
     expect(err).not.toContain('环境凭证')
     expect(spy).not.toHaveBeenCalled()
   })
+
+  it('attachments/目标二选一 的纯参数错误也先于 profile 冲突（P3-1：前移到名字解析之前）', async () => {
+    // 这两条纯参数校验原先排在 staffOf（→ resolveRef → profile 校验）之后，
+    // 与环境凭证互斥同给时会被 profile 抢先，Agent 要两轮才能修完（2026-12-10 复评）。
+    const spy = stubFetch()
+    expect(await ticketCommand(['finish', '--ticket-id', '1', '--staff', '1',
+      '--attachments', '{bad', '--profile', 'beta'])).toBe(2)
+    expect(err).toContain('--attachments')
+    expect(err).not.toContain('环境凭证')
+    out = ''; err = ''
+    expect(await ticketCommand(['reopen', '--ticket-id', '1', '--staff', '1', '--comment', 'c',
+      '--profile', 'beta'])).toBe(2)
+    expect(err).toContain('目标必须恰好给一个')
+    expect(err).not.toContain('环境凭证')
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('error.profile 出口净化：C1 控制字符被抹成占位（终端注入面）', async () => {
+    // preview/candidates 都有逐层净化的钉住用例，profile 也必须钉：\u009b 是 CSI，
+    // trim() 不剥它（不是空白），能通过 --profile 判据进入确认信封。
+    vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', '')
+    const spy = stubFetch()
+    expect(await ticketCommand(['apply', '--ticket-id', '42', '--staff', '1',
+      '--profile', '\u009b31m'])).toBe(4)
+    expect(errorOf().profile).not.toContain('\u009b')
+    expect(errorOf().profile).toContain('·31m')
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('名字分支：profile 校验先于开库（冲突报错不被 store 的档位解析抢先）', async () => {
+    // resolveRef 把 profile 校验放在 ensureOpened 之前是本轮修复的核心承诺。
+    // 数字 ref 路径测不出顺序（校验在 parsePositiveInt 之前，挪到开库后也只有一个分支）；
+    // 名字 ref + 不存在的档位 beta：若校验在开库之后，会先撞 store 的「档位不存在」，
+    // 而正确的第一错误是环境凭证互斥（beforeEach 已设环境凭证）。
+    // ⚠️ 空白档名形态没有区分力：store 侧守卫（resolveStoreConfig）报同一句
+    // 「--profile 不能为空」，凭证侧挪到开库后该形态照样绿 —— 所以用互斥形态钉顺序。
+    const spy = stubFetch()
+    expect(await ticketCommand(['apply', '--ticket-id', '1', '--staff', 'some-name',
+      '--db', dbPath(), '--profile', 'beta'])).toBe(2)
+    expect(err).toContain('环境凭证')
+    expect(spy).not.toHaveBeenCalled()
+  })
 })

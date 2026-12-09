@@ -173,14 +173,15 @@ const TICKET_USAGE = `用法：qiyu ticket <子命令> [参数]（写命令另�
   ${SUBSPECS.map((s) => 'ticket ' + s.usage).join('\n  ')}
 
 确认门禁：不给 --yes 时不发请求，返回 kind: "needs_confirmation"（退出码 4）+ preview
-（将要发送的完整请求体）。这是不可逆操作 —— 把 preview 与目标复述给人类、得到许可后才加 --yes。
+（将要发送的完整请求体）；显式给了 --profile 时另带 profile（本次选中的凭证档位）。这是
+不可逆操作 —— 把 preview、目标与档位一并复述给人类、得到许可后才加 --yes。
 ⚠️ 写端点的响应信封从未实测：ok:true 只代表 HTTP 200 且按宽松规则解包成功，不代表工单状态
 符合预期；服务端把限流/错误塞进纯文本 message 时本 CLI 可能显示成功。务必用只读接口复核。
 
 名称解析：--staff / --assignee / --group 接受数字 id 或名字（名字走本地库；重名返回
 kind: "ambiguous" + 候选、拒绝发送）。⚠️ 本地库是同步快照，解析出的 id 可能已失效。
 
-出错时 stdout 是 {"ok":false,"error":{code,kind,retryable,message,hint?,preview?}}；按 kind 分支。
+出错时 stdout 是 {"ok":false,"error":{code,kind,retryable,message,hint?,preview?,profile?}}；按 kind 分支。
 退出码：0 成功 · 1 业务错误 · 2 用法错误 · 3 网络错误 · 4 需要确认
 `
 
@@ -264,15 +265,31 @@ async function staffOf(p: ParsedValueFlags, ctx: Ctx): Promise<{ id: number; res
   return resolveRef(ctx, raw, 'staff', '--staff')
 }
 
+/**
+ * 「目标二选一」的**纯参数校验**（不解析名字，唯一实现点）。
+ *
+ * 必须能在 builder 顶部、任何名字解析（`resolveRef` → 凭证上下文校验）之前调用：
+ * 纯参数错误恒先于 profile 校验与环境错误（仓库既有裁决）。`targetOf` 内的同名调用
+ * 是幂等兜底 —— 给忘了前移的调用方保底。
+ *
+ * `mode: 'required'`（reopen/transfer/targetOf）：恰好给一个才放行；
+ * `mode: 'optional'`（create 的目标可省略）：允许都不给，但给了就不能两个都给。
+ */
+function assertTargetPair(values: Map<string, string>, mode: 'required' | 'optional'): void {
+  const assignee = values.get('--assignee')
+  const group = values.get('--group')
+  const given = (assignee !== undefined ? 1 : 0) + (group !== undefined ? 1 : 0)
+  if (given === 1 || (given === 0 && mode === 'optional')) return
+  throw new ValueFlagError('目标必须恰好给一个：--assignee（客服）或 --group（组）')
+}
+
 /** 解析「二选一目标」（`--assignee`/`--group`），把结果写进 `out`，返回解析片段。 */
 async function targetOf(
   p: ParsedValueFlags, ctx: Ctx, keys: { assignee: string; group: string }, out: Record<string, unknown>,
 ): Promise<{ resolved: Record<string, unknown> } | { exit: number }> {
+  assertTargetPair(p.values, 'required')
   const assignee = p.values.get('--assignee')
   const group = p.values.get('--group')
-  if ((assignee !== undefined) === (group !== undefined)) {
-    throw new ValueFlagError('目标必须恰好给一个：--assignee（客服）或 --group（组）')
-  }
   const resolved: Record<string, unknown> = {}
   if (assignee !== undefined) {
     const r = await resolveRef(ctx, assignee, 'staff', '--assignee')
@@ -342,6 +359,9 @@ const BUILDERS: Record<string, Builder> = {
     }
     const attachments = parseJsonArray(p.values.get('--attachments'), '--attachments')
     if (attachments !== undefined) body.attachments = attachments
+    // 目标二选一的纯参数校验前移：给了就必须恰好一个 —— 纯参数错误先于 profile
+    // 校验（resolveRef 入口）与名字解析（2026-12-10 复评 P3-1）。
+    assertTargetPair(p.values, 'optional')
 
     const staff = await staffOf(p, ctx)
     if ('exit' in staff) return staff
@@ -367,11 +387,13 @@ const BUILDERS: Record<string, Builder> = {
 
   async finish(p, ctx) {
     const ticketId = parsePositiveInt(requiredValue(p.values, '--ticket-id'), '--ticket-id')
+    // 纯参数校验（attachments 的 JSON 合法性）前移到名字解析之前：纯参数错误恒先于
+    // profile 校验（resolveRef 入口）与环境错误（2026-12-10 复评 P3-1）。
+    const attachments = parseJsonArray(p.values.get('--attachments'), '--attachments')
     const staff = await staffOf(p, ctx)
     if ('exit' in staff) return staff
     const body: Record<string, unknown> = { ticketId, staffId: staff.id }
     if (p.values.get('--comment') !== undefined) body.comment = p.values.get('--comment')
-    const attachments = parseJsonArray(p.values.get('--attachments'), '--attachments')
     if (attachments !== undefined) body.attachments = attachments
     return { body, resolved: { staff: staff.resolved } }
   },
@@ -379,6 +401,7 @@ const BUILDERS: Record<string, Builder> = {
   async reopen(p, ctx) {
     requiredValue(p.values, '--comment')
     const ticketId = parsePositiveInt(requiredValue(p.values, '--ticket-id'), '--ticket-id')
+    assertTargetPair(p.values, 'required') // 纯参数校验前移（2026-12-10 复评 P3-1）
     const staff = await staffOf(p, ctx)
     if ('exit' in staff) return staff
     const body: Record<string, unknown> = { ticketId, staffId: staff.id, comment: p.values.get('--comment') }
@@ -390,11 +413,13 @@ const BUILDERS: Record<string, Builder> = {
 
   async transfer(p, ctx) {
     const ticketId = parsePositiveInt(requiredValue(p.values, '--ticket-id'), '--ticket-id')
+    // 纯参数校验（attachments JSON、目标二选一）前移（2026-12-10 复评 P3-1）。
+    const attachments = parseJsonArray(p.values.get('--attachments'), '--attachments')
+    assertTargetPair(p.values, 'required')
     const staff = await staffOf(p, ctx)
     if ('exit' in staff) return staff
     const body: Record<string, unknown> = { ticketId, staffId: staff.id }
     if (p.values.get('--comment') !== undefined) body.comment = p.values.get('--comment')
-    const attachments = parseJsonArray(p.values.get('--attachments'), '--attachments')
     if (attachments !== undefined) body.attachments = attachments
     // transfer 的字段名是 targetStaffId/targetGroupId（params 表原样）。
     const t = await targetOf(p, ctx, { assignee: 'targetStaffId', group: 'targetGroupId' }, body)
@@ -433,10 +458,11 @@ const BUILDERS: Record<string, Builder> = {
   async reminder(p, ctx) {
     const ticketId = parsePositiveInt(requiredValue(p.values, '--ticket-id'), '--ticket-id')
     const comment = requiredValue(p.values, '--comment')
+    // 纯参数校验（attachments JSON）前移（2026-12-10 复评 P3-1）。
+    const attachments = parseJsonArray(p.values.get('--attachments'), '--attachments')
     const staff = await staffOf(p, ctx)
     if ('exit' in staff) return staff
     const body: Record<string, unknown> = { ticketId, staffId: staff.id, comment }
-    const attachments = parseJsonArray(p.values.get('--attachments'), '--attachments')
     if (attachments !== undefined) body.attachments = attachments
     return { body, resolved: { staff: staff.resolved } }
   },
@@ -535,9 +561,10 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
     }
     if ('exit' in built) return built.exit
 
-    // 凭证上下文校验兜底（唯一实现点 `profileFlagProblem`）：有名字解析的 builder 已在
-    // resolveRef 入口校验过；这里覆盖**无名字解析**的 builder（如 create）——仍发生在
-    // 门禁与凭证读取之前。校验是幂等的，重复调用不改变结果。
+    // 凭证上下文校验兜底（唯一实现点 `profileFlagProblem`）：当前 10 条 builder 的
+    // 成功路径都经 staffOf → resolveRef 校验过（resolveRef 入口），走到这里 profileProblem
+    // 必为 undefined —— 本兜底是为将来**不解析名字**的 builder 保留的防线（2026-12-10
+    // 复评 P3-2：此前注释误称 create 无名字解析，实际它必须给 --staff）。校验幂等。
     const profileProblem = profileFlagProblem(parsed.values.get('--profile'))
     if (profileProblem !== undefined) return usageFail(profileProblem.message, profileProblem.hint)
 

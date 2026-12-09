@@ -10,7 +10,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { resolveCredentialsUsingFile } from '../../src/commands/credentials-source.js'
+import { resolveCredentialsUsingFile, profileFlagProblem } from '../../src/commands/credentials-source.js'
 
 let home = ''
 const cfgPath = (): string => join(home, '.config', 'qiyu', 'config.json')
@@ -152,5 +152,57 @@ describe('纯空白凭证（A12，2026-11-06）', () => {
     const both = resolveCredentialsUsingFile({ appKey: ' ', appSecret: ' ' }, { configPath: cfgPath() })
     const m = (both as { error: { message: string } }).error.message
     expect(m).toContain('QIYU_APP_KEY、QIYU_APP_SECRET')
+  })
+})
+
+describe('profileFlagProblem：--profile 前置校验（读族与写族 10 条共用）', () => {
+  it('未给 --profile → 放行（undefined）', () => {
+    expect(profileFlagProblem(undefined, {})).toBeUndefined()
+  })
+
+  it('空串与纯空白都拒绝，且报「不能为空」（判据 trim，与 store 侧同口径）', () => {
+    for (const bad of ['', '   ', '\t']) {
+      const r = profileFlagProblem(bad, {})
+      expect(r, `--profile ${JSON.stringify(bad)} 必须被拒`).toBeDefined()
+      expect(r!.message).toContain('不能为空')
+      expect(r!.hint).toContain('--profile')
+    }
+  })
+
+  it('只设一个环境变量：hint 不给「去掉 --profile 用环境凭证」——那会拼出混合来源', () => {
+    // 合流是 env 优先、缺项由文件补：只设 QIYU_APP_KEY 时去掉 --profile 会拿
+    // 环境 appKey + 文件 appSecret —— 两个租户的凭证拼在一起（2026-12-10 复评 P2-2）。
+    const one = profileFlagProblem('beta', { appKey: 'k' })
+    expect(one).toBeDefined()
+    expect(one!.message).toContain('QIYU_APP_KEY')
+    expect(one!.message).not.toContain('QIYU_APP_SECRET')
+    expect(one!.hint).toContain('都设为环境变量')
+    expect(one!.hint).toContain('混合来源')
+  })
+
+  it('两个环境变量都设：hint 才是「去掉 --profile 使用环境凭证」', () => {
+    const two = profileFlagProblem('beta', { appKey: 'k', appSecret: 's' })
+    expect(two).toBeDefined()
+    expect(two!.message).toContain('QIYU_APP_KEY、QIYU_APP_SECRET')
+    expect(two!.hint).toContain('去掉 --profile 使用环境凭证')
+    expect(two!.hint).not.toContain('混合来源')
+    expect(two!.hint).not.toContain('都设为环境变量')
+  })
+
+  it('hint 的清除命令按平台给方言（POSIX unset / Windows Remove-Item）', () => {
+    // hint 里的命令会被 Agent 真的执行：PowerShell 没有 unset（2026-12-10 复评 P3-7）。
+    const hint = profileFlagProblem('beta', { appKey: 'k', appSecret: 's' })!.hint!
+    if (process.platform === 'win32') {
+      expect(hint).toContain('Remove-Item Env:QIYU_APP_KEY, Env:QIYU_APP_SECRET')
+      expect(hint).not.toContain('unset')
+    } else {
+      expect(hint).toContain('unset QIYU_APP_KEY QIYU_APP_SECRET')
+      expect(hint).not.toContain('Remove-Item')
+    }
+  })
+
+  it('环境变量为恰好空串视为未设置（不算环境凭证上下文）', () => {
+    // 与 resolveCredentialsUsingFile 的 has()（nonEmptyValue）同口径。
+    expect(profileFlagProblem('beta', { appKey: '', appSecret: '' })).toBeUndefined()
   })
 })

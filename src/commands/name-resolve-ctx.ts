@@ -107,8 +107,10 @@ export async function resolveRef(
   ctx: Ctx, input: string, kind: 'staff' | 'group', flag: string,
 ): Promise<{ id: number; resolved: Record<string, unknown> } | { exit: number }> {
   // 凭证上下文前置校验（唯一实现点 `profileFlagProblem`）：必须发生在开库与凭证读取之前。
-  // 放在这里（而不是命令入口）是为了让 builder 的纯参数校验先跑——两条错误同时存在时
-  // 报参数错误（用户先改参数），与读族「纯参数校验 → profile → 名字解析」同一顺序。
+  // 放在这里（而不是命令入口）是为了让 builder 的纯参数校验先跑——10 条 builder 的
+  // 必填/长度/闭集/JSON（attachments）/目标二选一都排在第一次 resolveRef 之前（2026-12-10
+  // 复评 P3-1 把落后的那几处前移了），两条错误同时存在时报参数错误（用户先改参数），
+  // 与读族「纯参数校验 → profile → 名字解析」同一顺序。
   // 数字 ref 也要校验：它零开库，但凭证仍会按错误的档位解析。
   const profileProblem = profileFlagProblem(ctx.profileFlagInput)
   if (profileProblem !== undefined) return { exit: usageFail(profileProblem.message, profileProblem.hint) }

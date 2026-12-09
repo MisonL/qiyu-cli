@@ -494,8 +494,12 @@ describe.each([
     const realFetch = globalThis.fetch
     vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
       JSON.stringify({ code: 200, data: [{
-        id: 1, time: 1791907200000, action: '创建', actionType: 1,
-        info: [{ title: '标题', content: '正文' }], corpName: null, staffId: 1001,
+        // 对齐真凭证抓取（03-logs.json）的 12 个真实顶层键 + 图例已解释的历史键；
+        // 元素层（info[].titleLang 等）也按真实形态被反向检查（2026-12-10 复评 P2-1）。
+        id: 1, time: 1791907200000, action: '创建', actionLang: '创建', actionType: 1,
+        customerSee: false, isEditor: 0, operator: '张三', operatorCorpId: 5411798,
+        worksheetMailBoo: false,
+        info: [{ title: '标题', titleLang: '标题', content: '正文' }], corpName: null, staffId: 1001,
         holderId: -99, connectionId: 's1', custom: [{ value: '"x"' }],
         nodeInfoList: [{ name: 'TRIGGER_TASK' }],
       }] }),

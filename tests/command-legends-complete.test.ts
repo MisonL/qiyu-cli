@@ -136,7 +136,7 @@ describe('每条有图例的命令：输出字段必须被图例覆盖（反向�
   })
 
   // ticket 读族六命令（实时通道，fetch 打桩；list/count 用数字 id 零开库）。
-  // 根数组（logs/filters）按首元素键集断言 —— 见 assertAllCovered 的根数组判据。
+  // 根数组（logs/filters）按所有元素的键**并集**断言 —— 见 assertAllCovered 的根数组判据。
   it('ticket search/list/count：data 字段都有释义', async () => {
     vi.stubEnv('QIYU_APP_KEY', 'k-test'); vi.stubEnv('QIYU_APP_SECRET', 's-test')
     const realFetch = globalThis.fetch
@@ -177,8 +177,13 @@ describe('每条有图例的命令：输出字段必须被图例覆盖（反向�
 
       vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
         JSON.stringify({ code: 200, data: [{
-          id: 1, time: 1791907200000, action: '创建', actionType: 1,
-          info: [{ title: '标题', content: '正文' }], corpName: null, staffId: 1001,
+          // 第一行对齐真凭证抓取（private/evidence 的 03-logs.json）的 12 个真实顶层键，
+          // 外加图例已解释的历史键（staffId/holderId 等来自更大样本）—— 守卫按「真实输出
+          // 形态」判红，而不是按手写的旧 fixture（2026-12-10 复评 P2-1）。
+          id: 1, time: 1791907200000, action: '创建', actionLang: '创建', actionType: 1,
+          customerSee: false, isEditor: 0, operator: '张三', operatorCorpId: 5411798,
+          worksheetMailBoo: false,
+          info: [{ title: '标题', titleLang: '标题', content: '正文' }], corpName: null, staffId: 1001,
           holderId: -99, connectionId: 's1', custom: [{ value: '"x"' }],
           nodeInfoList: [{ name: 'TRIGGER_TASK' }],
         }, {

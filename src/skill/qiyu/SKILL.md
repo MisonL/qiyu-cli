@@ -111,8 +111,9 @@ qiyu sync status
 - `qiyu kb search` / `qiyu kb detail` / `qiyu kb categories` 都要求 `--robot-id`，该编号必须由人类提供（见 setup.md）。
 - **工单查询优先用 `qiyu ticket search` 等读族六条（search/get/logs/list/filters/count，实时只读、无 `--yes`），不要用 `api call` 手拼 ticket 读接口**。search 的创建/操作两条时间轴、op 轴的成对与跨度纪律由命令校验（手拼 body 会把 `opEnd:0`、倒序对发出去并拿到合法的全量响应）；分页与限流口径见 `qiyu ticket search --help`。
 - **工单写操作优先用 `qiyu ticket create` 等 10 条语义子命令，不要用 `api call` 手拼 ticket 写接口**。四条纪律：
-  ① 未给 `--yes` 时命令**不发请求**，返回退出码 4 + `error.preview`（将要发送的完整请求体）——
-  把 preview 与目标复述给人类，得到许可后才加 `--yes`，**绝不自动追加**；
+  ① 未给 `--yes` 时命令**不发请求**，返回退出码 4 + `error.preview`（将要发送的完整请求体；
+  显式给了 `--profile` 时另带 `error.profile` = 本次选中的凭证档位）——
+  把 preview、目标与档位复述给人类，得到许可后才加 `--yes`，**绝不自动追加**；
   ② 写端点的响应信封从未实测：`ok:true` 只代表 HTTP 200 且按宽松规则解包成功，**不代表工单状态
   符合预期**（服务端把限流/错误塞进纯文本 message 时可能显示成功）——写完务必用读族命令
   （`qiyu ticket get --ticket-id <id>` / `qiyu ticket logs --ticket-id <id>` / `qiyu ticket search`）
