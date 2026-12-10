@@ -105,7 +105,12 @@ export function isNumericRef(input: string): boolean {
  */
 export async function resolveRef(
   ctx: Ctx, input: string, kind: 'staff' | 'group', flag: string,
+  opts: { inputEcho?: boolean } = {},
 ): Promise<{ id: number; resolved: Record<string, unknown> } | { exit: number }> {
+  // `inputEcho:false`（会话读族 2026-12-10）：找不到/重名的错误**不回显输入值**。
+  // 默认 `true`——工单族的既有文案逐字不变（其测试钉着原文）。candidates 照常保留：
+  // 那是库解析出的实体、供人选定的对象，不是原始输入。
+  const echoInput = opts.inputEcho !== false
   // 凭证上下文前置校验（唯一实现点 `profileFlagProblem`）：必须发生在开库与凭证读取之前。
   // 放在这里（而不是命令入口）是为了让 builder 的纯参数校验先跑——10 条 builder 的
   // 必填/长度/闭集/JSON（attachments）/目标二选一都排在第一次 resolveRef 之前（2026-12-10
@@ -171,14 +176,15 @@ export async function resolveRef(
 
   const groups = await resolveGroups(session, input)
   if (groups.length === 0) {
-    return { exit: usageFail(`${flag}：${describeArgs([input])} 在本地库里找不到对应组`,
+    const where = echoInput ? describeArgs([input]) : '（不回显输入值）'
+    return { exit: usageFail(`${flag}：${where} 在本地库里找不到对应组`,
       '组名用完整 `/` 路径（如 上级/下级）；先 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 同步。'
       + '用 `' + syncStatusCommand(loc) + '` 看水位') }
   }
   if (groups.length > 1) {
     return { exit: fail({
       code: 'ambiguous', kind: 'ambiguous', retryable: false,
-      message: `${flag}：${describeArgs([input])} 匹配到 ${groups.length} 个组（裸叶子名可能跨父节点撞名）`,
+      message: `${flag}：${echoInput ? describeArgs([input]) : '（不回显输入值）'} 匹配到 ${groups.length} 个组（裸叶子名可能跨父节点撞名）`,
       hint: '把候选的完整路径交给人类选定 —— 不要自行选择；选定后改用数字 id 或完整路径',
       candidates: groups.map((g) => ({ entity: 'group', id: g.ref.id, name: g.ref.name })),
     }) }

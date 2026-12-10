@@ -18,6 +18,7 @@ import {
 import type { CommandSpec, FlagSpec } from './spec-types.js'
 import { parsePositiveInt, ValueFlagError } from './value-flags.js'
 import { resolveCredentialsUsingFile, currentCredentialEnv, profileFlagProblem } from './credentials-source.js'
+import { type Ctx, nameCtx, resolveRef } from './name-resolve-ctx.js'
 import { maskValue, maskPhoneLike, FULL, NO_MASK_WARNING } from '../query/mask.js'
 
 /** 用法错误（退出码 2）：文案自构，**任何未知 token 都不回显**（v4 §4.2）。 */
@@ -71,8 +72,18 @@ const CATEGORIES_SPEC: CommandSpec = {
   rejected: ['--db', '--backend'],
 }
 
+const QUEUE_SPEC: CommandSpec = {
+  path: ['session', 'queue'],
+  flags: [...GLOBAL_FLAGS, { name: '--profile', kind: 'value' }, { name: '--no-mask', kind: 'bool' },
+    { name: '--db', kind: 'value' }, { name: '--backend', kind: 'value' }],
+  positionals: [{ name: 'group', domain: 'open' }],
+  // queue 是本族唯一接受 --db/--backend 的命令（组名解析要开本地库）；
+  // 数字 id 路径零开库、这两个 flag 无效——帮助与图例点破（v4 §3）。
+  rejected: [],
+}
+
 export const SESSION_SPECS: CommandSpec[] = [
-  GET_SPEC, TEMPLATE_SPEC, MESSAGES_SPEC, LIVE_SPEC, CATEGORIES_SPEC,
+  GET_SPEC, TEMPLATE_SPEC, MESSAGES_SPEC, LIVE_SPEC, CATEGORIES_SPEC, QUEUE_SPEC,
 ]
 
 
@@ -167,9 +178,8 @@ export function parseSessionArgv(
   // 缺位置参数的校验在 help 之后：调用方先查 bools 再决定是否抛；
   // 这里只记录数量，由调用方在确认非 help 请求后显式校验（v4 §4.4 顺序）。
   void positionalsSeen
-  for (const flag of ['--db', '--backend']) {
-    if (known.has(flag)) throw new SessionArgError(`${flag} 在本命令不适用（不打开本地库）`)
-  }
+  // 叶级拒绝只走 spec.rejected（上面 unknown-token 分支点名）；
+  // 此处不得按「flag 已知」硬判——queue 合法接受 --db/--backend 做组名解析。
   // 校验错误一律不回显取值：仅预定义参数名/槽位名出现。
   for (const [k, v] of values) {
     const flag = nameOf.get(k) ?? k
@@ -588,6 +598,89 @@ async function sessionZeroPositional(argv: string[], spec: CommandSpec, ep: Sess
   }
 }
 
+/** 归属披露（与 ticket-read.ts 的 ATTRIBUTION_WARNING 同句；改文案须两处同步）。 */
+const ATTRIBUTION_SENTENCE = '快照归属无法确认，建议以当前凭证先 `sync run` 再解析，或直接用数字 id'
+const ATTRIBUTION_WARNING = ATTRIBUTION_SENTENCE
+  + '（触发原因：环境凭证在效、库路径被 --db/QIYU_DB_PATH 覆盖、或所在档未配置显式 '
+  + 'store.path、落多档共享的内置默认路径 —— 本地库只承诺当前快照的内容，不承诺与本次请求同租户）'
+
+/** 与 ticket-read.ts:488 的 attributionUnconfirmable 同一判据（三个触发条件）。 */
+function queueAttributionUnconfirmable(ctx: Ctx): boolean {
+  if (ctx.pathSource === undefined) return false // 零开库（数字 id 路径）→ 不披露
+  const env = currentCredentialEnv()
+  if (nonEmptyValue(env.appKey) !== undefined || nonEmptyValue(env.appSecret) !== undefined) return true
+  return ctx.pathSource !== 'config'
+}
+
+/** queue 的已知行键集：staffInfo 非空行的键集**未取证**（A 未覆盖）——
+ *  空集意味着真实非空行的每个键都会进 mask_warnings（如实告警），
+ *  live smoke 取证后在此补齐（spec §9）。 */
+const QUEUE_KNOWN = new Set<string>([])
+const QUEUE_ENDPOINT: SessionEndpointSpec = {
+  endpoint: 'chat.queue.group.query', flags: QUEUE_SPEC.flags, positionals: 1,
+  container: 'array', fieldNotes: () => ({
+    staffInfo: '组内在线的客服列表（空数组 = 无人在线，正常态，不是查无此物）',
+    masked_columns: '本端点无已裁决的 PII 字段，恒为空数组',
+    mask_warnings: '行键集未取证（2026-12-10 live 样本均为空组）：非空行出现时每个未登记键在此告警',
+    applied: '已发请求参数回显（group_id 为解析后的数字 id）',
+    resolved: '组名解析结果（entity/input/id/matched_by 与同步水位）；数字 id 路径 source=id',
+    warning: '归属披露：环境凭证在效或库路径被覆盖时，本地库快照与本次请求可能不同租户',
+  }),
+  mask: {}, nested: {}, knownKeys: QUEUE_KNOWN,
+  appliedOf: () => ({}), // 由命令层传 { group_id }
+}
+
+async function sessionQueue(argv: string[]): Promise<number> {
+  let parsed: ReturnType<typeof parseSessionArgv>
+  try {
+    parsed = parseSessionArgv(argv, {
+      flags: QUEUE_SPEC.flags, rejected: QUEUE_SPEC.rejected, positionals: 1, command: 'queue',
+    })
+    if (parsed.bools.has('--help') || parsed.bools.has('-h')) {
+      process.stdout.write('用法：qiyu session queue <组 id | 组名> [--profile <档>] [--db <路径>] [--backend <后端>] [--no-mask]\n'
+        + '组名解析会打开本地库（与凭证同一 --profile 档）；数字 id 不读本地库，--db/--backend 在数字路径无效。只读。\n')
+      return EXIT.OK
+    }
+    if (parsed.positionals.length < 1) {
+      throw new SessionArgError('queue 缺少位置参数（不回显）；本命令用法见 --help')
+    }
+    if (parsed.bools.has('--pretty')) setPretty(true)
+  } catch (e) {
+    if (e instanceof SessionArgError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+  const profile = parsed.values.get('--profile')
+  const input = parsed.positionals[0]!
+  const ctx = nameCtx({
+    db: parsed.values.get('--db'), profile, backend: parsed.values.get('--backend'),
+  })
+  try {
+    const ref = await resolveRef(ctx, input, 'group', '组名', { inputEcho: false })
+    if ('exit' in ref) return ref.exit
+    const disclosure = queueAttributionUnconfirmable(ctx) ? ATTRIBUTION_WARNING : undefined
+    const body: Record<string, unknown> = { groupId: ref.id }
+    const endpoint = byId(QUEUE_ENDPOINT.endpoint)
+    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile })
+    if (!credOutcome.ok) return fail(credOutcome.error)
+    const r = await call(endpoint, body, { credentials: credOutcome.creds })
+    // 多义空形（v4 §4.3 queue 行）：仅「数组 + notFound:false」为无人在线；
+    // notFound:true（宽松模式 message 内 `[]`）不按无人在线处理，走固定错误。
+    if (r.notFound) {
+      return failSessionError(Object.assign(new Error(), {
+        code: 'internal', kind: 'internal', retryable: false,
+      }))
+    }
+    return sessionExit(r, QUEUE_ENDPOINT, parsed.bools.has('--no-mask'),
+      { group_id: ref.id },
+      { resolved: ref.resolved, ...(disclosure !== undefined ? { warning: disclosure } : {}) })
+  } catch (e) {
+    if (e instanceof SessionArgError) return usageFail(sanitizeControlChars(e.message))
+    return failSessionError(e)
+  } finally {
+    if (ctx.session !== undefined) await ctx.session.close()
+  }
+}
+
 export async function sessionCommand(argv: string[]): Promise<number> {
   const [sub, ...rest] = argv
   if (sub === undefined || sub === '--help' || sub === '-h') {
@@ -602,6 +695,7 @@ export async function sessionCommand(argv: string[]): Promise<number> {
     return sessionZeroPositional(rest, LIVE_SPEC, LIVE_ENDPOINT, { ...LIVE_BODY },
       '用法：qiyu session live [--profile <档>] [--no-mask]\n实时会话总览快照（固定筛选：全部）；只读；不打开本地库。\n')
   }
+  if (sub === 'queue') return sessionQueue(rest)
   if (sub === 'categories') {
     return sessionZeroPositional(rest, CATEGORIES_SPEC, CATEGORIES_ENDPOINT, { type: 1 },
       '用法：qiyu session categories [--profile <档>] [--no-mask]\n咨询分类树（type 固定 1）；只读；不打开本地库。\n')

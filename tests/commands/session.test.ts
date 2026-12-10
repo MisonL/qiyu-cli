@@ -7,9 +7,24 @@ import { describe, expect, vi, beforeEach, afterEach } from 'vitest'
 import { it, captureSinks } from '../helpers/capture.js'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { sessionCommand, sessionGetFieldNotes } from '../../src/commands/session.js'
 import { __resetBuckets } from '../../src/core/http.js'
+import { createDuckDbStore } from '../../src/store/duckdb.js'
+
+// 零开库的行为主判据（v4 §4.5）：在**实际开库边界**（openSandbox）计数，
+// 而不是只数守卫入口（openGuardedSession）——顶层绕过守卫的路径也必须计入。
+const openCount = vi.hoisted(() => ({ n: 0 }))
+vi.mock('../../src/query/sandbox.js', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('../../src/query/sandbox.js')>()
+  return {
+    ...mod,
+    openSandbox: async (...args: Parameters<typeof mod.openSandbox>) => {
+      openCount.n++
+      return mod.openSandbox(...args)
+    },
+  }
+})
 
 let home = ''
 let out = ''
@@ -25,6 +40,7 @@ beforeEach(() => {
   vi.stubEnv('QIYU_APP_SECRET', 's-test')
   vi.stubEnv('QIYU_DB_PATH', '')
   __resetBuckets()
+  openCount.n = 0
   captureSinks((s) => { out += s }, (s) => { err += s })
 })
 afterEach(() => {
@@ -465,5 +481,121 @@ describe('session categories', () => {
     expect(errorOf().code).toBe('12001')
     const ra = errorOf().retry_after as Record<string, unknown>
     expect(typeof ra.seconds).toBe('number')
+  })
+})
+
+/** 建一个只含 staff_groups 的 DuckDB 夹具（建完即关：读侧才能拿锁）。 */
+async function seedGroupsDb(
+  path: string, rows: Array<{ id: number; name: string; synchronized_at?: string }>,
+): Promise<void> {
+  mkdirSync(dirname(path), { recursive: true })
+  const s = await createDuckDbStore(
+    { backend: 'duckdb', path, readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+  try {
+    await s.init()
+    await s.upsert('staff_groups',
+      rows.map(r => ({ ...r, synchronized_at: r.synchronized_at ?? '2026-12-01T00:00:00.000Z' })))
+  } finally {
+    await s.close()
+  }
+}
+
+const defaultStorePath = (): string => join(home, '.qiyu', 'duckdb', 'qiyu.duckdb')
+const QUEUE_EMPTY_OK = (): unknown => ({ code: 200, staffInfo: [] })
+
+describe('session queue：数字 id 与选档', () => {
+  it('数字 id → {groupId} 请求体、零开库、applied/resolved 齐备、无归属披露', async () => {
+    const spy = stubJson(QUEUE_EMPTY_OK())
+    expect(await sessionCommand(['queue', '483642104'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ groupId: 483642104 })
+    expect(openCount.n).toBe(0) // 零开库（mock 在实际开库边界计数）
+    expect(meta().applied).toEqual({ group_id: 483642104 })
+    expect(meta().resolved).toEqual({
+      entity: 'group', input: '483642104', id: '483642104', matched_by: ['id'], source: 'id',
+    })
+    expect(meta().warning).toBeUndefined() // 数字路径 pathSource 未定义 → 不披露
+    expect(data()).toEqual([])
+    expect(meta().not_found).toBeUndefined() // 空数组 = 无人在线，正常态
+  })
+
+  it('0/负数 → 退出 2、零开库零 fetch；--db/--backend 接受但数字路径无效', async () => {
+    const spy = stubJson(QUEUE_EMPTY_OK())
+    expect(await sessionCommand(['queue', '0'])).toBe(2)
+    expect(await sessionCommand(['queue', '-5'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    expect(openCount.n).toBe(0)
+    // --db 被接受（queue 的组名解析要用它），数字路径零开库
+    expect(await sessionCommand(['queue', '483642104', '--db', join(home, 'never.duckdb')])).toBe(0)
+    expect(openCount.n).toBe(0)
+  })
+
+  it('--help 点破数字路径不读库', async () => {
+    out = ''
+    expect(await sessionCommand(['queue', '--help'])).toBe(0)
+    expect(out).toContain('数字')
+    expect(out).toContain('不读')
+  })
+})
+
+describe('session queue：组名解析（开库正控 + 归属披露）', () => {
+  it('组名 → 建库→解析→发请求完整正控；开库 ≥1；归属披露在场', async () => {
+    await seedGroupsDb(defaultStorePath(), [{ id: 777, name: '售后/一线' }])
+    const spy = stubJson(QUEUE_EMPTY_OK())
+    expect(await sessionCommand(['queue', '售后/一线'])).toBe(0)
+    expect(openCount.n).toBeGreaterThanOrEqual(1)
+    expect(bodyOf(spy)).toEqual({ groupId: 777 })
+    expect(meta().applied).toEqual({ group_id: 777 })
+    const resolved = meta().resolved as Record<string, unknown>
+    expect(resolved.id).toBe('777')
+    expect(resolved.entity).toBe('group')
+    // 环境凭证在效（k-test/s-test）→ 归属不可确认，披露句在场
+    expect(String(meta().warning)).toContain('快照归属无法确认')
+  })
+
+  it('找不到组 → 退出 2 且不回显输入值；重名 → ambiguous + candidates（库实体可回显）', async () => {
+    await seedGroupsDb(defaultStorePath(), [
+      { id: 801, name: 'A/一线' },
+      { id: 802, name: 'B/一线' },
+    ])
+    const spy = stubJson(QUEUE_EMPTY_OK())
+    out = ''; err = ''
+    expect(await sessionCommand(['queue', '不存在的组哨兵-XYZ'])).toBe(2)
+    expect(out.includes('不存在的组哨兵-XYZ')).toBe(false)
+    expect(err.includes('不存在的组哨兵-XYZ')).toBe(false)
+    expect(out.includes('不回显输入值') || err.includes('不回显输入值')).toBe(true)
+
+    out = ''; err = ''
+    __resetBuckets()
+    expect(await sessionCommand(['queue', '一线'])).toBe(1)
+    expect(errorOf().kind).toBe('ambiguous')
+    const cands = errorOf().candidates as Array<Record<string, unknown>>
+    expect(cands.length).toBe(2)
+    expect(String(errorOf().message)).not.toContain('一线') // 输入不回显；candidates 是库实体
+    expect(spy).not.toHaveBeenCalled()
+  })
+})
+
+describe('session queue：多义空形与容器', () => {
+  it('staffInfo:[]（notFound:false）→ data:[] 正常；message 内 []（notFound:true）→ 固定错误', async () => {
+    stubJson(QUEUE_EMPTY_OK())
+    expect(await sessionCommand(['queue', '483642104'])).toBe(0)
+    expect(data()).toEqual([])
+    expect(meta().not_found).toBeUndefined()
+
+    out = ''; err = ''
+    __resetBuckets()
+    stubJson({ code: 200, message: '[]' })
+    await sessionCommand(['queue', '483642104'])
+    expect(errorOf().kind).toBe('internal')
+    expect(out.includes('无人在线')).toBe(false) // 不得误报为无人在线
+    expect(String(errorOf().message)).toContain('正文')
+  })
+
+  it('staffInfo 非数组 → 固定错误', async () => {
+    __resetBuckets()
+    stubJson({ code: 200, staffInfo: 'not-an-array' })
+    await sessionCommand(['queue', '483642104'])
+    expect(errorOf().kind).toBe('internal')
+    expect(out.includes('not-an-array')).toBe(false)
   })
 })
