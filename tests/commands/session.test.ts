@@ -1,0 +1,293 @@
+// tests/commands/session.test.ts —— 会话实时读命令族（design 2026-12-10 v4）。
+//
+// 形态沿 tests/commands/ticket-read.test.ts：隔离 HOME + fetch 打桩 + 捕获 stdout/stderr。
+// 全程不打真实七鱼服务：fetch 被 vi.stubGlobal 替换；凭证只用哨兵值。
+// ⚠️ 全部合成数据：夹具值取自通用测试号 138****8000 形态与占位文本，不得出现真实 PII。
+import { describe, expect, vi, beforeEach, afterEach } from 'vitest'
+import { it, captureSinks } from '../helpers/capture.js'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { sessionCommand, sessionGetFieldNotes } from '../../src/commands/session.js'
+import { __resetBuckets } from '../../src/core/http.js'
+
+let home = ''
+let out = ''
+let err = ''
+
+beforeEach(() => {
+  out = ''; err = ''
+  home = mkdtempSync(join(tmpdir(), 'qiyu-session-'))
+  vi.stubEnv('HOME', home)
+  vi.stubEnv('USERPROFILE', home)
+  vi.stubEnv('QIYU_PROFILE', '')
+  vi.stubEnv('QIYU_APP_KEY', 'k-test')
+  vi.stubEnv('QIYU_APP_SECRET', 's-test')
+  vi.stubEnv('QIYU_DB_PATH', '')
+  __resetBuckets()
+  captureSinks((s) => { out += s }, (s) => { err += s })
+})
+afterEach(() => {
+  vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals()
+  rmSync(home, { recursive: true, force: true })
+})
+
+const parsed = (): Record<string, unknown> => JSON.parse(out) as Record<string, unknown>
+const data = (): unknown => parsed().data
+const meta = (): Record<string, unknown> => (parsed().meta ?? {}) as Record<string, unknown>
+const errorOf = (): Record<string, unknown> => (parsed().error ?? {}) as Record<string, unknown>
+
+/** 任意顶层 JSON 响应桩（envelope 由 http 层按注册表形状归一）。 */
+function stubJson(raw: unknown): ReturnType<typeof vi.fn> {
+  const spy = vi.fn(() => Promise.resolve(new Response(JSON.stringify(raw),
+    { status: 200, headers: { 'content-type': 'application/json' } })))
+  vi.stubGlobal('fetch', spy)
+  return spy
+}
+
+/** 原始文本响应桩（畸形 JSON / C 形正文）。 */
+function stubRaw(text: string): ReturnType<typeof vi.fn> {
+  const spy = vi.fn(() => Promise.resolve(new Response(text,
+    { status: 200, headers: { 'content-type': 'application/json' } })))
+  vi.stubGlobal('fetch', spy)
+  return spy
+}
+
+function bodyOf(spy: ReturnType<typeof vi.fn>, call = 0): Record<string, unknown> {
+  const init = (spy.mock.calls[call] as unknown[])[1] as RequestInit
+  return JSON.parse(String(init.body)) as Record<string, unknown>
+}
+
+/** 合成 get 载荷：键名取自 key-sets.md 的样本键集，值一律合成（非真实 PII）。 */
+function getPayload(over: Record<string, unknown> = {}): unknown {
+  return {
+    code: 200,
+    data: {
+      id: 13900139000,
+      relatedId: 42,
+      humanTransferSessionId: -1,
+      userId: 987654,
+      userPhone: '13800138000',
+      userEmail: 'a@x.com',
+      fromIp: '10.2.3.4',
+      userName: '张三',
+      userAddress: '某地址',
+      userCrmInfo: '{"vip":1}',
+      userIpCity: '某市',
+      landPage: 'https://example.test/p?tel=13800138000',
+      fromPage: 'https://example.test/landing',
+      fromTitle: '欢迎页',
+      description: '客户描述文本',
+      searchKey: '关键词',
+      evaluationRemark: '评价备注',
+      transferRemarks: '转接备注',
+      foreignId: 'ext-001',
+      agentSensitiveWords: ['敏感词一'],
+      customerSensitiveWords: ['敏感词二'],
+      customFiled: [{ id: 1, name: '字段名', value: '字段值' }],
+      createTime: '2026-12-10 11:48:45',
+      endTime: 1765345725,
+      status: 0,
+      ...over,
+    },
+  }
+}
+
+/** 夹具里的所有 PII 哨兵（默认脱敏后这些串不得出现在 stdout）。 */
+const PII_SENTINELS = [
+  '13800138000', '13900139000', '张三', '某地址', '某市', '客户描述文本',
+  '评价备注', '转接备注', '字段值', '敏感词一', '敏感词二', '{"vip":1}', 'ext-001',
+  'https://example.test/p?tel=13800138000', 'a@x.com', '10.2.3.4', '关键词', '欢迎页',
+]
+
+describe('session get：默认脱敏', () => {
+  it('逐键打码断言：专用电话/ID/email/ip/full 与数组项', async () => {
+    const spy = stubJson(getPayload())
+    expect(await sessionCommand(['get', '13800138000'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ sessionId: '13800138000' })
+    expect(meta().endpoint).toBe('export.session.one')
+    expect(meta().masked).toBe(true)
+    const d = data() as Record<string, unknown>
+    expect(d.id).toBe('139****9000')
+    expect(d.relatedId).toBe(42)
+    expect(d.humanTransferSessionId).toBe(-1)
+    expect(d.userId).toBe(987654)
+    expect(d.userPhone).toBe('138****8000')
+    expect(d.userEmail).toBe('a***@x.com')
+    expect(d.fromIp).toBe('10.2.3.*')
+    expect(d.userName).toBe('<已脱敏>')
+    expect(d.userCrmInfo).toBe('<已脱敏>')
+    expect(d.landPage).toBe('<已脱敏>')
+    expect(d.transferRemarks).toBe('<已脱敏>')
+    expect(d.foreignId).toBe('<已脱敏>')
+    expect(d.customFiled).toEqual([{ id: 1, name: '字段名', value: '<已脱敏>' }])
+    expect(d.agentSensitiveWords).toEqual(['<已脱敏>'])
+    expect(d.createTime).toBe('2026-12-10 11:48:45')
+    expect(d.endTime).toBe(1765345725)
+    // masked_columns：只计**实际改写**的键（点/[] 形态，首现序）
+    expect(meta().masked_columns).toEqual([
+      'id', 'userPhone', 'userEmail', 'fromIp', 'userName', 'userAddress',
+      'userCrmInfo', 'userIpCity', 'landPage', 'fromPage', 'fromTitle', 'description',
+      'searchKey', 'evaluationRemark', 'transferRemarks', 'foreignId',
+      'agentSensitiveWords[]', 'customerSensitiveWords[]', 'customFiled[].value',
+    ])
+    // 原始 PII 哨兵一个都不在 data 载荷（图例会合法点名字段语义，故只扫 data）
+    const dataText = JSON.stringify(d)
+    for (const s of PII_SENTINELS) expect(dataText.includes(s), `泄漏: ${s}`).toBe(false)
+  })
+
+  it('applied.session_id 值级打码（号码形态打码；非号码原样）', async () => {
+    const spy = stubJson(getPayload())
+    await sessionCommand(['get', '13800138000'])
+    expect(meta().applied).toEqual({ session_id: '138****8000' })
+    expect(bodyOf(spy)).toEqual({ sessionId: '13800138000' })
+
+    out = ''
+    const spy2 = stubJson(getPayload())
+    await sessionCommand(['get', 'ocr-2026-12-10-01'])
+    expect(meta().applied).toEqual({ session_id: 'ocr-2026-12-10-01' })
+    expect(bodyOf(spy2)).toEqual({ sessionId: 'ocr-2026-12-10-01' })
+  })
+
+  it('未登记键 → mask_warnings 每条一条（不脱敏但说出来）', async () => {
+    stubJson(getPayload({ newVendorPiiField: '未登记' }))
+    expect(await sessionCommand(['get', '13800138000'])).toBe(0)
+    expect(meta().mask_warnings).toEqual([
+      '响应出现未登记键 newVendorPiiField（未脱敏，可能含 PII）',
+    ])
+    expect((data() as Record<string, unknown>).newVendorPiiField).toBe('未登记')
+  })
+})
+
+describe('session get：--no-mask', () => {
+  it('原样输出 + NO_MASK_WARNING + masked:false + masked_columns:[]', async () => {
+    stubJson(getPayload())
+    expect(await sessionCommand(['get', '13800138000', '--no-mask'])).toBe(0)
+    const d = data() as Record<string, unknown>
+    expect(d.userPhone).toBe('13800138000')
+    expect(d.userName).toBe('张三')
+    expect(meta().masked).toBe(false)
+    expect(meta().masked_columns).toEqual([])
+    expect(meta().mask_warnings).toEqual([])
+    expect(meta().warnings).toEqual(['输出包含未脱敏的客户 PII；不要写入日志或对外报表'])
+  })
+})
+
+describe('session get：空载荷与容器错型', () => {
+  it('D-nf 空形（data 缺失）→ data:null + not_found + 通用 warning', async () => {
+    stubJson({ code: 200 })
+    expect(await sessionCommand(['get', 'nobody-1'])).toBe(0)
+    expect(data()).toBeNull()
+    expect(meta().not_found).toBe(true)
+    expect(meta().warning).toBe('接口返回成功但无数据')
+    expect(meta().masked_columns).toEqual([])
+  })
+
+  it('data 是标量 → kind:internal 固定文案（不回显正文）', async () => {
+    stubJson({ code: 200, data: 'CONTAINER-MARKER' })
+    expect(await sessionCommand(['get', 'x1'])).toBe(1)
+    expect(errorOf().kind).toBe('internal')
+    expect(errorOf().retryable).toBe(false)
+    expect(String(errorOf().message)).toContain('正文')
+    expect(String(errorOf().message)).not.toContain('CONTAINER-MARKER')
+    expect(out.includes('CONTAINER-MARKER')).toBe(false)
+    expect(err.includes('CONTAINER-MARKER')).toBe(false)
+  })
+})
+
+describe('session get：错误零回显', () => {
+  it('畸形响应体 → 固定文案；正文标记不出现在 stdout/stderr', async () => {
+    stubRaw('NOT-JSON-MARKER{')
+    await sessionCommand(['get', 'x2'])
+    // HTTP 层把畸形 200 响应归 internal（400）——本族保留分类与 code，正文固定文案
+    expect(errorOf().kind).toBe('internal')
+    expect(errorOf().code).toBe('200')
+    expect(out.includes('NOT-JSON-MARKER')).toBe(false)
+    expect(err.includes('NOT-JSON-MARKER')).toBe(false)
+  })
+
+  it('业务错误 14500：kind 固定文案、code 保留、正文标记不回显', async () => {
+    stubJson({ code: 14500, message: 'INTERNAL-BOOM-MARKER' })
+    await sessionCommand(['get', 'x3'])
+    expect(errorOf().code).toBe('14500')
+    // core 的 14500 classify 按 message 分派：「Internal Error」→ internal/retryable:false
+    expect(errorOf().kind).toBe('internal')
+    expect(String(errorOf().message)).not.toContain('INTERNAL-BOOM-MARKER')
+    expect(out.includes('INTERNAL-BOOM-MARKER')).toBe(false)
+  })
+
+  it('限频 14009：rate_limit + retry_after{seconds,source} 保留', async () => {
+    stubJson({ code: 14009, message: '慢一点' })
+    await sessionCommand(['get', 'x4'])
+    expect(errorOf().kind).toBe('rate_limit')
+    expect(errorOf().code).toBe('14009')
+    const ra = errorOf().retry_after as Record<string, unknown>
+    expect(typeof ra.seconds).toBe('number')
+    expect(['observed', 'doc', 'local', 'header', 'fallback']).toContain(ra.source)
+  })
+
+  it('code 非数字（含控制字节）→ 输出 unknown；控制字节不回显', async () => {
+    stubJson({ code: 'x' + String.fromCharCode(27) + '[31m', message: 'm' })
+    await sessionCommand(['get', 'x5'])
+    expect(errorOf().code).toBe('unknown')
+  })
+})
+
+describe('session get：参数校验（用法错误零取值回显）', () => {
+  it('缺位置参数 → 退出 2、零 fetch（--help 先于缺参）', async () => {
+    const spy = stubJson(getPayload())
+    expect(await sessionCommand(['get'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    out = ''
+    expect(await sessionCommand(['get', '--help'])).toBe(0)
+    expect(out).toContain('qiyu session get')
+  })
+
+  it('多余位置参数点名不回显；空白/控制字符/超长/以 - 开头/空串一律拒发', async () => {
+    const spy = stubJson(getPayload())
+    expect(await sessionCommand(['get', 'a-ok-1', 'extra-positional'])).toBe(2)
+    expect(err.includes('extra-positional')).toBe(false)
+    expect(out.includes('extra-positional')).toBe(false)
+    for (const bad of ['', '   ', 'a b', 'a\tb', String.fromCharCode(27) + 'a[0m', 'a'.repeat(129), 'a'.repeat(128)]) {
+      const code = await sessionCommand(['get', bad])
+      if (bad === 'a'.repeat(128)) expect(code).toBe(0) // 边界内合法
+      else expect(code).toBe(2)
+    }
+    expect(await sessionCommand(['get', '-abc'])).toBe(2)
+    expect(spy).toHaveBeenCalledTimes(1) // 唯一合法调用是 128 字符那次
+  })
+
+  it('--db/--backend 叶级拒绝（预定义参数名可点名）；未知参数不回显', async () => {
+    for (const flag of ['--db', '--backend']) {
+      expect(await sessionCommand(['get', 'ok-id-1', flag, 'x'])).toBe(2)
+      expect(err.includes(flag) || out.includes(flag), flag).toBe(true)
+    }
+    const spy = stubJson(getPayload())
+    expect(await sessionCommand(['get', 'ok-id-2', '--mtyps', '1,2'])).toBe(2)
+    expect(err.includes('mtyps')).toBe(false)
+    expect(out.includes('mtyps')).toBe(false)
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('--profile 与环境凭证互斥（profileFlagProblem）→ 退出 2、零 fetch', async () => {
+    const spy = stubJson(getPayload())
+    expect(await sessionCommand(['get', 'ok-id-3', '--profile', 'beta'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+  })
+})
+
+describe('session get：图例', () => {
+  it('必备点破在场：customFiled 拼写 / userCrmInfo / createTime 字符串 / endTime 数值', () => {
+    const n = sessionGetFieldNotes()
+    expect(n.customFiled).toContain('customFiled')
+    expect(n.userCrmInfo).toMatch(/JSON/)
+    expect(n.createTime).toContain('字符串')
+    expect(n.endTime).toContain('数值')
+    // 形态约束：禁全角分号、禁 **、禁换行
+    for (const [k, v] of Object.entries(n)) {
+      expect(v.includes('**'), `${k} 含 **`).toBe(false)
+      expect(v.includes('；'), `${k} 含全角分号`).toBe(false)
+      expect(v.includes('\n'), `${k} 含换行`).toBe(false)
+    }
+  })
+})
