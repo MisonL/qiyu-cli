@@ -123,7 +123,14 @@ export async function resolveRef(
     try {
       return { id: parsePositiveInt(input, flag), resolved: { entity: kind, input, id: input, matched_by: ['id'], source: 'id' } }
     } catch (e) {
-      if (e instanceof ValueFlagError) return { exit: usageFail(sanitizeControlChars(e.message)) }
+      if (e instanceof ValueFlagError) {
+        // inputEcho:false（session queue）时不得回显取值——parsePositiveInt 的报文
+        // 「必须是正整数（收到 X）」会把 0/负数原样写出来（§4.2 规则 1）。
+        if (opts.inputEcho === false) {
+          return { exit: usageFail(`${flag} 必须是正整数（不回显取值；组 id 请传正安全整数）`) }
+        }
+        return { exit: usageFail(sanitizeControlChars(e.message)) }
+      }
       throw e
     }
   }

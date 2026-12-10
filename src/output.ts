@@ -531,6 +531,63 @@ function exitCodeFor(kind: string): number {
   }
 }
 
+/** 捕获区内 `fail()`/`usageFail()` 记录的结构化错误（未写出的那一条）。 */
+export interface CapturedFailure {
+  code: string
+  kind: string
+  retryable: boolean
+  message: string
+  hint?: string
+  /** 完整信封（已净化）。重放时原样写出，candidates/preview/retry_after 等不丢。 */
+  payload: Record<string, unknown>
+}
+
+/** 捕获区栈：undefined = 正常直写。只由 captureFailures 设置/还原。 */
+let failureCapture: CapturedFailure[] | undefined
+
+/**
+ * 在**不写任何输出**的前提下执行 `fn`，把期间发生的**首条**失败留作返回值。
+ *
+ * 为什么需要它：会话读族的错误契约要求「名字解析/开库失败由命令层重渲为固定
+ * 分类文案，不直出 `--db` 路径与驱动原文」（设计 2026-12-10 §4.2 规则 2 v4 落定），
+ * 但 `resolveRef` → `openGuardedSession` 链上的失败在底层各自 `fail()` 直写，
+ * 命令层拿到的只有退出码、没法改写已打印的文本。此处在**唯一错误出口**截流，
+ * 调用方拿 {kind, code, retryable} 重渲；`message/hint` 只在「非存储类错误」时
+ * 用于忠实重放（那类文案本来就是本 CLI 的固定模板）。
+ *
+ * 边界：单进程单命令流（CLI 实际形态）；嵌套时内层捕获优先、退出后恢复外层。
+ * 捕获区不吞**成功**输出 —— `write()` 的成功路径不经过 fail，照常输出。
+ */
+export async function captureFailures<T>(fn: () => Promise<T>):
+Promise<{ value: T; failure?: CapturedFailure }> {
+  const prev = failureCapture
+  failureCapture = []
+  try {
+    const value = await fn()
+    const failure = failureCapture[0]
+    return failure === undefined ? { value } : { value, failure }
+  } finally {
+    failureCapture = prev
+  }
+}
+
+/**
+ * 重放一条被捕获的失败（原信封，一字不改）。语义口径与被截获时一致：
+ * usage 保持紧凑（failCompact 的契约），其余跟随当前 --pretty。
+ * 退出码由 kind 重新分派 —— 捕获链（名字解析/开库）不会产生 confirm 类错误，
+ * 这是它不携带 confirmRequired 的前提。
+ */
+export function replayCapturedFailure(f: CapturedFailure): number {
+  const prev = prettyOutput
+  if (f.kind === 'usage') prettyOutput = false
+  try {
+    write({ ok: false, error: f.payload })
+    return exitCodeFor(f.kind)
+  } finally {
+    prettyOutput = prev
+  }
+}
+
 export function fail(error: ErrorInput): number {
   // 入参驼峰、出参下划线。这一层改写是刻意的：
   // 内部改字段名不会破坏 Agent 契约，反之亦然。
@@ -573,6 +630,16 @@ export function fail(error: ErrorInput): number {
     // 「键不出现」是什么意思（见 `ErrorInput.unverifiedEndpoint` 的注释）。
     e.unverified_endpoint = !error.unverifiedEndpoint.verified
     e.endpoint = sanitizeMessage(error.unverifiedEndpoint.id)
+  }
+  // 捕获区：不写任何输出，把结构化错误留给调用方重渲（见 captureFailures 的注释）。
+  if (failureCapture !== undefined) {
+    failureCapture.push({
+      code: String(e.code), kind: String(e.kind), retryable: e.retryable === true,
+      message: String(e.message),
+      ...(typeof e.hint === 'string' ? { hint: e.hint } : {}),
+      payload: { ...e },
+    })
+    return exitCodeFor(error.kind)
   }
   // ⚠️ 确认字段与退出码必须由**同一个判据**决定，不能是两个独立闸门。
     // 设计稿 §9.1 要求退出码 4 **必须**携带 `confirm_required`/`confirm_arg`/`risk`/`target`
@@ -677,7 +744,10 @@ export function usageFail(message: string, hint?: string, unverifiedEndpoint?: {
   // 而不是靠每个调用点自觉补 —— 实测 `db describe` / `query --table` 的未知表路径补了、
   // 而同文件的 `未知参数` / `--help` 多余参数路径没补，两种行为并存正是缺口的来源。
   const safe = sanitizeMessage(message)
-  process.stderr.write(safe.endsWith('\n') ? safe : safe + '\n')
+  // 捕获区内不写 stderr（stderr 是 usageFail 独有的直写通道，fail() 截流管不到它）。
+  if (failureCapture === undefined) {
+    process.stderr.write(safe.endsWith('\n') ? safe : safe + '\n')
+  }
   // ⚠️ 用法错误**永远是紧凑 JSON**，即使 `--pretty` 已开启 —— 契约与理由见 `failCompact`。
   return failCompact({
     code: 'usage', kind: 'usage', retryable: false,

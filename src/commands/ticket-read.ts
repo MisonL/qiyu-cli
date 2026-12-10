@@ -461,10 +461,11 @@ const STORE_SELECTION_NOTE = '⚠️ 本命令的 --profile 同时决定凭证�
  * ⚠️ 不得含全角分号 `；` —— 它是警告叠加的拼接符（§6），披露句里出现会把
  * 「两因连接成一条」的段数判据弄错。
  */
-const ATTRIBUTION_SENTENCE = '快照归属无法确认，建议以当前凭证先 `sync run` 再解析，或直接用数字 id'
+/** 归属披露的句子：会话读族（session queue）也消费同一份——导出，不允许复制第二份。 */
+export const ATTRIBUTION_SENTENCE = '快照归属无法确认，建议以当前凭证先 `sync run` 再解析，或直接用数字 id'
 
 /** 归属不可确认的 `meta.warning` 披露（触发条件见 `attributionUnconfirmable`）。 */
-const ATTRIBUTION_WARNING = ATTRIBUTION_SENTENCE
+export const ATTRIBUTION_WARNING = ATTRIBUTION_SENTENCE
   + '（触发原因：环境凭证在效、库路径被 --db/QIYU_DB_PATH 覆盖、或所在档未配置显式 '
   + 'store.path、落多档共享的内置默认路径 —— 本地库只承诺当前快照的内容，不承诺与本次请求同租户）'
 

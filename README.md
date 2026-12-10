@@ -434,7 +434,7 @@ qiyu session live [--profile <档>] [--no-mask]
                                      实时会话总览（固定筛选：全部；响应 -1 = 无数据）
 qiyu session queue <组 id 或组名> [--db <路径>] [--backend <后端>] [--profile <档>] [--no-mask]
                                      组排队情况（组名走本地快照解析；数字 id 零开库；
-                                     空数组 = 无人在线，非空行键集未取证）
+                                     空数组 = 无人在线；非空行键 id/realname/servingCount/maxServeCount 已按 live 样本登记）
 qiyu session categories [--profile <档>] [--no-mask]
                                      咨询分类树（实时；children 叶子是 null 不是空数组）
 qiyu session template <session-id> [--profile <档>] [--no-mask]

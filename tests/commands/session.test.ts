@@ -666,7 +666,10 @@ describe('session evaluation：--from-type 与 A 型空载荷', () => {
     expect(await sessionCommand(['evaluation'])).toBe(1)
     expect(errorOf().kind).toBe('internal')
     expect(errorOf().code).toBe('14500')
-    expect(String(errorOf().message)).toContain('正文不回显')
+    // §4.2 规则 3：internal 属于不可信分类 → 共用中性句（此前 internal+数字 code 被
+    // 误归因为「上游参数/处理失败」，第二轮评审 P2-2）。
+    expect(String(errorOf().message)).toContain('正文与码不回显')
+    expect(String(errorOf().message)).not.toContain('参数/处理失败')
     expect(out.includes('retry later') || err.includes('retry later')).toBe(false)
   })
 
@@ -761,5 +764,83 @@ describe('评审修复：校验分槽位、非常规载体、组级帮助', () =
     expect(out + err).not.toContain('zzz-sentinel')
     out = ''
     expect(await sessionCommand(['--help'])).toBe(0) // 裸 --help 仍是帮助
+  })
+})
+
+// 2026-12-10 第二轮评审（claude 评审员）修复面：存储错误重渲、数值回显、
+// 载具对称、customFiled 行键守卫、不可见字符。
+describe('评审第二轮：queue 存储错误重渲（§4.2 规则 2 v4）', () => {
+  it('库文件不存在 → kind 保留、路径与底层原文不回显（stdout 与 stderr 都扫）', async () => {
+    const db = join(home, '不存在的哨兵库.duckdb')
+    const spy = stubJson({ code: 200, staffInfo: [] })
+    out = ''; err = ''
+    expect(await sessionCommand(['queue', '某组', '--db', db])).toBe(1)
+    expect(errorOf().kind).toBe('store_not_initialized') // 保留分类
+    expect(String(errorOf().message)).toContain('本地库不可用')
+    const all = out + err
+    expect(all.includes('不存在的哨兵库')).toBe(false) // 路径不回显
+    expect(all.includes('数据库文件不存在')).toBe(false) // 底层模板也不直出
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('queue 数字 id 越界（0/负数）→ 报错不再回显取值', async () => {
+    out = ''; err = ''
+    expect(await sessionCommand(['queue', '0'])).toBe(2)
+    expect(out + err).toContain('必须是正整数')
+    expect(out + err).not.toContain('收到 0')
+    out = ''; err = ''
+    expect(await sessionCommand(['queue', '-5'])).toBe(2)
+    expect(out + err).not.toContain('收到 -5')
+  })
+
+  it('纯空白组名 → 退出 2、零开库零 fetch', async () => {
+    const spy = stubJson({ code: 200, staffInfo: [] })
+    out = ''; err = ''
+    expect(await sessionCommand(['queue', '   '])).toBe(2)
+    expect(out + err).toContain('组名不能为空白')
+    expect(openCount.n).toBe(0)
+    expect(spy).not.toHaveBeenCalled()
+  })
+})
+
+describe('评审第二轮：脱敏载具对称与守卫补齐', () => {
+  it('userPhone 座机形态（非标准号码）→ 整值遮盖（命令级红测，变异回 id 规则必红）', async () => {
+    stubJson(getPayload({ userPhone: '010-6800-1188' }))
+    expect(await sessionCommand(['get', '13800138000'])).toBe(0)
+    expect((data() as Record<string, unknown>).userPhone).toBe('<已脱敏>')
+  })
+
+  it('customFiled 行内未登记键 → 告警（该分支不经过通用守卫，必须自己说）', async () => {
+    stubJson(getPayload({ customFiled: [
+      { id: 1, name: '字段名', value: '字段值', newRowPii: '13800008000' },
+    ] }))
+    expect(await sessionCommand(['get', '13800138000'])).toBe(0)
+    expect(meta().mask_warnings).toEqual([
+      '响应出现未登记键 newRowPii（未脱敏，可能含 PII）',
+    ])
+    const row = (data() as { customFiled: Array<Record<string, unknown>> }).customFiled[0]!
+    expect(row.newRowPii).toBe('13800008000') // 未登记键不脱敏，但说出来
+  })
+
+  it('空敏感词数组不算「实际改写」：masked_columns 不计入', async () => {
+    stubJson(getPayload({ agentSensitiveWords: [], customerSensitiveWords: [] }))
+    expect(await sessionCommand(['get', '13800138000'])).toBe(0)
+    const cols = meta().masked_columns as string[]
+    expect(cols).not.toContain('agentSensitiveWords[]')
+    expect(cols).not.toContain('customerSensitiveWords[]')
+  })
+
+  it('id 规则收到对象/布尔载体 → 整值遮盖（与 full 系对称，不原样透传）', async () => {
+    stubJson(getPayload({ relatedId: { nested: 1 } as unknown as number }))
+    expect(await sessionCommand(['get', '13800138000'])).toBe(0)
+    expect((data() as Record<string, unknown>).relatedId).toBe('<已脱敏>')
+  })
+
+  it('零宽字符（U+200B 等 Cf 系）与 NBSP 同族拒发', async () => {
+    const spy = stubJson(getPayload())
+    for (const bad of ['13800138000​', '13800138000‎', '13800138000﻿']) {
+      expect(await sessionCommand(['get', bad])).toBe(2)
+    }
+    expect(spy).not.toHaveBeenCalled()
   })
 })

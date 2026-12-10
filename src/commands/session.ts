@@ -20,6 +20,9 @@ import { parsePositiveInt, ValueFlagError } from './value-flags.js'
 import { resolveCredentialsUsingFile, currentCredentialEnv, profileFlagProblem } from './credentials-source.js'
 import { type Ctx, nameCtx, resolveRef } from './name-resolve-ctx.js'
 import { maskValue, maskPhoneLike, FULL, NO_MASK_WARNING } from '../query/mask.js'
+import { captureFailures, replayCapturedFailure } from '../output.js'
+// 归属披露句子单一来源（ticket-read.ts 导出）：复制第二份必然漂移（2026-12-10 评审）。
+import { ATTRIBUTION_WARNING } from './ticket-read.js'
 
 /** 用法错误（退出码 2）：文案自构，**任何未知 token 都不回显**（v4 §4.2）。 */
 class SessionArgError extends Error {}
@@ -110,6 +113,11 @@ const GET_MASK: Record<string, SessionRule> = {
 }
 /** 嵌套键：数组父路径 → 叶子键 → 规则（叶子名只在该父路径下生效）。 */
 const GET_NESTED: Record<string, Record<string, SessionRule>> = { customFiled: { value: 'full' } }
+/** customFiled 行的键集（证据 key-sets.md §export.session.one：31 项样本的 10 键）——
+ *  该分支不经过通用未登记键守卫，行内新键在此补告警（厂商最可能扩 PII 的面）。 */
+const CUSTOM_FIELD_ROW_KNOWN = new Set([
+  'assignType', 'description', 'fieldId', 'id', 'name', 'required', 'status', 'type', 'value', 'valueEditable',
+])
 
 /** 已知键集（97 键人工会话 ∪ 89 键机器人会话的超集；只含键名、无值）。 */
 const GET_KNOWN = new Set([
@@ -155,8 +163,11 @@ const GET_ENDPOINT: SessionEndpointSpec = {
  * ASCII 空白，`"1… "` 能通过校验且号码形态失配后**原样**进 applied）；
  * queue 的组名是租户数据，允许内部空格但纯空白与 C0/C1 控制字符拒发。
  */
-const UNICODE_WS_OR_CONTROL = /[\s\u0000-\u001f\u007f-\u009f]/
-const CONTROL_ONLY = /[\u0000-\u001f\u007f-\u009f]/
+// \s 覆盖 Unicode 空白（NBSP/U+3000/U+2028…）；C0/DEL/C1 之外再补 Cf 格式字符
+// （U+00AD 软连字符、U+200B–U+200F 零宽系、U+202A–U+202E 方向控制、U+2060–U+2064、BOM）——
+// 这些不可见字符能让「带尾巴的号码」通过肉眼核对又让形态匹配失配（2026-12-10 评审）。
+const UNICODE_WS_OR_CONTROL = /[\s\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/
+const CONTROL_ONLY = /[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/
 
 export function parseSessionArgv(
   argv: string[],
@@ -243,11 +254,15 @@ export function sessionErrorText(err: QiyuError): { message: string; hint?: stri
       return { message: '凭证或签名校验失败（响应正文不回显）, 检查凭证档位或系统时间' }
     case 'network': return { message: '上游请求失败（响应正文不回显），可退避重试' }
     case 'route_not_found': return { message: '接口路由不可用（响应正文不回显）' }
-    case 'param': case 'usage': case 'internal':
-      return { message: safeCode === 'unknown'
-        ? '上游返回未分类失败（正文与码不回显；诊断用 `api call`）'
-        : `上游参数/处理失败（code ${safeCode}，正文不回显）` }
-    default: return { message: '上游返回未分类失败（正文与码不回显, 诊断用 `api call`）' }
+    case 'param': case 'usage':
+      return { message: '上游参数/处理失败（正文不回显）' }
+    // 本地存储层（queue 组名解析才会走到）：路径与底层驱动原文一律不回显（§4.2 规则 2 v4）。
+    case 'store_not_initialized': case 'store_locked': case 'config_insecure':
+      return { message: '本地库不可用（路径与底层正文不回显）；运行 `qiyu store status --help` 查看库位置、状态与初始化方式' }
+    // internal/unknown 等不可信分类 → 共用中性句（§4.2 规则 3：畸形正文与未知业务错
+    // 在这一层不可区分，此前 internal+数字 code 会被误归因为「上游参数/处理失败」）。
+    case 'internal':
+    default: return { message: '上游返回未分类失败（正文与码不回显；诊断用 `api call`）' }
   }
 }
 
@@ -301,7 +316,9 @@ function sessionExit(r: CallResult, spec: SessionEndpointSpec, noMask: boolean, 
   }
   const applyRule = (v: unknown, rule: SessionRule): unknown => {
     if (rule === 'raw' || v === null || v === undefined) return v
-    if (rule === 'id') return maskPhoneLike(v as string | number)
+    if (rule === 'id') {
+      return typeof v === 'string' || typeof v === 'number' ? maskPhoneLike(v) : FULL
+    }
     if (Array.isArray(v)) return v.map((x) => applyRule(x, rule))
     if (typeof v === 'string') return maskValue(v, rule as 'phone' | 'email' | 'ip' | 'full')
     // full/phone/email/ip 的非常规载体（数值/对象）：整值遮盖。
@@ -323,7 +340,9 @@ function sessionExit(r: CallResult, spec: SessionEndpointSpec, noMask: boolean, 
       const rule = spec.mask[k]
       if (rule !== undefined) {
         const masked = applyRule(v, rule)
-        if (masked !== v) addCol(Array.isArray(v) ? `${path}[]` : path)
+        // 值相等比较而不是引用比较：数组规则 map 后必然产生新引用，
+        // 用 !== 会把「规则命中但值没变」（如空敏感词数组）误计进 masked_columns。
+        if (JSON.stringify(masked) !== JSON.stringify(v)) addCol(Array.isArray(v) ? `${path}[]` : path)
         out[k] = masked
         continue
       }
@@ -331,6 +350,11 @@ function sessionExit(r: CallResult, spec: SessionEndpointSpec, noMask: boolean, 
         out[k] = v.map((item) => {
           if (item === null || typeof item !== 'object') return item
           const row = item as Record<string, unknown>
+          for (const rk of Object.keys(row)) {
+            if (!CUSTOM_FIELD_ROW_KNOWN.has(rk) && !maskWarnings.some((w) => w.includes(` ${rk}（`))) {
+              maskWarnings.push(`响应出现未登记键 ${rk}（未脱敏，可能含 PII）`)
+            }
+          }
           const next = { ...row }
           for (const [nk, rule] of Object.entries(spec.nested[k] ?? {})) {
             if (Object.prototype.hasOwnProperty.call(row, nk)) {
@@ -678,13 +702,7 @@ async function sessionZeroPositional(argv: string[], spec: CommandSpec, ep: Sess
   }
 }
 
-/** 归属披露（与 ticket-read.ts 的 ATTRIBUTION_WARNING 同句；改文案须两处同步）。 */
-const ATTRIBUTION_SENTENCE = '快照归属无法确认，建议以当前凭证先 `sync run` 再解析，或直接用数字 id'
-const ATTRIBUTION_WARNING = ATTRIBUTION_SENTENCE
-  + '（触发原因：环境凭证在效、库路径被 --db/QIYU_DB_PATH 覆盖、或所在档未配置显式 '
-  + 'store.path、落多档共享的内置默认路径 —— 本地库只承诺当前快照的内容，不承诺与本次请求同租户）'
-
-/** 与 ticket-read.ts:488 的 attributionUnconfirmable 同一判据（三个触发条件）。 */
+/** 与 ticket-read.ts:496 的 attributionUnconfirmable 同一判据（三个触发条件）。 */
 function queueAttributionUnconfirmable(ctx: Ctx): boolean {
   if (ctx.pathSource === undefined) return false // 零开库（数字 id 路径）→ 不披露
   const env = currentCredentialEnv()
@@ -743,8 +761,25 @@ async function sessionQueue(argv: string[]): Promise<number> {
     db: parsed.values.get('--db'), profile, backend: parsed.values.get('--backend'),
   })
   try {
-    const ref = await resolveRef(ctx, input, 'group', '组名', { inputEcho: false })
-    if ('exit' in ref) return ref.exit
+    // resolveRef → openGuardedSession 链上的失败在底层各自 fail() 直写（含 --db 路径
+    // 与驱动原文）。在捕获区里跑：存储类按本族固定文案重渲（§4.2 规则 2 v4），
+    // 其余（找不到组/重名/凭证）原样重放它自己的固定模板（取值早已按 inputEcho:false 处理）。
+    const captured = await captureFailures(
+      () => resolveRef(ctx, input, 'group', '组名', { inputEcho: false }))
+    const ref = captured.value
+    if ('exit' in ref) {
+      const f = captured.failure
+      if (f === undefined) return ref.exit // 防御：不该发生（exit 必有对应失败）
+      const STORE_KINDS = new Set(['store_not_initialized', 'store_locked', 'config_insecure'])
+      if (STORE_KINDS.has(f.kind)) {
+        return failSessionError(Object.assign(new Error(), {
+          code: f.code, kind: f.kind, retryable: f.retryable,
+        }))
+      }
+      // 非存储类：原信封重放（candidates/hint 等一字不改——文案本身已按
+      // inputEcho:false 生成，不含输入取值）。
+      return replayCapturedFailure(f)
+    }
     const disclosure = queueAttributionUnconfirmable(ctx) ? ATTRIBUTION_WARNING : undefined
     const body: Record<string, unknown> = { groupId: ref.id }
     const endpoint = byId(QUEUE_ENDPOINT.endpoint)
