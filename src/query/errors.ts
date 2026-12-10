@@ -25,6 +25,7 @@ import {
   isParserError, withoutSqlEcho, stripOomSolutions, sqliteSaysMissingName, isSqliteSyntaxError,
   pgSaysMissingName, isPgSyntaxError, isPgMissingFunction,
 } from './native-error.js'
+import { stderrDiagnostic } from '../core/stderr-notice.js'
 
 /**
  * OOM 的可操作 hint（2026-11-05：两处出口共用一份，避免同一成因两种说法）。
@@ -522,9 +523,7 @@ export function emitQueryFailure(f: QueryFailure, noMask = false): number {
   const message = clean(f.message)
   const hint = f.hint === undefined ? undefined : clean(f.hint)
   const render = f.kind === 'usage' ? failCompact : fail
-  if (f.kind === 'usage') {
-    process.stderr.write(message.endsWith('\n') ? message : message + '\n')
-  }
+  if (f.kind === 'usage') stderrDiagnostic(message)
   return render({
     code: f.code, kind: f.kind, retryable: f.retryable,
     message: message.replace(/\n+$/, ''),

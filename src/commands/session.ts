@@ -37,6 +37,8 @@ interface SessionEndpointSpec {
   fieldNotes: () => Record<string, string>
   mask: Record<string, SessionRule>
   nested: Record<string, Record<string, SessionRule>>
+  /** 嵌套数组裁行键集（与 nested 同父键）：行内未登记键走 mask_warnings。 */
+  nestedRowKnown: Record<string, ReadonlySet<string>>
   knownKeys: ReadonlySet<string>
   /** `--no-mask` 时调用方要求原值（含 applied 里的 session_id）——默认才打码。 */
   appliedOf: (body: Record<string, unknown>, opts: { noMask: boolean }) => Record<string, unknown>
@@ -146,7 +148,8 @@ const GET_KNOWN = new Set([
 const VOID_NOTES: Record<string, string> = {}
 const GET_ENDPOINT: SessionEndpointSpec = {
   endpoint: 'export.session.one', flags: GET_FLAGS, positionals: 1, container: 'object',
-  fieldNotes: sessionGetFieldNotes, mask: GET_MASK, nested: GET_NESTED, knownKeys: GET_KNOWN,
+  fieldNotes: sessionGetFieldNotes, mask: GET_MASK, nested: GET_NESTED,
+  nestedRowKnown: { customFiled: CUSTOM_FIELD_ROW_KNOWN }, knownKeys: GET_KNOWN,
   appliedOf: (body, { noMask }) => ({
     session_id: noMask ? String(body.sessionId) : maskPhoneLike(String(body.sessionId)),
   }),
@@ -217,11 +220,11 @@ export function parseSessionArgv(
     if (k === '--db') {
       // 本地路径：允许空格（含 U+3000 之外的一切可打印字符）；控制字符判坏值。
       if (v === '') throw new SessionArgError('--db 不能为空（不回显取值）')
-      if (CONTROL_ONLY.test(v)) throw new SessionArgError('--db 含控制字符（不回显取值）')
+      if (CONTROL_ONLY.test(v)) throw new SessionArgError('--db 含控制或不可见格式字符（不回显取值）')
       continue
     }
     if (v === '' || UNICODE_WS_OR_CONTROL.test(v)) {
-      throw new SessionArgError(`${k} 含空白或控制字符（不回显取值）`)
+      throw new SessionArgError(`${k} 含空白、控制或不可见格式字符（不回显取值）`)
     }
     if (k === '--profile' && v.length > 128) throw new SessionArgError(`${k} 过长`)
     // --from-type 是开放取值（服务端不校验未知值），长度上限必须硬卡；
@@ -234,11 +237,11 @@ export function parseSessionArgv(
     if (spec.positionalsKind === 'group') {
       // 组名是租户数据：内部空格合法；纯空白与 C0/C1 不是任何真实组名。
       if (p.trim() === '') throw new SessionArgError('组名不能为空白（不回显取值）')
-      if (CONTROL_ONLY.test(p)) throw new SessionArgError('组名含控制字符（不回显取值）')
+      if (CONTROL_ONLY.test(p)) throw new SessionArgError('组名含控制或不可见格式字符（不回显取值）')
       continue
     }
     if (p === '' || UNICODE_WS_OR_CONTROL.test(p)) {
-      throw new SessionArgError(`${spec.command} 的 session-id 含空白或控制字符（不回显取值）`)
+      throw new SessionArgError(`${spec.command} 的 session-id 含空白、控制或不可见格式字符（不回显取值）`)
     }
     if (p.length > 128) throw new SessionArgError('session-id 长度不得超过 128')
   }
@@ -254,15 +257,47 @@ export function sessionErrorText(err: QiyuError): { message: string; hint?: stri
       return { message: '凭证或签名校验失败（响应正文不回显）, 检查凭证档位或系统时间' }
     case 'network': return { message: '上游请求失败（响应正文不回显），可退避重试' }
     case 'route_not_found': return { message: '接口路由不可用（响应正文不回显）' }
-    case 'param': case 'usage':
+    case 'param':
       return { message: '上游参数/处理失败（正文不回显）' }
-    // 本地存储层（queue 组名解析才会走到）：路径与底层驱动原文一律不回显（§4.2 规则 2 v4）。
-    case 'store_not_initialized': case 'store_locked': case 'config_insecure':
-      return { message: '本地库不可用（路径与底层正文不回显）；运行 `qiyu store status --help` 查看库位置、状态与初始化方式' }
-    // internal/unknown 等不可信分类 → 共用中性句（§4.2 规则 3：畸形正文与未知业务错
-    // 在这一层不可区分，此前 internal+数字 code 会被误归因为「上游参数/处理失败」）。
+    // internal/unknown/usage 等不可信分类 → 共用中性句（§4.2 规则 3：畸形正文与未知
+    // 业务错在这一层不可区分；usage 也不在规则 3 的可信 kind 清单里）。
     case 'internal':
-    default: return { message: '上游返回未分类失败（正文与码不回显；诊断用 `api call`）' }
+    default: return { message: '上游返回未分类失败（原始正文不回显；诊断用 `api call`）' }
+  }
+}
+
+/**
+ * 本地存储链（queue 组名解析的开库捕获链）的固定分类文案（§4.2 规则 2 v4）。
+ *
+ * 名单与文案的**唯一实现点**：重渲不再经过 sessionErrorText（那是上游口径），
+ * 也不再维护第二份 allow-list（scoped 复评 N3：同一名单两处写必然漏一处）。
+ * `code` 是本地代码常量（非厂商字段），重渲时原样保留，不走上游码白名单。
+ */
+function storeChainErrorText(kind: string): { message: string; hint?: string } {
+  switch (kind) {
+    case 'store_not_initialized':
+      return {
+        message: '本地库不可用（路径与底层正文不回显）',
+        hint: '确认库文件位置与状态：运行 `qiyu store status`（同一 --db/档位）；'
+          + '需要新建库时用 `qiyu store init`（保留已有文件），再 `qiyu sync run` 同步',
+      }
+    case 'store_locked':
+      return {
+        message: '本地库被其他进程占用（路径与底层正文不回显），可稍后重试',
+        hint: '读者会按 readOnlyRetryMs（默认 30000 毫秒，可经配置调大）退避重试；'
+          + '若持续，确认没有其他同步/查询进程正在写同一库，或把 --db 指向其他数据库文件',
+      }
+    case 'config_insecure':
+      return {
+        message: '配置文件权限过宽（位置与底层正文不回显），重试无用',
+        hint: '这是配置文件的权限问题：请把配置文件收紧到仅本人可读（chmod 600）后重试',
+      }
+    default:
+      return {
+        message: '本地库访问失败（路径与底层正文不回显）',
+        hint: '运行 `qiyu store status` 查看库位置与状态；文件损坏时可用 `qiyu store init` '
+          + '指向新库文件重建并重新同步',
+      }
   }
 }
 
@@ -333,7 +368,7 @@ function sessionExit(r: CallResult, spec: SessionEndpointSpec, noMask: boolean, 
     const out: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(o)) {
       const path = prefix === '' ? k : `${prefix}.${k}`
-      if (!Object.prototype.hasOwnProperty.call(spec.mask, k) && k !== 'customFiled'
+      if (!Object.prototype.hasOwnProperty.call(spec.mask, k) && !(k in spec.nested)
           && !spec.knownKeys.has(k) && !maskWarnings.some((w) => w.includes(` ${k}（`))) {
         maskWarnings.push(`响应出现未登记键 ${k}（未脱敏，可能含 PII）`)
       }
@@ -346,12 +381,13 @@ function sessionExit(r: CallResult, spec: SessionEndpointSpec, noMask: boolean, 
         out[k] = masked
         continue
       }
-      if (k === 'customFiled' && Array.isArray(v)) {
+      if (k in spec.nested && Array.isArray(v)) {
+        const rowKnown = spec.nestedRowKnown[k] ?? new Set<string>() // 未登记行键集 → 全告警（安全默认）
         out[k] = v.map((item) => {
           if (item === null || typeof item !== 'object') return item
           const row = item as Record<string, unknown>
           for (const rk of Object.keys(row)) {
-            if (!CUSTOM_FIELD_ROW_KNOWN.has(rk) && !maskWarnings.some((w) => w.includes(` ${rk}（`))) {
+            if (!rowKnown.has(rk) && !maskWarnings.some((w) => w.includes(` ${rk}（`))) {
               maskWarnings.push(`响应出现未登记键 ${rk}（未脱敏，可能含 PII）`)
             }
           }
@@ -359,7 +395,8 @@ function sessionExit(r: CallResult, spec: SessionEndpointSpec, noMask: boolean, 
           for (const [nk, rule] of Object.entries(spec.nested[k] ?? {})) {
             if (Object.prototype.hasOwnProperty.call(row, nk)) {
               const masked = applyRule(row[nk], rule)
-              if (masked !== row[nk]) addCol(`${k}[].${nk}`)
+              // 与顶层判据同源：值相等而不是引用（数组 map 必产生新引用）。
+              if (JSON.stringify(masked) !== JSON.stringify(row[nk])) addCol(`${k}[].${nk}`)
               next[nk] = masked
             }
           }
@@ -393,7 +430,7 @@ const MESSAGES_APPLIED = (body: Record<string, unknown>, { noMask }: { noMask: b
 const MESSAGES_ENDPOINT: SessionEndpointSpec = {
   endpoint: 'export.session.one.message', flags: MESSAGES_SPEC.flags, positionals: 1,
   container: 'array', fieldNotes: () => ({
-    sessionId: '会话 id（数值）；号码形态打码、否则原样',
+    sessionId: '会话 id（数值）；号码形态打码、否则原样（非常规载体整值遮盖）',
     userName: '客户姓名，整值脱敏（--no-mask 时原样）',
     msg: '消息正文，默认不脱敏（本命令的存在意义），可能携带客户 PII',
     mType: '消息类型（枚举语义未文档化，原样透传）',
@@ -405,7 +442,7 @@ const MESSAGES_ENDPOINT: SessionEndpointSpec = {
     mask_warnings: '响应出现未登记的键时在此告警（该键未脱敏）',
     applied: '已发请求参数回显；session_id 默认按号码形态打码（--no-mask 时为原值），打码时不能反推完整输入',
   }),
-  mask: MSG_MASK, nested: {}, knownKeys: MSG_KNOWN, appliedOf: MESSAGES_APPLIED,
+  mask: MSG_MASK, nested: {}, nestedRowKnown: {}, knownKeys: MSG_KNOWN, appliedOf: MESSAGES_APPLIED,
 }
 
 /** `--mtypes` 形态校验（spec §4.4：逗号分隔 1–3 位整数，总长 ≤128；错误不回显取值）。 */
@@ -468,10 +505,10 @@ export function sessionGetFieldNotes(): Record<string, string> {
     userCrmInfo: '客户 CRM 信息，JSON 字符串整值脱敏，不要按 JSON 解析后当作可信结构',
     createTime: '会话创建时间，字符串（实测形如 2026-12-10 11:48:45），不承诺时区语义',
     endTime: '会话结束时间，数值形态（单位以响应为准，本命令不承诺单位）',
-    id: '会话 id，数值形态, 号码形态按值级规则打码，非号码原样，不要据此反推完整 id',
-    relatedId: '关联会话 id，数值形态, 号码形态打码、否则原样',
+    id: '会话 id，数值形态, 号码形态按值级规则打码，非号码原样（对象/布尔等非常规载体整值遮盖），不要据此反推完整 id',
+    relatedId: '关联会话 id，数值形态, 号码形态打码、否则原样（非常规载体整值遮盖）',
     humanTransferSessionId: '人工转接来源会话 id，-1 是哨兵，原样透传',
-    userId: '客户内部 id, 号码形态打码、否则原样',
+    userId: '客户内部 id, 号码形态打码、否则原样（非常规载体整值遮盖）',
     userPhone: '客户电话（专用电话字段，非标准号码形态整值遮盖）',
     userEmail: '客户邮箱，已打码', fromIp: '来访 IP，已打码',
     userName: '客户姓名，整值脱敏', userAddress: '客户地址，整值脱敏',
@@ -561,7 +598,7 @@ const TEMPLATE_ENDPOINT: SessionEndpointSpec = {
     mask_warnings: '响应出现未登记的键时在此告警（该键未脱敏）',
     applied: '已发请求参数回显；session_id 默认按号码形态打码（--no-mask 时为原值）',
   }),
-  mask: { remarks: 'full', fieldValue: 'full' }, nested: {}, knownKeys: TEMPLATE_KNOWN,
+  mask: { remarks: 'full', fieldValue: 'full' }, nested: {}, nestedRowKnown: {}, knownKeys: TEMPLATE_KNOWN,
   appliedOf: (body, { noMask }) => ({
     session_id: noMask ? String(body.sessionId) : maskPhoneLike(String(body.sessionId)),
   }),
@@ -627,7 +664,7 @@ const LIVE_ENDPOINT: SessionEndpointSpec = {
     mask_warnings: '响应出现未登记的键时在此告警（该键未脱敏）',
     applied: '已发请求参数回显（固定筛选体：-1 表示全部）',
   }),
-  mask: {}, nested: {}, knownKeys: LIVE_KNOWN,
+  mask: {}, nested: {}, nestedRowKnown: {}, knownKeys: LIVE_KNOWN,
   appliedOf: () => ({ ...LIVE_BODY }),
 }
 /** `-1` 语义（v4 §4.3）：请求侧 = 全部，响应侧 = 无数据；原值透传，由图例解释。 */
@@ -643,7 +680,7 @@ const CATEGORIES_ENDPOINT: SessionEndpointSpec = {
     mask_warnings: '响应出现未登记的键时在此告警（该键未脱敏）',
     applied: '已发请求参数回显（固定 type=1）',
   }),
-  mask: {}, nested: {}, knownKeys: CATEGORY_KNOWN,
+  mask: {}, nested: {}, nestedRowKnown: {}, knownKeys: CATEGORY_KNOWN,
   appliedOf: () => ({ type: 1 }),
 }
 
@@ -664,7 +701,7 @@ const EVALUATION_ENDPOINT: SessionEndpointSpec = {
     mask_warnings: '响应出现未登记的键时在此告警（该键未脱敏）',
     applied: '已发请求参数回显，from_type 只表请求值（服务端不做枚举校验，未知渠道静默返回 WEB 配置）',
   }),
-  mask: {}, nested: {}, knownKeys: EVAL_KNOWN,
+  mask: {}, nested: {}, nestedRowKnown: {}, knownKeys: EVAL_KNOWN,
   appliedOf: (body) => ({ from_type: body.fromType }),
 }
 
@@ -702,7 +739,7 @@ async function sessionZeroPositional(argv: string[], spec: CommandSpec, ep: Sess
   }
 }
 
-/** 与 ticket-read.ts:496 的 attributionUnconfirmable 同一判据（三个触发条件）。 */
+/** 与 ticket-read.ts:497 的 attributionUnconfirmable 同一判据（三个触发条件）。 */
 function queueAttributionUnconfirmable(ctx: Ctx): boolean {
   if (ctx.pathSource === undefined) return false // 零开库（数字 id 路径）→ 不披露
   const env = currentCredentialEnv()
@@ -731,7 +768,7 @@ const QUEUE_ENDPOINT: SessionEndpointSpec = {
     resolved: '组名解析结果（entity/input/id/matched_by 与同步水位）；数字 id 路径 source=id',
     warning: '归属披露：环境凭证在效或库路径被覆盖时，本地库快照与本次请求可能不同租户',
   }),
-  mask: {}, nested: {}, knownKeys: QUEUE_KNOWN,
+  mask: {}, nested: {}, nestedRowKnown: {}, knownKeys: QUEUE_KNOWN,
   appliedOf: () => ({}), // 由命令层传 { group_id }
 }
 
@@ -770,15 +807,20 @@ async function sessionQueue(argv: string[]): Promise<number> {
     if ('exit' in ref) {
       const f = captured.failure
       if (f === undefined) return ref.exit // 防御：不该发生（exit 必有对应失败）
-      const STORE_KINDS = new Set(['store_not_initialized', 'store_locked', 'config_insecure'])
-      if (STORE_KINDS.has(f.kind)) {
-        return failSessionError(Object.assign(new Error(), {
-          code: f.code, kind: f.kind, retryable: f.retryable,
-        }))
-      }
-      // 非存储类：原信封重放（candidates/hint 等一字不改——文案本身已按
-      // inputEcho:false 生成，不含输入取值）。
-      return replayCapturedFailure(f)
+      // resolveRef 自己产生的用户面错误只有两类 kind：usage（找不到组/数字越界/
+      // 凭证选档）与 ambiguous（重名候选）——原信封重放，文案本身已按 inputEcho:false
+      // 生成、candidates/hint 一字不改、stderr 诊断随之补回。其余 kind 只可能来自
+      // 存储链（store_* / config_insecure / 驱动 classify 的 internal 等），一律重渲。
+      if (f.kind === 'usage' || f.kind === 'ambiguous') return replayCapturedFailure(f)
+      // 其余全部来自本地存储链（捕获区只包 resolveRef）：按固定分类文案重渲，
+      // 保留 kind 与本地 code（code 是本地常量，不走上游白名单——重渲曾把它降级成
+      // unknown 并丢掉 hint，2026-12-10 scoped 复评 N1）。
+      const t = storeChainErrorText(f.kind)
+      return fail({
+        code: f.code, kind: f.kind, retryable: f.retryable,
+        message: t.message,
+        ...(t.hint !== undefined ? { hint: t.hint } : {}),
+      })
     }
     const disclosure = queueAttributionUnconfirmable(ctx) ? ATTRIBUTION_WARNING : undefined
     const body: Record<string, unknown> = { groupId: ref.id }

@@ -5,7 +5,7 @@
 // ⚠️ 全部合成数据：夹具值取自通用测试号 138****8000 形态与占位文本，不得出现真实 PII。
 import { describe, expect, vi, beforeEach, afterEach } from 'vitest'
 import { it, captureSinks } from '../helpers/capture.js'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { sessionCommand, sessionGetFieldNotes } from '../../src/commands/session.js'
@@ -670,7 +670,7 @@ describe('session evaluation：--from-type 与 A 型空载荷', () => {
     expect(errorOf().code).toBe('14500')
     // §4.2 规则 3：internal 属于不可信分类 → 共用中性句（此前 internal+数字 code 被
     // 误归因为「上游参数/处理失败」，第二轮评审 P2-2）。
-    expect(String(errorOf().message)).toContain('正文与码不回显')
+    expect(String(errorOf().message)).toContain('原始正文不回显')
     expect(String(errorOf().message)).not.toContain('参数/处理失败')
     expect(out.includes('retry later') || err.includes('retry later')).toBe(false)
   })
@@ -779,6 +779,9 @@ describe('评审第二轮：queue 存储错误重渲（§4.2 规则 2 v4）', ()
     expect(await sessionCommand(['queue', '某组', '--db', db])).toBe(1)
     expect(errorOf().kind).toBe('store_not_initialized') // 保留分类
     expect(String(errorOf().message)).toContain('本地库不可用')
+    // scoped 复评 N1：本地 code 保留（此前被上游码白名单降级成 unknown），hint 给可执行出口
+    expect(errorOf().code).toBe('store_not_initialized')
+    expect(String(errorOf().hint)).toContain('qiyu store status')
     const all = out + err
     expect(all.includes('不存在的哨兵库')).toBe(false) // 路径不回显
     expect(all.includes('数据库文件不存在')).toBe(false) // 底层模板也不直出
@@ -844,5 +847,53 @@ describe('评审第二轮：脱敏载具对称与守卫补齐', () => {
       expect(await sessionCommand(['get', bad])).toBe(2)
     }
     expect(spy).not.toHaveBeenCalled()
+  })
+})
+
+// scoped 复评（N1/N2/N4/N5）新增回归面。
+describe('评审第三轮：本地存储链重渲的完整性与诊断口径', () => {
+  it('644 无凭证配置的权限告警在捕获区内静默（否则 stderr 与「路径不回显」互相打脸）', async () => {
+    const cfgDir = join(home, '.config', 'qiyu')
+    mkdirSync(cfgDir, { recursive: true })
+    const cfgPath = join(cfgDir, 'config.json')
+    // 无凭证的 644 配置：走「权限告警」分支（有凭证时是拒绝分支、不触发 onWarn）。
+    // 告警经 store/config.ts 的 onWarn 直写 stderr，捕获区内必须静默——否则会出现
+    // 「stdout 说路径不回显、stderr 打印绝对配置路径」的同调用两套说法（复评 N2）。
+    writeFileSync(cfgPath, JSON.stringify({ profiles: { default: { store: { path: join(home, '缺库', 'x.duckdb') } } } }), { mode: 0o644 })
+    chmodSync(cfgPath, 0o644)
+    out = ''; err = ''
+    expect(await sessionCommand(['queue', '某组'])).toBe(1)
+    // 权限告警在解析阶段先发生，随后缺库失败被重渲为存储链固定文案。
+    expect(errorOf().kind).toBe('store_not_initialized')
+    expect(String(errorOf().message)).toContain('本地库不可用')
+    expect(err.includes('.config/qiyu')).toBe(false)
+    expect(err.includes(cfgPath)).toBe(false)
+  })
+
+  it('config_insecure（含凭证 644）：归因到权限而非「库里不可用」，hint 给 chmod', async () => {
+    const cfgDir = join(home, '.config', 'qiyu')
+    mkdirSync(cfgDir, { recursive: true })
+    const cfgPath = join(cfgDir, 'config.json')
+    writeFileSync(cfgPath, JSON.stringify({ profiles: { default: { credentials: { appKey: 'k-file', appSecret: 's-file' } } } }), { mode: 0o644 })
+    chmodSync(cfgPath, 0o644)
+    out = ''; err = ''
+    expect(await sessionCommand(['queue', '某组'])).toBe(1)
+    expect(errorOf().kind).toBe('config_insecure')
+    expect(String(errorOf().message)).toContain('配置文件权限过宽')
+    expect(String(errorOf().message)).not.toContain('本地库不可用')
+    expect(String(errorOf().hint)).toContain('chmod 600')
+    expect(err.includes(cfgPath)).toBe(false)
+  })
+
+  it('customFiled[].value 为空数组：嵌套判据同样按值相等，不计入 masked_columns', async () => {
+    stubJson(getPayload({ customFiled: [{ id: 1, name: '字段名', value: [] as unknown as string }] }))
+    expect(await sessionCommand(['get', '13800138000'])).toBe(0)
+    expect(meta().masked_columns).not.toContain('customFiled[].value')
+  })
+
+  it('--db 含零宽字符：报错改说「控制或不可见格式字符」（查控制字符查不到）', async () => {
+    out = ''; err = ''
+    expect(await sessionCommand(['queue', '某组', '--db', '/tmp/x​.duckdb'])).toBe(2)
+    expect(out + err).toContain('不可见格式字符')
   })
 })

@@ -14,6 +14,7 @@ import type { BackendName, StoreConfig } from './types.js'
 import { configPathFor, loadConfigFile, checkPermissions, configHasCredentials, insecureConfigError, nonEmptyValue, resolveProfileName } from '../core/config.js'
 import type { ProfileBlock } from '../core/config.js'
 import { isMysqlUri, isPostgresUri } from '../core/db-uri.js'
+import { stderrDiagnostic } from '../core/stderr-notice.js'
 
 export interface StoreEnv { QIYU_DB_PATH?: string; QIYU_STORE_BACKEND?: string; QIYU_PROFILE?: string }
 export interface StoreFlags { db?: string; backend?: string; profile?: string }
@@ -163,7 +164,7 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
     // ⚠️ 权限检查（spec §3.4）：文件权限过宽 → 警告；**含凭证时升级为拒绝**（G1）。
     const perm = checkPermissions(configPath, {
       hasCredentials: configHasCredentials(file),
-      onWarn: (m) => process.stderr.write(`${m}\n`),
+      onWarn: (m) => stderrDiagnostic(m),
     })
     if (!perm.ok) {
       // ⚠️ 必须抛**带 kind** 的错误（2026-10-26 实测修）：这里此前抛普通 Error，而各命令

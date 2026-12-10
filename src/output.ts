@@ -379,6 +379,7 @@ export { shellArg }
 export { sanitizeControlChars, sanitizeMessage, stripSqlEcho } from './core/sanitize.js'
 // usageFail 的出口净化要用（re-export 不建立本地绑定）。
 import { sanitizeMessage } from './core/sanitize.js'
+import { beginDiagnosticCapture, endDiagnosticCapture } from './core/stderr-notice.js'
 
 export function ok(data: unknown, meta?: unknown): number {
   // ⚠️ `data` 必须**始终存在**，即便值是 undefined 也写成 null。
@@ -566,12 +567,14 @@ export async function captureFailures<T>(fn: () => Promise<T>):
 Promise<{ value: T; failure?: CapturedFailure }> {
   const prev = failureCapture
   failureCapture = []
+  beginDiagnosticCapture()
   try {
     const value = await fn()
     const failure = failureCapture[0]
     return failure === undefined ? { value } : { value, failure }
   } finally {
     failureCapture = prev
+    endDiagnosticCapture()
   }
 }
 
@@ -640,7 +643,7 @@ export function fail(error: ErrorInput): number {
     e.endpoint = sanitizeMessage(error.unverifiedEndpoint.id)
   }
   // 捕获区：不写任何输出，把结构化错误留给调用方重渲（见 captureFailures 的注释）。
-  if (failureCapture !== undefined) {
+  if (failureCapture !== undefined && !error.confirmRequired) {
     failureCapture.push({
       code: String(e.code), kind: String(e.kind), retryable: e.retryable === true,
       message: String(e.message),
