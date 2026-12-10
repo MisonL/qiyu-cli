@@ -37,25 +37,31 @@ interface SessionEndpointSpec {
   appliedOf: (body: Record<string, unknown>) => Record<string, unknown>
 }
 
-export const SESSION_SPECS: CommandSpec[] = [
-  {
-    path: ['session', 'get'],
-    flags: [...GLOBAL_FLAGS, { name: '--profile', kind: 'value' }, { name: '--no-mask', kind: 'bool' }],
-    positionals: [{ name: 'session-id', domain: 'open' }],
-    // `--db`/`--backend` 是已知flag但叶级拒绝（与 ticket-read 的 rejected 机制一致）；
-    // 不在 `flags` 里声明，command-tree 行为探针才不会误判为解析器已接受。
-    rejected: ['--db', '--backend'],
-  },
-  {
-    path: ['session', 'messages'],
-    flags: [...GLOBAL_FLAGS, { name: '--profile', kind: 'value' }, { name: '--no-mask', kind: 'bool' },
-      { name: '--mtypes', kind: 'value' }],
-    positionals: [{ name: 'session-id', domain: 'open' }],
-    rejected: ['--db', '--backend'],
-  },
-]
+const GET_SPEC: CommandSpec = {
+  path: ['session', 'get'],
+  flags: [...GLOBAL_FLAGS, { name: '--profile', kind: 'value' }, { name: '--no-mask', kind: 'bool' }],
+  positionals: [{ name: 'session-id', domain: 'open' }],
+  // `--db`/`--backend` 是已知 flag 但叶级拒绝（rejected 机制与 ticket 族一致）。
+  rejected: ['--db', '--backend'],
+}
+const TEMPLATE_SPEC: CommandSpec = {
+  path: ['session', 'template'],
+  flags: [...GLOBAL_FLAGS, { name: '--profile', kind: 'value' }, { name: '--no-mask', kind: 'bool' }],
+  positionals: [{ name: 'session-id', domain: 'open' }],
+  rejected: ['--db', '--backend'],
+}
+const MESSAGES_SPEC: CommandSpec = {
+  path: ['session', 'messages'],
+  flags: [...GLOBAL_FLAGS, { name: '--profile', kind: 'value' }, { name: '--no-mask', kind: 'bool' },
+    { name: '--mtypes', kind: 'value' }],
+  positionals: [{ name: 'session-id', domain: 'open' }],
+  rejected: ['--db', '--backend'],
+}
 
-const GET_FLAGS = SESSION_SPECS[0]!.flags
+export const SESSION_SPECS: CommandSpec[] = [GET_SPEC, TEMPLATE_SPEC, MESSAGES_SPEC]
+
+
+const GET_FLAGS = GET_SPEC.flags
 
 /** `get` 的键→规则映射（`key-sets.md` 的样本键集；未在表中的键原样透出并 warning）。 */
 const GET_MASK: Record<string, SessionRule> = {
@@ -294,7 +300,7 @@ const MESSAGES_APPLIED = (body: Record<string, unknown>): Record<string, unknown
   session_id: maskPhoneLike(String(body.sessionId)), mtypes: body.mTypes,
 })
 const MESSAGES_ENDPOINT: SessionEndpointSpec = {
-  endpoint: 'export.session.one.message', flags: SESSION_SPECS[1]!.flags, positionals: 1,
+  endpoint: 'export.session.one.message', flags: MESSAGES_SPEC.flags, positionals: 1,
   container: 'array', fieldNotes: () => ({
     sessionId: '会话 id（数值）；号码形态打码、否则原样',
     userName: '客户姓名，整值脱敏（--no-mask 时原样）',
@@ -319,7 +325,7 @@ function validateMtypes(raw: string): void {
 }
 
 async function sessionMessages(argv: string[]): Promise<number> {
-  const spec = SESSION_SPECS[1]!
+  const spec = MESSAGES_SPEC
   let parsed: ReturnType<typeof parseSessionArgv>
   try {
     parsed = parseSessionArgv(argv, {
@@ -399,7 +405,7 @@ async function sessionGet(argv: string[]): Promise<number> {
   let parsed: ReturnType<typeof parseSessionArgv>
   try {
     parsed = parseSessionArgv(argv, {
-      flags: GET_FLAGS, rejected: SESSION_SPECS[0]!.rejected, positionals: 1, command: 'get',
+      flags: GET_FLAGS, rejected: GET_SPEC.rejected, positionals: 1, command: 'get',
     })
     if (parsed.bools.has('--help') || parsed.bools.has('-h')) {
       process.stdout.write('用法：qiyu session get <session-id> [--profile <档>] [--no-mask]\n'
@@ -432,6 +438,67 @@ async function sessionGet(argv: string[]): Promise<number> {
   }
 }
 
+/** template 键集（顶层 4 键 + 各嵌套层键名的并集；值合成）。 */
+const TEMPLATE_KNOWN = new Set([
+  'templates', 'selectedTemplateId', 'historyFieldValues', 'sessionInfo',
+  'id', 'name', 'isDefault', 'assignFields',
+  'fieldId', 'fieldValue', 'assignType', 'fieldName',
+  'resolvedStatus', 'category', 'remarks',
+])
+const TEMPLATE_ENDPOINT: SessionEndpointSpec = {
+  endpoint: 'online.session.customfield.template', flags: TEMPLATE_SPEC.flags, positionals: 1,
+  container: 'object', fieldNotes: () => ({
+    templates: '模板列表（是数组不是对象）；assignFields 是字段分配配置',
+    selectedTemplateId: '当前选中的模板 id，原样',
+    historyFieldValues: '历史字段值列表；fieldValue 为自由文本，已整值脱敏',
+    sessionInfo: '会话侧信息；remarks 为自由文本整值脱敏，category 可为 null（实测形态）',
+    remarks: '备注自由文本，整值脱敏',
+    category: '会话分类名，可为 null，原样',
+    fieldValue: '历史字段值自由文本，整值脱敏',
+    masked_columns: '实际被改写的键路径列表，嵌套路径形如 sessionInfo.remarks',
+    mask_warnings: '响应出现未登记的键时在此告警（该键未脱敏）',
+    applied: '已发请求参数回显；session_id 按号码形态打码',
+  }),
+  mask: { remarks: 'full', fieldValue: 'full' }, nested: {}, knownKeys: TEMPLATE_KNOWN,
+  appliedOf: (body) => ({ session_id: maskPhoneLike(String(body.sessionId)) }),
+}
+
+async function sessionTemplate(argv: string[]): Promise<number> {
+  const spec = TEMPLATE_SPEC
+  let parsed: ReturnType<typeof parseSessionArgv>
+  try {
+    parsed = parseSessionArgv(argv, {
+      flags: spec.flags, rejected: spec.rejected, positionals: 1, command: 'template',
+    })
+    if (parsed.bools.has('--help') || parsed.bools.has('-h')) {
+      process.stdout.write('用法：qiyu session template <session-id> [--profile <档>] [--no-mask]\n'
+        + '只读；不打开本地库；--db/--backend 不适用。\n')
+      return EXIT.OK
+    }
+    if (parsed.positionals.length < 1) {
+      throw new SessionArgError('template 缺少位置参数（不回显）；本命令用法见 --help')
+    }
+    if (parsed.bools.has('--pretty')) setPretty(true)
+  } catch (e) {
+    if (e instanceof SessionArgError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+  const profile = parsed.values.get('--profile')
+  const profileProblem = profileFlagProblem(profile)
+  if (profileProblem !== undefined) return usageFail(profileProblem.message, profileProblem.hint)
+  const body: Record<string, unknown> = { sessionId: parsed.positionals[0]! }
+  try {
+    const endpoint = byId(TEMPLATE_ENDPOINT.endpoint)
+    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile })
+    if (!credOutcome.ok) return fail(credOutcome.error)
+    const r = await call(endpoint, body, { credentials: credOutcome.creds })
+    return sessionExit(r, TEMPLATE_ENDPOINT, parsed.bools.has('--no-mask'), TEMPLATE_ENDPOINT.appliedOf(body))
+  } catch (e) {
+    if (e instanceof SessionArgError) return usageFail(sanitizeControlChars(e.message))
+    return failSessionError(e)
+  }
+}
+
 export async function sessionCommand(argv: string[]): Promise<number> {
   const [sub, ...rest] = argv
   if (sub === undefined || sub === '--help' || sub === '-h') {
@@ -441,5 +508,6 @@ export async function sessionCommand(argv: string[]): Promise<number> {
   }
   if (sub === 'get') return sessionGet(rest)
   if (sub === 'messages') return sessionMessages(rest)
+  if (sub === 'template') return sessionTemplate(rest)
   return usageFail(`未知子命令：${sub}。可用子命令：get、messages、live、queue、categories、template、evaluation`)
 }

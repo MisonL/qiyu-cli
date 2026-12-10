@@ -356,3 +356,49 @@ describe('session messages：请求体、行级脱敏与正文警告', () => {
     expect(meta().warnings).toContain('输出包含未脱敏的客户 PII；不要写入日志或对外报表')
   })
 })
+/** template 夹具：键名取自 key-sets.md，值合成；category 为 null 是实测形态。 */
+function templatePayload(over: Record<string, unknown> = {}): unknown {
+  return {
+    code: 200,
+    data: {
+      templates: [{ id: 11, name: '默认模板', isDefault: 1, assignFields: ['a'] }],
+      selectedTemplateId: 11,
+      historyFieldValues: [{ fieldId: 7, fieldValue: '历史字段值哨兵', assignType: 1, fieldName: '字段甲' }],
+      sessionInfo: { resolvedStatus: 0, category: null, remarks: '备注自由文本哨兵' },
+      ...over,
+    },
+  }
+}
+
+describe('session template', () => {
+  it('remarks/fieldValue 整值脱敏；category:null 与 templates 列表原样；请求体 {sessionId}', async () => {
+    // template 注册表 envelope: C —— 载荷在 message 内 JSON
+    const inner = templatePayload() as { data: unknown }
+    const spy = stubJson({ code: 200, message: JSON.stringify(inner.data) })
+    expect(await sessionCommand(['template', '15500001111'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ sessionId: '15500001111' })
+    const d = data() as Record<string, unknown>
+    const si = d.sessionInfo as Record<string, unknown>
+    expect(si.remarks).toBe('<已脱敏>')
+    expect(si.category).toBeNull()
+    expect(d.templates).toEqual([{ id: 11, name: '默认模板', isDefault: 1, assignFields: ['a'] }])
+    expect((d.historyFieldValues as Array<Record<string, unknown>>)[0]!.fieldValue).toBe('<已脱敏>')
+    expect(meta().masked_columns).toEqual(['historyFieldValues[].fieldValue', 'sessionInfo.remarks'])
+    expect(meta().applied).toEqual({ session_id: '155****1111' })
+    expect(out.includes('历史字段值哨兵')).toBe(false)
+    expect(out.includes('备注自由文本哨兵')).toBe(false)
+  })
+
+  it('空对象（C 型 notFound）→ data:null。C 型缺 message → 固定文案错误', async () => {
+    stubJson({ code: 200, message: '{}' })
+    expect(await sessionCommand(['template', 'x1'])).toBe(0)
+    expect(data()).toBeNull()
+    expect(meta().not_found).toBe(true)
+
+    out = ''
+    stubJson({ code: 200 })
+    await sessionCommand(['template', 'x2'])
+    expect(errorOf().kind).toBeTruthy()
+    expect(out.includes('上游') || out.includes('message')).toBe(true)
+  })
+})
