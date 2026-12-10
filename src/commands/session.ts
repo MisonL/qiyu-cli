@@ -58,7 +58,22 @@ const MESSAGES_SPEC: CommandSpec = {
   rejected: ['--db', '--backend'],
 }
 
-export const SESSION_SPECS: CommandSpec[] = [GET_SPEC, TEMPLATE_SPEC, MESSAGES_SPEC]
+const LIVE_SPEC: CommandSpec = {
+  path: ['session', 'live'],
+  flags: [...GLOBAL_FLAGS, { name: '--profile', kind: 'value' }, { name: '--no-mask', kind: 'bool' }],
+  positionals: [],
+  rejected: ['--db', '--backend'],
+}
+const CATEGORIES_SPEC: CommandSpec = {
+  path: ['session', 'categories'],
+  flags: [...GLOBAL_FLAGS, { name: '--profile', kind: 'value' }, { name: '--no-mask', kind: 'bool' }],
+  positionals: [],
+  rejected: ['--db', '--backend'],
+}
+
+export const SESSION_SPECS: CommandSpec[] = [
+  GET_SPEC, TEMPLATE_SPEC, MESSAGES_SPEC, LIVE_SPEC, CATEGORIES_SPEC,
+]
 
 
 const GET_FLAGS = GET_SPEC.flags
@@ -499,6 +514,80 @@ async function sessionTemplate(argv: string[]): Promise<number> {
   }
 }
 
+/** live 已知键集（key-sets.md 的 28 键；值合成）。 */
+const LIVE_KNOWN = new Set([
+  'averageFirstResponseTime', 'averageResponseTime', 'averageServiceTime', 'averageWaitingTime',
+  'callBackCount', 'currentRobotHostingSessionCount', 'evaluateCount', 'evaluatePercent',
+  'firstResponseTime', 'intelligentRelativeSatisfactionPercent', 'inviteEvaluationCount',
+  'inviteEvaluationPercent', 'kefuCount', 'leaveSessionCount', 'overallEvaluatePercent',
+  'overallRelativeSatisfactionPercent', 'queueCount', 'relativeSatisfactionPercent',
+  'satisfactionCount', 'servicePercent', 'sessionCount', 'sessionInCount',
+  'todayAvgRobotHostingDuration', 'todayRobotHostingSessionCount', 'totalQueueCount',
+  'totalSessionCount', 'type', 'validInviteEvalPercent',
+])
+const LIVE_BODY: Record<string, unknown> = { toGroup: [-1], toStaff: [-1], assignStaff: [-1] }
+const LIVE_ENDPOINT: SessionEndpointSpec = {
+  endpoint: 'data.overview.session', flags: LIVE_SPEC.flags, positionals: 0,
+  container: 'object', fieldNotes: () => ({
+    sessionCount: '会话总量，数值', queueCount: '排队量，-1 表示该筛选无数据',
+    averageWaitingTime: '平均等待时长，-1 表示该筛选无数据', type: '统计维度（原样）',
+    averageFirstResponseTime: '平均首次响应时长（单位以响应为准）',
+    evaluatePercent: '评价率，-1 表示无数据',
+    masked_columns: '本端点无 PII 字段命中，恒为空数组',
+    mask_warnings: '响应出现未登记的键时在此告警（该键未脱敏）',
+    applied: '已发请求参数回显（固定筛选体：-1 表示全部）',
+  }),
+  mask: {}, nested: {}, knownKeys: LIVE_KNOWN,
+  appliedOf: () => ({ ...LIVE_BODY }),
+}
+/** `-1` 语义（v4 §4.3）：请求侧 = 全部，响应侧 = 无数据；原值透传，由图例解释。 */
+
+/** categories 节点键集（id/name/children；children 叶子为 null）。 */
+const CATEGORY_KNOWN = new Set(['id', 'name', 'children'])
+const CATEGORIES_ENDPOINT: SessionEndpointSpec = {
+  endpoint: 'online.session.category.list', flags: CATEGORIES_SPEC.flags, positionals: 0,
+  container: 'array', fieldNotes: () => ({
+    id: '分类 id，数值', name: '分类名（租户配置，不脱敏）',
+    children: '子分类数组，叶子节点为 null（不是空数组）',
+    masked_columns: '本端点无 PII 字段命中，恒为空数组',
+    mask_warnings: '响应出现未登记的键时在此告警（该键未脱敏）',
+    applied: '已发请求参数回显（固定 type=1）',
+  }),
+  mask: {}, nested: {}, knownKeys: CATEGORY_KNOWN,
+  appliedOf: () => ({ type: 1 }),
+}
+
+async function sessionZeroPositional(argv: string[], spec: CommandSpec, ep: SessionEndpointSpec,
+                                      body: Record<string, unknown>, usage: string): Promise<number> {
+  let parsed: ReturnType<typeof parseSessionArgv>
+  try {
+    parsed = parseSessionArgv(argv, {
+      flags: spec.flags, rejected: spec.rejected, positionals: 0, command: spec.path[1]!,
+    })
+    if (parsed.bools.has('--help') || parsed.bools.has('-h')) {
+      process.stdout.write(usage)
+      return EXIT.OK
+    }
+    if (parsed.bools.has('--pretty')) setPretty(true)
+  } catch (e) {
+    if (e instanceof SessionArgError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+  const profile = parsed.values.get('--profile')
+  const profileProblem = profileFlagProblem(profile)
+  if (profileProblem !== undefined) return usageFail(profileProblem.message, profileProblem.hint)
+  try {
+    const endpoint = byId(ep.endpoint)
+    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile })
+    if (!credOutcome.ok) return fail(credOutcome.error)
+    const r = await call(endpoint, body, { credentials: credOutcome.creds })
+    return sessionExit(r, ep, parsed.bools.has('--no-mask'), ep.appliedOf(body))
+  } catch (e) {
+    if (e instanceof SessionArgError) return usageFail(sanitizeControlChars(e.message))
+    return failSessionError(e)
+  }
+}
+
 export async function sessionCommand(argv: string[]): Promise<number> {
   const [sub, ...rest] = argv
   if (sub === undefined || sub === '--help' || sub === '-h') {
@@ -509,5 +598,13 @@ export async function sessionCommand(argv: string[]): Promise<number> {
   if (sub === 'get') return sessionGet(rest)
   if (sub === 'messages') return sessionMessages(rest)
   if (sub === 'template') return sessionTemplate(rest)
+  if (sub === 'live') {
+    return sessionZeroPositional(rest, LIVE_SPEC, LIVE_ENDPOINT, { ...LIVE_BODY },
+      '用法：qiyu session live [--profile <档>] [--no-mask]\n实时会话总览快照（固定筛选：全部）；只读；不打开本地库。\n')
+  }
+  if (sub === 'categories') {
+    return sessionZeroPositional(rest, CATEGORIES_SPEC, CATEGORIES_ENDPOINT, { type: 1 },
+      '用法：qiyu session categories [--profile <档>] [--no-mask]\n咨询分类树（type 固定 1）；只读；不打开本地库。\n')
+  }
   return usageFail(`未知子命令：${sub}。可用子命令：get、messages、live、queue、categories、template、evaluation`)
 }

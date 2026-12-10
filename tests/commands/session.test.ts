@@ -402,3 +402,68 @@ describe('session template', () => {
     expect(out.includes('上游') || out.includes('message')).toBe(true)
   })
 })
+
+describe('session live', () => {
+  it('请求体恒为 toGroup/toStaff/assignStaff=[-1]；-1 哨兵原样透传；28 键不告警', async () => {
+    const live = {
+      sessionCount: 5, queueCount: -1, averageWaitingTime: -1, evaluateCount: 0,
+      type: 1, todayRobotHostingSessionCount: -1, smileCountIgnored: undefined,
+    }
+    // 去掉 undefined 模拟真实 JSON
+    const clean = JSON.parse(JSON.stringify(live)) as Record<string, unknown>
+    const spy = stubJson({ code: 200, message: JSON.stringify(clean) })
+    expect(await sessionCommand(['live'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ toGroup: [-1], toStaff: [-1], assignStaff: [-1] })
+    const d = data() as Record<string, unknown>
+    expect(d.sessionCount).toBe(5)
+    expect(d.queueCount).toBe(-1) // 响应侧 -1 = 无数据，原样透传由图例解释
+    expect(d.averageWaitingTime).toBe(-1)
+    expect(meta().applied).toEqual({ toGroup: [-1], toStaff: [-1], assignStaff: [-1] })
+    expect(meta().mask_warnings).toEqual([])
+    expect(meta().masked_columns).toEqual([])
+    expect(meta().masked).toBe(true) // 开着但本端点无命中
+  })
+
+  it('空对象（C 型 notFound）→ data:null', async () => {
+    stubJson({ code: 200, message: '{}' })
+    expect(await sessionCommand(['live'])).toBe(0)
+    expect(data()).toBeNull()
+    expect(meta().not_found).toBe(true)
+  })
+})
+
+describe('session categories', () => {
+  const TREE = [
+    { id: 1, name: '根一', children: [
+      { id: 2, name: '子一', children: [
+        { id: 3, name: '叶一', children: null },
+      ] },
+    ] },
+    { id: 4, name: '根二', children: null },
+  ]
+
+  it('请求体 {type:1}；含 children:null 的三层树原样透传（不崩溃、不误告警）', async () => {
+    const spy = stubJson({ code: 200, message: JSON.stringify(TREE) })
+    expect(await sessionCommand(['categories'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ type: 1 })
+    expect(data()).toEqual(TREE)
+    expect(meta().applied).toEqual({ type: 1 })
+    expect(meta().mask_warnings).toEqual([])
+  })
+
+  it('空树 [] → data:null（C 型 notFound）；12001 限频 → retry_after 保留', async () => {
+    stubJson({ code: 200, message: '[]' })
+    expect(await sessionCommand(['categories'])).toBe(0)
+    expect(data()).toBeNull()
+    expect(meta().not_found).toBe(true)
+
+    out = ''
+    __resetBuckets() // 清本地限频桶：本用例验的是上游 12001，不是客户端预限流
+    stubJson({ code: 12001, message: '查询间隔小于一分钟' })
+    await sessionCommand(['categories'])
+    expect(errorOf().kind).toBe('rate_limit')
+    expect(errorOf().code).toBe('12001')
+    const ra = errorOf().retry_after as Record<string, unknown>
+    expect(typeof ra.seconds).toBe('number')
+  })
+})
