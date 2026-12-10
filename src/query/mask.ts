@@ -102,6 +102,31 @@ export function maskValue(v: unknown, rule: MaskRule): unknown {
   }
 }
 
+/**
+ * 号码形态的**值级**打码（会话读族 2026-12-10，设计稿 v4 §4.1）——ID 字段专用。
+ *
+ * 与 `maskValue(v, 'phone')` 的分工**不可互换**：
+ * - `maskValue` 是**专用电话字段**（如 `userPhone`）的规则——形态不符**退化为整值
+ *   `<已脱敏>`**（带区号座机也遮住）；
+ * - 本函数是 **ID 字段**（`id`/`relatedId`/`humanTransferSessionId`/`userId`/消息行
+ *   `sessionId`）的规则——只有**号码形态命中**才打码，未命中必须**原值原类型**返回
+ *   （内部 id 不该被整值遮盖）。把 ID 字段改走 `maskValue(phone)` 会把一切非号码 id
+ *   整值吞掉；把 `userPhone` 改走本函数会让非标准号码原样漏出（第二轮评审 P1 回归点）。
+ *
+ * number 入参仅当 `Number.isSafeInteger` 时参与匹配（11 位号码必在安全范围内；
+ * 超范围 number 转字符串会失真），未命中返回**原 number**。不 trim：首尾空白说明
+ * 不是标准号码形态，按未命中处理（调用方若来自 ID 字段，本就不该出现空白）。
+ */
+export function maskPhoneLike(v: string | number): string | number {
+  if (typeof v === 'number') {
+    if (!Number.isSafeInteger(v)) return v
+    const s = String(v)
+    return PHONE_RE.test(s) ? `${s.slice(0, 3)}****${s.slice(7)}` : v
+  }
+  if (typeof v !== 'string') return v
+  return PHONE_RE.test(v) ? `${v.slice(0, 3)}****${v.slice(7)}` : v
+}
+
 /** 值级检测：字符串是否直接呈现为某种 PII 形态。 */
 function piiRuleOf(s: string): MaskRule | null {
   if (PHONE_RE.test(s)) return 'phone'

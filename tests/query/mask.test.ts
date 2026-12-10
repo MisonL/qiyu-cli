@@ -4,7 +4,7 @@
 // ⚠️ 列名一律取自 src/store/schema.ts 的真实元数据 —— 脱敏是元数据驱动的，
 //    测试断言的是「按标记脱敏」，不是测试里自己维护的列名清单。
 import { describe, it, expect } from 'vitest'
-import { FULL, NO_MASK_WARNING, maskQueryRows, maskValue, ruleForColumn } from '../../src/query/mask.js'
+import { FULL, NO_MASK_WARNING, maskPhoneLike, maskQueryRows, maskValue, ruleForColumn } from '../../src/query/mask.js'
 import { TABLES, tableByName } from '../../src/store/schema.js'
 
 describe('maskValue 四规则（spec §7.1）', () => {
@@ -45,6 +45,33 @@ describe('maskValue 四规则（spec §7.1）', () => {
     for (const n of ['userName', 'crmUserName', 'userAddress', 'userIpCity', 'userCrmInfo', 'payload']) {
       expect(ruleForColumn(n)).toBe('full')
     }
+  })
+})
+
+describe('maskPhoneLike：ID 字段的号码形态打码（会话族 2026-12-10，spec §4.1）', () => {
+  // 与 `maskValue` 的分工：`maskValue(v,'phone')` 是**专用电话字段**的规则——形态不符
+  // 退化为整值 `<已脱敏>`；`maskPhoneLike` 是 **ID 字段**的规则——只有号码形态才打码，
+  // 未命中必须**原值原类型**返回（内部 id 不该被整值遮盖）。二者不可互换。
+  it('字符串命中 → 号码规则打码；未命中 → 原样（不 trim、不降级）', () => {
+    expect(maskPhoneLike('13800138000')).toBe('138****8000')
+    expect(maskPhoneLike('abc')).toBe('abc')
+    // 首尾空白不 trim：带空白的号码形态按 ID 规则原样（专用电话字段的 maskValue 会整值遮盖）
+    expect(maskPhoneLike(' 13800138000')).toBe(' 13800138000')
+    expect(maskPhoneLike('1380013800')).toBe('1380013800') // 10 位
+  })
+
+  it('number 命中 → 打码字符串；未命中/非安全整数 → 原数字', () => {
+    expect(maskPhoneLike(13800138000)).toBe('138****8000')
+    expect(maskPhoneLike(23800138000)).toBe(23800138000) // 11 位但非 1 开头
+    expect(maskPhoneLike(12345678901)).toBe('123****8901') // 1 开头 11 位按形态命中
+    expect(maskPhoneLike(Number.MAX_SAFE_INTEGER + 1)).toBe(Number.MAX_SAFE_INTEGER + 1)
+  })
+
+  it('非 string/number 入参原样返回（类型守卫成对）', () => {
+    expect(maskPhoneLike(null as unknown as string)).toBeNull()
+    expect(maskPhoneLike(undefined as unknown as string)).toBeUndefined()
+    expect(maskPhoneLike(true as unknown as string)).toBe(true)
+    expect(maskPhoneLike('')).toBe('')
   })
 })
 
