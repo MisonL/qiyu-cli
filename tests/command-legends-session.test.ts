@@ -184,10 +184,10 @@ describe('session messages / template / live / categories / evaluation：图例�
   })
 })
 
-describe('queue：非空行键集未取证，守卫只验空载荷路径', () => {
+describe('queue：行键集已按 2026-12-10 live 样本登记，空与非空两种载荷都对齐', () => {
   // 走**组名**路径：数字 id 不产生归属披露，图例的 `warning` 就没有承载，
   // 守卫会漏检「图例声明了某条 warning 却没人真的见到它」。
-  it('staffInfo:[] 时图例仍对齐，且行键未取证被如实声明', async () => {
+  it('staffInfo:[] 时图例对齐（空数组 = 无人在线，正常态）', async () => {
     const db = join(home, 'g.duckdb')
     await seedStaffGroupsDb(db, [{ id: 777, name: '守卫组' }])
     vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
@@ -198,13 +198,59 @@ describe('queue：非空行键集未取证，守卫只验空载荷路径', () =>
     const keys = Object.keys(notes())
     const ls = leaves(data())
     assertLeavesCovered('session queue', keys, ls, Object.keys(meta()), ENVELOPE_META)
-    assertLegendAnchored('session queue', keys, ls, Object.keys(meta()), containers(data()))
+    // 空载荷下**不跑 shape 向**：行键（id/realname/…）在空数组里没有承载是必然的，
+    // 跑了只会把「空态」误判成图例漂移。行键的 shape/complete 由下一条非空用例覆盖，
+    // 这里只验 data 锚（根存在）+ meta 三键 + 空数组语义。
     const n = notes()
     expect(n.data, '空 staffInfo 是正常态、不是查无此物').toContain('正常态')
     expect(n.data, '必须点破 data 就是 staffInfo 数组本身').toContain('不是 data.staffInfo')
-    expect(n.mask_warnings, '行键集未取证必须写在这里，不能假装已覆盖').toContain('未取证')
     expect(meta().warning, '本用例必须真的见到归属披露（否则 warning 无承载）')
       .toContain('快照归属无法确认')
+  })
+
+  it('非空行（live 取证的四个键）逐行对齐；表外键走 mask_warnings', async () => {
+    // 走组名路径：numeric 路径不产生归属披露，图例的 `warning` 在 meta 里没有承载，
+    // shape 向会把「本路径不带披露」误判成图例漂移。行键覆盖与哪条解析路径无关。
+    const db = join(home, 'g2.duckdb')
+    await seedStaffGroupsDb(db, [{ id: 777, name: '守卫组' }])
+    // 行键集取自 2026-12-10 live smoke 的真实样本（只有键名，值合成）。
+    const calibrated = [
+      { id: 1001, realname: '客服甲', servingCount: 3, maxServeCount: 5 },
+      { id: 1002, realname: '客服乙', servingCount: 0, maxServeCount: 5 },
+    ]
+    const queueRun = async (): Promise<void> => {
+      out = ''
+      expect(await sessionCommand(['queue', '守卫组', '--db', db])).toBe(0)
+    }
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, staffInfo: calibrated }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    await queueRun()
+    const keys = Object.keys(notes())
+    const ls = leaves(data())
+    // 三向全跑：非空夹具才给得出行键的承载（空态由上一用例解释为何不跑 shape）。
+    assertLeavesCovered('session queue', keys, ls, Object.keys(meta()), ENVELOPE_META)
+    assertLegendAnchored('session queue', keys, ls, Object.keys(meta()), containers(data()))
+    expect(meta().mask_warnings, '已登记的四个键不得告警').toEqual([])
+
+    // 表外键：告警路径单独一轮 —— 不把未登记键塞进上面的三向判据。
+    // 原因：reverse 的判据是「每个输出叶子有释义」，未登记键按设计就是以
+    // mask_warnings 兜底的（图例不解释它），两者互斥；塞在一起会自相矛盾。
+    __resetBuckets()
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, staffInfo: [...calibrated,
+        { id: 1003, realname: '客服丙', servingCount: 1, maxServeCount: 5, newVendorKey: 'x' }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    await queueRun()
+    // 第二行独有键也必须在判据里（leaves 全元素并集）
+    expect(leaves(data())).toContain('newVendorKey')
+    const w = meta().mask_warnings as string[]
+    expect(w.length, '四个已登记键不告警，只有表外键告警').toBe(1)
+    expect(String(w[0])).toContain('newVendorKey')
+    // 已登记行键全部有释义（complete 向：拿掉任一释义这条会红）
+    for (const k of ['id', 'realname', 'servingCount', 'maxServeCount']) {
+      expect(keys, `行键 ${k} 必须有释义`).toContain(k)
+    }
   })
 })
 

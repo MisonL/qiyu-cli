@@ -655,10 +655,10 @@ function queueAttributionUnconfirmable(ctx: Ctx): boolean {
   return ctx.pathSource !== 'config'
 }
 
-/** queue 的已知行键集：staffInfo 非空行的键集**未取证**（A 未覆盖）——
- *  空集意味着真实非空行的每个键都会进 mask_warnings（如实告警），
- *  live smoke 取证后在此补齐（spec §9）。 */
-const QUEUE_KNOWN = new Set<string>([])
+/** queue 的已知行键集：2026-12-10 live smoke 取证（4 行样本，键集跨行一致）——
+ *  证据 private/evidence/2026-12-10-session-live-smoke/12-queue-probe-1.json（结构脱敏）。
+ *  表外键仍走未登记键守卫告警；realname 是员工名（与 get 的 staffName 同口径，不脱敏）。 */
+const QUEUE_KNOWN = new Set(['id', 'maxServeCount', 'realname', 'servingCount'])
 const QUEUE_ENDPOINT: SessionEndpointSpec = {
   endpoint: 'chat.queue.group.query', flags: QUEUE_SPEC.flags, positionals: 1,
   container: 'array', fieldNotes: () => ({
@@ -666,8 +666,12 @@ const QUEUE_ENDPOINT: SessionEndpointSpec = {
     // （envelope null → payload=o.staffInfo），响应里不存在名为 staffInfo 的键。
     // 写成 staffInfo 会让 Agent 去查 `data.staffInfo`（图例三向守卫 shape 向拦的就是这个）。
     data: '在线客服数组，即接口的 staffInfo 载荷本身（不是 data.staffInfo）；空数组 = 无人在线，正常态，不是查无此物',
-    masked_columns: '本端点无已裁决的 PII 字段，恒为空数组',
-    mask_warnings: '行键集未取证（2026-12-10 live 样本均为空组）：非空行出现时每个未登记键在此告警',
+    id: '客服 id（数值），原样',
+    realname: '客服姓名（员工名，不是客户 PII），原样',
+    servingCount: '当前接待中的会话数，数值',
+    maxServeCount: '可同时接待的上限，数值（servingCount 达到它即为满载）',
+    masked_columns: '本端点无已裁决的客户 PII 字段，恒为空数组',
+    mask_warnings: '行键集已按 2026-12-10 live 样本登记（id/realname/servingCount/maxServeCount）；出现表外键时在此告警（该键未脱敏）',
     applied: '已发请求参数回显（group_id 为解析后的数字 id）',
     resolved: '组名解析结果（entity/input/id/matched_by 与同步水位）；数字 id 路径 source=id',
     warning: '归属披露：环境凭证在效或库路径被覆盖时，本地库快照与本次请求可能不同租户',
