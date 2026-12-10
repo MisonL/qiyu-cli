@@ -540,10 +540,14 @@ export interface CapturedFailure {
   hint?: string
   /** 完整信封（已净化）。重放时原样写出，candidates/preview/retry_after 等不丢。 */
   payload: Record<string, unknown>
+  /** usageFail 的 stderr 诊断文本（原样重放用；存储类重渲时丢弃）。 */
+  stderrText?: string
 }
 
 /** 捕获区栈：undefined = 正常直写。只由 captureFailures 设置/还原。 */
 let failureCapture: CapturedFailure[] | undefined
+/** usageFail 与 fail() 之间的交接：stderr 文本在 fail() 里随信封一起入账。 */
+let pendingUsageStderr: string | undefined
 
 /**
  * 在**不写任何输出**的前提下执行 `fn`，把期间发生的**首条**失败留作返回值。
@@ -578,6 +582,10 @@ Promise<{ value: T; failure?: CapturedFailure }> {
  * 这是它不携带 confirmRequired 的前提。
  */
 export function replayCapturedFailure(f: CapturedFailure): number {
+  // 与截获时同口径：usage 先补 stderr 诊断（usageFail 原本就写这一行），再写紧凑信封。
+  if (f.kind === 'usage' && f.stderrText !== undefined) {
+    process.stderr.write(f.stderrText.endsWith('\n') ? f.stderrText : f.stderrText + '\n')
+  }
   const prev = prettyOutput
   if (f.kind === 'usage') prettyOutput = false
   try {
@@ -638,7 +646,9 @@ export function fail(error: ErrorInput): number {
       message: String(e.message),
       ...(typeof e.hint === 'string' ? { hint: e.hint } : {}),
       payload: { ...e },
+      ...(pendingUsageStderr !== undefined ? { stderrText: pendingUsageStderr } : {}),
     })
+    pendingUsageStderr = undefined
     return exitCodeFor(error.kind)
   }
   // ⚠️ 确认字段与退出码必须由**同一个判据**决定，不能是两个独立闸门。
@@ -744,9 +754,12 @@ export function usageFail(message: string, hint?: string, unverifiedEndpoint?: {
   // 而不是靠每个调用点自觉补 —— 实测 `db describe` / `query --table` 的未知表路径补了、
   // 而同文件的 `未知参数` / `--help` 多余参数路径没补，两种行为并存正是缺口的来源。
   const safe = sanitizeMessage(message)
-  // 捕获区内不写 stderr（stderr 是 usageFail 独有的直写通道，fail() 截流管不到它）。
+  // 捕获区内不写 stderr（stderr 是 usageFail 独有的直写通道，fail() 截流管不到它）——
+  // 但把文本交给 fail() 一并入账，重放时原样补写（诊断不能因为加了一层捕获就消失）。
   if (failureCapture === undefined) {
     process.stderr.write(safe.endsWith('\n') ? safe : safe + '\n')
+  } else {
+    pendingUsageStderr = safe
   }
   // ⚠️ 用法错误**永远是紧凑 JSON**，即使 `--pretty` 已开启 —— 契约与理由见 `failCompact`。
   return failCompact({

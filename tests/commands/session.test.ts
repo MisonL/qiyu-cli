@@ -564,7 +564,9 @@ describe('session queue：组名解析（开库正控 + 归属披露）', () => 
     expect(await sessionCommand(['queue', '不存在的组哨兵-XYZ'])).toBe(2)
     expect(out.includes('不存在的组哨兵-XYZ')).toBe(false)
     expect(err.includes('不存在的组哨兵-XYZ')).toBe(false)
-    expect(out.includes('不回显输入值') || err.includes('不回显输入值')).toBe(true)
+    // stderr 诊断不能因为加了失败捕获就消失（CodeRabbit 二轮 scoped 复评）：
+    // usageFail 原本会写 stderr，重放必须一模一样。
+    expect(err).toContain('不回显输入值')
 
     out = ''; err = ''
     __resetBuckets()
