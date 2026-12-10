@@ -35,7 +35,8 @@ interface SessionEndpointSpec {
   mask: Record<string, SessionRule>
   nested: Record<string, Record<string, SessionRule>>
   knownKeys: ReadonlySet<string>
-  appliedOf: (body: Record<string, unknown>) => Record<string, unknown>
+  /** `--no-mask` 时调用方要求原值（含 applied 里的 session_id）——默认才打码。 */
+  appliedOf: (body: Record<string, unknown>, opts: { noMask: boolean }) => Record<string, unknown>
 }
 
 const GET_SPEC: CommandSpec = {
@@ -138,23 +139,38 @@ const VOID_NOTES: Record<string, string> = {}
 const GET_ENDPOINT: SessionEndpointSpec = {
   endpoint: 'export.session.one', flags: GET_FLAGS, positionals: 1, container: 'object',
   fieldNotes: sessionGetFieldNotes, mask: GET_MASK, nested: GET_NESTED, knownKeys: GET_KNOWN,
-  appliedOf: (body) => ({ session_id: maskPhoneLike(String(body.sessionId)) }),
+  appliedOf: (body, { noMask }) => ({
+    session_id: noMask ? String(body.sessionId) : maskPhoneLike(String(body.sessionId)),
+  }),
 }
 
 /**
  * 开放槽解析器（本族唯一实现点）：不复用 `parseValueFlags`——它的报错会把取值
  * 经 `describeArgs` 回显，与本族错误零回显冲突（v4 §3）。
  * 错误一律只点名**预定义参数名/槽位名**，不回显任何未知 token。
+ *
+ * 校验按**语义分组**而不是按字符集合一刀切（2026-12-10 评审 P1）：`--db` 是本地
+ * 路径，必须允许空格；session-id / --from-type / --profile / --backend 是标识或
+ * 开放取值，禁一切空白（含 NBSP/U+3000 等 Unicode 空白——此前手写字符类只盖了
+ * ASCII 空白，`"1… "` 能通过校验且号码形态失配后**原样**进 applied）；
+ * queue 的组名是租户数据，允许内部空格但纯空白与 C0/C1 控制字符拒发。
  */
+const UNICODE_WS_OR_CONTROL = /[\s\u0000-\u001f\u007f-\u009f]/
+const CONTROL_ONLY = /[\u0000-\u001f\u007f-\u009f]/
+
 export function parseSessionArgv(
   argv: string[],
-  spec: { flags: readonly FlagSpec[]; rejected?: readonly string[]; positionals: number; command: string },
+  spec: {
+    flags: readonly FlagSpec[]; rejected?: readonly string[]; positionals: number
+    command: string
+    /** 位置参数的语义（决定空白规则）：缺省按 session-id 严格处理。 */
+    positionalsKind?: 'session-id' | 'group'
+  },
 ): { values: Map<string, string>; bools: Set<string>; positionals: string[] } {
   const known = new Map(spec.flags.map((f) => [f.name, f]))
   const values = new Map<string, string>()
   const bools = new Set<string>()
   const positionals: string[] = []
-  const valueFlags = new Set(spec.flags.filter((f) => f.kind !== 'bool').map((f) => f.name))
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!
     if (a.startsWith('-')) {
@@ -187,20 +203,31 @@ export function parseSessionArgv(
   // 此处不得按「flag 已知」硬判——queue 合法接受 --db/--backend 做组名解析。
   // 校验错误一律不回显取值：仅预定义参数名/槽位名出现。
   for (const [k, v] of values) {
-    const flag = k // 报错点名字面 flag（与 query.ts/sync-run.ts 同形，Agent 可直接改命令行）
-    if (v === '' || /[\u0000- \u007f-\u009f　]/.test(v)) {
-      throw new SessionArgError(`${flag} 含空白或控制字符（不回显取值）`)
+    if (k === '--db') {
+      // 本地路径：允许空格（含 U+3000 之外的一切可打印字符）；控制字符判坏值。
+      if (v === '') throw new SessionArgError('--db 不能为空（不回显取值）')
+      if (CONTROL_ONLY.test(v)) throw new SessionArgError('--db 含控制字符（不回显取值）')
+      continue
     }
-    if (k === '--profile' && v.length > 128) throw new SessionArgError(`${flag} 过长`)
+    if (v === '' || UNICODE_WS_OR_CONTROL.test(v)) {
+      throw new SessionArgError(`${k} 含空白或控制字符（不回显取值）`)
+    }
+    if (k === '--profile' && v.length > 128) throw new SessionArgError(`${k} 过长`)
     // --from-type 是开放取值（服务端不校验未知值），长度上限必须硬卡；
     // 取值一律不回显（v4 §4.2 规则 1）。
     if (k === '--from-type' && v.length > 32) {
-      throw new SessionArgError(`${flag} 长度不得超过 32（不回显取值）`)
+      throw new SessionArgError(`${k} 长度不得超过 32（不回显取值）`)
     }
   }
   for (const p of positionals) {
-    if (p === '' || /[\u0000- \u007f-\u009f　]/.test(p)) {
-      throw new SessionArgError(`${spec.command} 的 ${spec.positionals === 1 ? 'session-id' : '参数'} 含空白或控制字符（不回显取值）`)
+    if (spec.positionalsKind === 'group') {
+      // 组名是租户数据：内部空格合法；纯空白与 C0/C1 不是任何真实组名。
+      if (p.trim() === '') throw new SessionArgError('组名不能为空白（不回显取值）')
+      if (CONTROL_ONLY.test(p)) throw new SessionArgError('组名含控制字符（不回显取值）')
+      continue
+    }
+    if (p === '' || UNICODE_WS_OR_CONTROL.test(p)) {
+      throw new SessionArgError(`${spec.command} 的 session-id 含空白或控制字符（不回显取值）`)
     }
     if (p.length > 128) throw new SessionArgError('session-id 长度不得超过 128')
   }
@@ -243,9 +270,13 @@ function sessionExit(r: CallResult, spec: SessionEndpointSpec, noMask: boolean, 
                     extraMeta: Record<string, unknown> = {}): number {
   const { warnings: extraWarnings, ...restMeta } = extraMeta as { warnings?: string[] }
   if (r.notFound) {
+    // 空载荷不等于「没有适用警告」：--no-mask 的关闭告警与调用方的披露句
+    // （如 queue 的归属披露）在 data:null 时同样适用于这次调用。
+    const nfWarnings = [...(extraWarnings ?? []), ...(noMask ? [NO_MASK_WARNING] : [])]
     return ok(null, {
       endpoint: spec.endpoint, field_notes: spec.fieldNotes(), applied,
       masked: !noMask, masked_columns: [], mask_warnings: [],
+      ...(nfWarnings.length > 0 ? { warnings: nfWarnings } : {}),
       warning: '接口返回成功但无数据', not_found: true, ...restMeta,
     })
   }
@@ -271,12 +302,12 @@ function sessionExit(r: CallResult, spec: SessionEndpointSpec, noMask: boolean, 
   const applyRule = (v: unknown, rule: SessionRule): unknown => {
     if (rule === 'raw' || v === null || v === undefined) return v
     if (rule === 'id') return maskPhoneLike(v as string | number)
-    if (Array.isArray(v)) return v.map((x) => {
-      const out = applyRule(x, rule === 'full' && typeof x === 'string' ? 'full' : rule)
-      return out
-    })
-    if (typeof v !== 'string') return maskPhoneLike(v as number | string)
-    return maskValue(v, rule as 'phone' | 'email' | 'ip' | 'full')
+    if (Array.isArray(v)) return v.map((x) => applyRule(x, rule))
+    if (typeof v === 'string') return maskValue(v, rule as 'phone' | 'email' | 'ip' | 'full')
+    // full/phone/email/ip 的非常规载体（数值/对象）：整值遮盖。
+    // 此前这里走 maskPhoneLike —— 非号码形态原样返回，等于默认脱敏开了个洞
+    // （customFiled[].value=123456 会原样透出）。ID 规则在上面单独分支，不受影响。
+    return FULL
   }
   const transform = (value: unknown, prefix = ''): unknown => {
     if (Array.isArray(value)) return value.map((row) => transform(row, `${prefix}[]`))
@@ -331,8 +362,9 @@ const MSG_KNOWN = new Set([
   'status', 'time', 'userId', 'userName',
 ])
 const MSG_MASK: Record<string, SessionRule> = { sessionId: 'id', userName: 'full' }
-const MESSAGES_APPLIED = (body: Record<string, unknown>): Record<string, unknown> => ({
-  session_id: maskPhoneLike(String(body.sessionId)), mtypes: body.mTypes,
+const MESSAGES_APPLIED = (body: Record<string, unknown>, { noMask }: { noMask: boolean }): Record<string, unknown> => ({
+  session_id: noMask ? String(body.sessionId) : maskPhoneLike(String(body.sessionId)),
+  mtypes: body.mTypes,
 })
 const MESSAGES_ENDPOINT: SessionEndpointSpec = {
   endpoint: 'export.session.one.message', flags: MESSAGES_SPEC.flags, positionals: 1,
@@ -347,7 +379,7 @@ const MESSAGES_ENDPOINT: SessionEndpointSpec = {
     isRichMedia: '是否富媒体消息标志（枚举语义未文档化），原样',
     masked_columns: '实际被改写的键路径列表，行级路径形如 [].sessionId',
     mask_warnings: '响应出现未登记的键时在此告警（该键未脱敏）',
-    applied: '已发请求参数回显；session_id 按号码形态打码，不能反推完整输入',
+    applied: '已发请求参数回显；session_id 默认按号码形态打码（--no-mask 时为原值），打码时不能反推完整输入',
   }),
   mask: MSG_MASK, nested: {}, knownKeys: MSG_KNOWN, appliedOf: MESSAGES_APPLIED,
 }
@@ -394,7 +426,7 @@ async function sessionMessages(argv: string[]): Promise<number> {
     if (!credOutcome.ok) return fail(credOutcome.error)
     const r = await call(endpoint, body, { credentials: credOutcome.creds })
     return sessionExit(r, MESSAGES_ENDPOINT, parsed.bools.has('--no-mask'),
-      MESSAGES_ENDPOINT.appliedOf(body), { warnings: BODY_RISK_WARNING() })
+      MESSAGES_ENDPOINT.appliedOf(body, { noMask: parsed.bools.has('--no-mask') }), { warnings: BODY_RISK_WARNING() })
   } catch (e) {
     if (e instanceof SessionArgError) return usageFail(sanitizeControlChars(e.message))
     return failSessionError(e)
@@ -433,7 +465,7 @@ export function sessionGetFieldNotes(): Record<string, string> {
     // 「工单 connectionId 可作 session-id 查询」是**入参**事实，写在 --help 里（图例只解释输出）。
     masked_columns: '实际被改写的键路径列表, 空数组表示开关开启但未命中，不代表响应无 PII',
     mask_warnings: '响应出现未登记的键时在此告警（该键未脱敏，可能含 PII）',
-    applied: '已发请求参数回显, session_id 按号码形态打码，不能据此反推完整输入',
+    applied: '已发请求参数回显, session_id 默认按号码形态打码（--no-mask 时为原值），打码时不能据此反推完整输入',
   }
 }
 
@@ -469,7 +501,8 @@ async function sessionGet(argv: string[]): Promise<number> {
     const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile })
     if (!credOutcome.ok) return fail(credOutcome.error)
     const r = await call(endpoint, body, { credentials: credOutcome.creds })
-    return sessionExit(r, GET_ENDPOINT, parsed.bools.has('--no-mask'), GET_ENDPOINT.appliedOf(body))
+    return sessionExit(r, GET_ENDPOINT, parsed.bools.has('--no-mask'),
+      GET_ENDPOINT.appliedOf(body, { noMask: parsed.bools.has('--no-mask') }))
   } catch (e) {
     if (e instanceof SessionArgError) return usageFail(sanitizeControlChars(e.message))
     return failSessionError(e)
@@ -502,10 +535,12 @@ const TEMPLATE_ENDPOINT: SessionEndpointSpec = {
     'sessionInfo.remarks': '会话备注自由文本，整值脱敏（--no-mask 时原样）',
     masked_columns: '实际被改写的键路径列表，嵌套路径形如 sessionInfo.remarks、行级形如 historyFieldValues[].fieldValue',
     mask_warnings: '响应出现未登记的键时在此告警（该键未脱敏）',
-    applied: '已发请求参数回显；session_id 按号码形态打码',
+    applied: '已发请求参数回显；session_id 默认按号码形态打码（--no-mask 时为原值）',
   }),
   mask: { remarks: 'full', fieldValue: 'full' }, nested: {}, knownKeys: TEMPLATE_KNOWN,
-  appliedOf: (body) => ({ session_id: maskPhoneLike(String(body.sessionId)) }),
+  appliedOf: (body, { noMask }) => ({
+    session_id: noMask ? String(body.sessionId) : maskPhoneLike(String(body.sessionId)),
+  }),
 }
 
 async function sessionTemplate(argv: string[]): Promise<number> {
@@ -537,7 +572,8 @@ async function sessionTemplate(argv: string[]): Promise<number> {
     const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile })
     if (!credOutcome.ok) return fail(credOutcome.error)
     const r = await call(endpoint, body, { credentials: credOutcome.creds })
-    return sessionExit(r, TEMPLATE_ENDPOINT, parsed.bools.has('--no-mask'), TEMPLATE_ENDPOINT.appliedOf(body))
+    return sessionExit(r, TEMPLATE_ENDPOINT, parsed.bools.has('--no-mask'),
+      TEMPLATE_ENDPOINT.appliedOf(body, { noMask: parsed.bools.has('--no-mask') }))
   } catch (e) {
     if (e instanceof SessionArgError) return usageFail(sanitizeControlChars(e.message))
     return failSessionError(e)
@@ -634,7 +670,8 @@ async function sessionZeroPositional(argv: string[], spec: CommandSpec, ep: Sess
     const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile })
     if (!credOutcome.ok) return fail(credOutcome.error)
     const r = await call(endpoint, body, { credentials: credOutcome.creds })
-    return sessionExit(r, ep, parsed.bools.has('--no-mask'), ep.appliedOf(body))
+    return sessionExit(r, ep, parsed.bools.has('--no-mask'),
+      ep.appliedOf(body, { noMask: parsed.bools.has('--no-mask') }))
   } catch (e) {
     if (e instanceof SessionArgError) return usageFail(sanitizeControlChars(e.message))
     return failSessionError(e)
@@ -685,6 +722,7 @@ async function sessionQueue(argv: string[]): Promise<number> {
   try {
     parsed = parseSessionArgv(argv, {
       flags: QUEUE_SPEC.flags, rejected: QUEUE_SPEC.rejected, positionals: 1, command: 'queue',
+      positionalsKind: 'group', // 租户组名允许内部空格（此前按 session-id 规则误拒）
     })
     if (parsed.bools.has('--help') || parsed.bools.has('-h')) {
       process.stdout.write('用法：qiyu session queue <组 id | 组名> [--profile <档>] [--db <路径>] [--backend <后端>] [--no-mask]\n'
@@ -731,9 +769,27 @@ async function sessionQueue(argv: string[]): Promise<number> {
   }
 }
 
+const SESSION_SUBS = ['get', 'messages', 'live', 'queue', 'categories', 'template', 'evaluation'] as const
+
 export async function sessionCommand(argv: string[]): Promise<number> {
   const [sub, ...rest] = argv
-  if (sub === undefined || sub === '--help' || sub === '-h') {
+  if (sub === '--help' || sub === '-h') {
+    // `--help` 不是「无视额外参数」的借口（与 ticket 族的 helpArgsError 同义）。
+    // 复用本族解析器而不是 helpArgsError：后者的报错会回显未知 token，与本族
+    // 错误零回显契约冲突（设计 v4 §3）。flag 取全族并集——组级帮助允许提任一叶级 flag。
+    const allFlags = [...new Map(SESSION_SPECS.flatMap((s) => s.flags)
+      .map((f) => [f.name, f])).values()]
+    try {
+      parseSessionArgv(rest, { flags: allFlags, positionals: 0, command: 'session' })
+    } catch (e) {
+      if (e instanceof SessionArgError) return usageFail(sanitizeControlChars(e.message))
+      throw e
+    }
+    process.stdout.write('用法：qiyu session <get|messages|live|queue|categories|template|evaluation> [参数]\n'
+      + '会话实时读命令族：全部只读，默认 PII 脱敏（--no-mask 关闭）。\n')
+    return EXIT.OK
+  }
+  if (sub === undefined) {
     process.stdout.write('用法：qiyu session <get|messages|live|queue|categories|template|evaluation> [参数]\n'
       + '会话实时读命令族：全部只读，默认 PII 脱敏（--no-mask 关闭）。\n')
     return EXIT.OK
@@ -757,5 +813,6 @@ export async function sessionCommand(argv: string[]): Promise<number> {
       + '评价设置（默认渠道 WEB，未带 flag 也显式发送）。只读；不打开本地库；--db/--backend 不适用。\n'
       + '取值原样透传（服务端不做枚举校验，未知渠道静默返回 WEB 配置）。\n')
   }
-  return usageFail(`未知子命令：${sub}。可用子命令：get、messages、live、queue、categories、template、evaluation`)
+  // 未知子命令零回显（设计 v4 §3：未知 token 一律不回显——粘贴进来的可能是会话 id/手机号）。
+  return usageFail(`未知子命令（不回显）。可用子命令：${SESSION_SUBS.join('、')}`)
 }

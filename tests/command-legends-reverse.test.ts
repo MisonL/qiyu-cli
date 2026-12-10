@@ -602,6 +602,18 @@ describe('covered() 判据自身的自检（最小反例，防判据空转/过�
       ['tasks[].gaps', 'tasks[].gaps[].reason', '_y'])).toBe(false)
   })
 
+  it('祖先已开始枚举、子容器整段没释义 → 红；子容器自己有粗释义 → 绿', () => {
+    // 新判据拦的形态（2026-12-10 评审）：gaps 已逐项解释 reason，新出现的 context
+    // 子树整段没提 —— 不能让 gaps 的粗说明兜底。
+    const enumerated = ['tasks[].gaps', 'tasks[].gaps[].reason']
+    expect(covered('tasks[].gaps[].context.secret', enumerated)).toBe(false)
+    // 补一条 context 自己的粗释义即合法（显式边界）。
+    expect(covered('tasks[].gaps[].context.secret',
+      [...enumerated, 'tasks[].gaps[].context'])).toBe(true)
+    // 反方向：父容器**自己**有释义时，兄弟键的枚举不连坐（skill where 的 entity.installed）。
+    expect(covered('entity.installed.version', ['entity.source', 'entity.installed'])).toBe(true)
+  })
+
   it('顶层叶子没有容器可兜底：必须有它自己的释义', () => {
     expect(covered('truncated', ['truncated'])).toBe(true)
     expect(covered('truncated', ['tasks[].truncated'])).toBe(false)

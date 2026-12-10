@@ -31,7 +31,29 @@ describe('分层约束（架构不变量）', () => {
   // 另一条更自然的「状态机剥离」不可取：正则字面量（如 `query/errors.ts` 里的
   // `(['"])`）会让朴素状态机误入「字符串」状态，反而把后续真实代码当注释吞掉。
   const stripCommentLines = (text: string): string =>
-    text.split('\n').filter((l) => !/^\s*(\/\/|\/\*|\*)/.test(l)).join('\n')
+    text.split('\n').filter((l) => !/^\s*(\/\/|\/\*|\*)/.test(l)).map(stripInlineComment).join('\n')
+  /**
+   * 截掉行内 `//` 注释（引号感知：'…' / "…" / `…` 里的 `//` 不算注释）。
+   * 没有这一步时，`import x from './y' // from '../store/client'` 的注释段会被
+   * import 正则当成真实依赖（2026-12-10 评审实测的假红形态）。
+   * 边界：正则字面量里的 `//`（如 /^https?:\/\//）不识别、可能被截断 —— 只会让
+   * 该行少扫，方向是**假绿**不是假红；import 与正则字面量同行的写法在本仓库不存在，
+   * 出现时按真实需求再加词法状态机。
+   */
+  function stripInlineComment(line: string): string {
+    let quote: string | undefined
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i]!
+      if (quote !== undefined) {
+        if (c === '\\') i++
+        else if (c === quote) quote = undefined
+        continue
+      }
+      if (c === "'" || c === '"' || c === '`') { quote = c; continue }
+      if (c === '/' && line[i + 1] === '/') return line.slice(0, i)
+    }
+    return line
+  }
 
   // ⚠️ 只扫静态 `from '…'` 会漏掉两类等价写法（架构审查 M-1）：动态
   // `await import('../sync/engine.js')`（仓库里已有这种惯用法：sandbox.ts:49、

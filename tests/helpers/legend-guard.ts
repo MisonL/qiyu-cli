@@ -70,21 +70,34 @@ export function covered(leaf: string, legendKeys: string[]): boolean {
     const ns = segments(k)
     return ns.length <= ls.length && ns.every((seg, i) => segMatches(seg, ls[i]!))
   }
-  const parent = ls.slice(0, -1)
-  // 父容器是否已被「开始枚举」：存在一条图例键恰好比 parent 深一段（即它在该容器下
-  // 直接解释了一个子字段）。**只比 parent 的段**（parent.every），不能比 key 的全部段
-  // ——否则「多出来的那一子段」永远对不上 parent，判据恒 false（本判据初版就踩过：
-  // 于是枚举规则成了死代码，`tasks[].gaps[].detail` 靠容器粗说明兜底蒙混过关）。
-  // 顶层（parent 为空）永远按「已枚举」处理 —— 顶层叶子没有更粗的容器可兜底。
-  const enumerated = parent.length === 0 || legendKeys.some((k) => {
+  // 「某容器已开始枚举」= 存在一条图例键恰好比它深一段（在该容器下直接解释了子字段）。
+  const enumeratedAt = (prefix: string[]): boolean => legendKeys.some((k) => {
     const ns = segments(k)
-    return ns.length === parent.length + 1 && parent.every((seg, i) => segMatches(ns[i]!, seg))
+    return ns.length === prefix.length + 1 && prefix.every((seg, i) => segMatches(ns[i]!, seg))
   })
-  if (enumerated) {
-    // 已开始枚举 → 叶子必须自己有释义（段前缀到达叶子这一层）
+  // 某容器**自己**有释义（粗说明或逐字段入口都算）—— 它对子树是显式的覆盖边界。
+  const hasOwnEntry = (segs: string[]): boolean => legendKeys.some((k) => {
+    const ns = segments(k)
+    return ns.length === segs.length && ns.every((seg, i) => segMatches(seg, segs[i]!))
+  })
+  const parent = ls.slice(0, -1)
+  if (parent.length === 0 || enumeratedAt(parent)) {
+    // 根或已开始枚举的父容器：叶子必须自己有释义（段前缀到达叶子这一层）。
     return legendKeys.some((k) => isPrefix(k) && segments(k).length >= ls.length)
   }
-  // 未枚举 → 容器粗说明即可
+  if (hasOwnEntry(parent)) {
+    // 父容器自己有释义（如 `entity.installed` 一段话解释整棵子树）→ 粗说明合法。
+    return legendKeys.some(isPrefix)
+  }
+  // 父容器自己没释义，但某个更上层容器已经开始枚举（如 `tasks[].gaps` 已逐项解释
+  // reason/range，而新出现的 `context` 子树整段没提）→ 这是**漏枚举**，不许用更上层的
+  // 粗说明兜底（2026-12-10 评审：`tasks[].gaps[].context.secret` 曾被判绿）。
+  // 只查到 parent 的**真祖先**为止；根不算（根永远是「有图例键」的形态）。
+  const ancestorEnumerated = Array.from(
+    { length: parent.length - 1 }, (_, i) => parent.slice(0, i + 1),
+  ).some(enumeratedAt)
+  if (ancestorEnumerated) return false
+  // 整条祖先链都没开始枚举 → 容器粗说明即可。
   return legendKeys.some(isPrefix)
 }
 

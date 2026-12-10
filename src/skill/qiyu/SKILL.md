@@ -131,7 +131,9 @@ qiyu sync status
 - **会话实时查询优先用会话读族命令（`qiyu session get` 等 7 条，只读、无 `--yes`），不要用
   `api call` 手拼 `export.session.one` 等接口**。默认 PII 脱敏：电话/姓名/邮箱/地址与自由文本类字段按值级
   规则打码，`meta.masked_columns` 列出实际被改写的路径——**打码值不是真实数据**，不要把
-  `138****8000` 这类形态当作原值转述；确需原值才加 `--no-mask`，且原值不得写进日志或
+  `138****8000` 这类形态当作原值转述；**例外：`session messages` 的 `msg` 消息正文默认
+  不脱敏**（该命令的存在意义），转述消息内容前先看 `meta.field_notes` 里对 `msg` 的说明；
+  确需原值才加 `--no-mask`，且原值不得写进日志或
   大范围传播。工单的 `connectionId` 可直接当作 `session-id` 传给 `qiyu session get`
   （该等价关系的直接证据仅 `export.session.one`）。除 `session queue` 按组名解析要读本地快照外，
   其余六条不打开本地库（`--db`/`--backend` 被叶级拒绝）。

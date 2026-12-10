@@ -147,6 +147,14 @@ describe('checkSkillDoc', () => {
     const r = checkSkillDoc(`\`qiyu db describe ${table}\``, ctx)
     expect(r.violations.filter((v) => v.rule === 'unknown_positional')).toEqual([])
   })
+  it('open 域位置参数（session-id/组名）放行任意具体值，闭集域照旧拦截', () => {
+    // 会话读族的位置参数是 `domain: 'open'`（服务端接受任意 id/组名），check 不做闭集比对。
+    // 变异「open 也被当闭集查（domains.open=[]）」→ 前两条变红；变异「所有域都跳过比对」
+    // → 第三条不再红。两个方向都要有人守。
+    expect(checkSkillDoc('`qiyu session get 13800008000`', ctx).violations).toEqual([])
+    expect(checkSkillDoc('`qiyu session queue 售后`', ctx).violations).toEqual([])
+    expect(checkSkillDoc('`qiyu db describe totally_bogus_table`', ctx).violations).toHaveLength(1)
+  })
   it('占位符不是字面位置参数：`qiyu db describe <表>` 不产生 unknown_positional', () => {
     // 变异「把占位符也当位置参数」→ 本用例红（`<表>` 会被判成不在 tables 闭集里）。
     const r = checkSkillDoc('`qiyu db describe <表>`', ctx)

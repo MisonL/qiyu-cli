@@ -13,8 +13,9 @@ import { __resetBuckets } from '../../src/core/http.js'
 import { seedStaffGroupsDb } from '../helpers/store-fixtures.js'
 
 // queue 的组名路径要建真库（开库正控），冷启动在重载机器上远超默认 5s；
-// 与 ticket-read.test.ts:22 同一处置（20s 预算，不是放宽判据）。
-vi.setConfig({ testTimeout: 20_000 })
+// 与 ticket-read.test.ts:22 同一处置（30s 预算，不是放宽判据——2026-12-10 实测
+// loadavg 90 时 20s 仍不够：首开 19–21s + 建库/收紧夹具的时间会超）。
+vi.setConfig({ testTimeout: 30_000 })
 
 // 零开库的行为主判据（v4 §4.5）：在**实际开库边界**（openSandbox）计数，
 // 而不是只数守卫入口（openGuardedSession）——顶层绕过守卫的路径也必须计入。
@@ -189,6 +190,17 @@ describe('session get：--no-mask', () => {
     expect(meta().masked).toBe(false)
     expect(meta().masked_columns).toEqual([])
     expect(meta().mask_warnings).toEqual([])
+    expect(meta().warnings).toEqual(['输出包含未脱敏的客户 PII；不要写入日志或对外报表'])
+    // --no-mask 语义一致：data 原样，applied 也原样（打码只在默认档生效）。
+    expect(meta().applied).toEqual({ session_id: '13800138000' })
+  })
+
+  it('notFound + --no-mask：data:null、masked:false 且 NO_MASK_WARNING 不丢', async () => {
+    stubJson({ code: 200 })
+    expect(await sessionCommand(['get', 'nobody-2', '--no-mask'])).toBe(0)
+    expect(data()).toBeNull()
+    expect(meta().not_found).toBe(true)
+    expect(meta().masked).toBe(false)
     expect(meta().warnings).toEqual(['输出包含未脱敏的客户 PII；不要写入日志或对外报表'])
   })
 })
@@ -694,5 +706,60 @@ describe('session 各叶级 --help（集成面）', () => {
     expect(await sessionCommand(['queue', '--help'])).toBe(0)
     expect(out).toContain('组名解析会打开本地库')
     expect(out).toContain('数字 id 不读本地库')
+  })
+})
+
+// 2026-12-10 评审（CodeRabbit）修复的回归面：每条对应一个能变红的注入点。
+describe('评审修复：校验分槽位、非常规载体、组级帮助', () => {
+  it('session-id 的 Unicode 空白（NBSP/U+3000/U+2028）一律拒发、零 fetch', async () => {
+    const spy = stubJson(getPayload())
+    for (const ws of [' ', '　', ' ', ' ', ' ']) {
+      expect(await sessionCommand(['get', '13800138000' + ws]), `NBSP=${ws}`).toBe(2)
+    }
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('专用电话/自由文本字段收到数值或对象载体 → 整值遮盖，绝不原样透出', async () => {
+    stubJson(getPayload({
+      userPhone: 13800138000,
+      customFiled: [{ id: 1, name: '字段名', value: 123456 }, { id: 2, name: '对象', value: { a: 1 } }],
+    }))
+    expect(await sessionCommand(['get', '13800138000'])).toBe(0)
+    const d = data() as Record<string, unknown>
+    expect(d.userPhone).toBe('<已脱敏>')
+    const cf = d.customFiled as Array<Record<string, unknown>>
+    expect(cf[0]!.value).toBe('<已脱敏>')
+    expect(cf[1]!.value).toBe('<已脱敏>')
+    const cols = meta().masked_columns as string[]
+    expect(cols).toContain('userPhone')
+    expect(cols).toContain('customFiled[].value')
+    expect(JSON.stringify(d).includes('123456')).toBe(false)
+  })
+
+  it('queue 组名允许内部空格；--db 路径允许空格（两条此前都按字符一刀切误拒）', async () => {
+    await seedGroupsDb(defaultStorePath(), [{ id: 778, name: '售后 一线' }])
+    const spy = stubJson(QUEUE_EMPTY_OK())
+    expect(await sessionCommand(['queue', '售后 一线'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ groupId: 778 })
+
+    __resetBuckets()
+    const db = join(home, 'team data', 'q.duckdb')
+    await seedStaffGroupsDb(db, [{ id: 779, name: '空间组' }])
+    const spy2 = stubJson(QUEUE_EMPTY_OK())
+    expect(await sessionCommand(['queue', '空间组', '--db', db])).toBe(0)
+    expect(bodyOf(spy2)).toEqual({ groupId: 779 })
+  })
+
+  it('未知子命令与组级帮助的额外参数：退出 2 且不回显 token', async () => {
+    out = ''; err = ''
+    expect(await sessionCommand(['customer-13800138000'])).toBe(2)
+    expect(out + err).not.toContain('customer-13800138000')
+    expect(out + err).toContain('可用子命令')
+
+    out = ''; err = ''
+    expect(await sessionCommand(['--help', '--zzz-sentinel'])).toBe(2)
+    expect(out + err).not.toContain('zzz-sentinel')
+    out = ''
+    expect(await sessionCommand(['--help'])).toBe(0) // 裸 --help 仍是帮助
   })
 })
