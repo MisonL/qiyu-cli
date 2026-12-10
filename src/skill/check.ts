@@ -273,7 +273,9 @@ function checkCommand(cmd: CommandRef, ctx: CheckContext, violations: Violation[
       })
       continue
     }
-    if (!ctx.domains[slot.domain].includes(value)) {
+    // `open` 域（会话读族，2026-12-10）：取值形态不保证闭集（号码形态会话 id/组名），
+    // 跳过闭集比对 —— 取值合法性由运行时解析器负责（session.ts 的 parseSessionArgv）。
+    if (slot.domain !== 'open' && !ctx.domains[slot.domain].includes(value)) {
       violations.push({
         line: cmd.line,
         rule: 'unknown_positional',

@@ -40,8 +40,11 @@ import { describeArgs } from '../output.js'
  *   · `callable-endpoint-ids` —— 只含 `callable: true`，`api call <id>` 用它。调不可调用的
  *     接口运行时必然 exit 2（实测 `api call crm.modifyOrder` → 「接口不可主动调用」），
  *     用全集会让这条**必然失败**的调用被判合法（假阴性，正是 check 要防的）。
+ *   · `open` —— **开放槽**（2026-12-10 会话读族）：会话 id / 组名形态不保证闭集
+ *     （电话渠道是号码形态，其他渠道未穷举），`skill check` 对 `open` 域**跳过闭集比对**，
+ *     取值形态由运行时解析器负责（session.ts 的 parseSessionArgv）。
  */
-export type Domain = 'tables' | 'report-tables' | 'task-ids' | 'endpoint-ids' | 'callable-endpoint-ids'
+export type Domain = 'tables' | 'report-tables' | 'task-ids' | 'endpoint-ids' | 'callable-endpoint-ids' | 'open'
 
 export interface FlagSpec {
   name: string

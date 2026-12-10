@@ -29,6 +29,7 @@ describe('skill 文档', () => {
         'task-ids': SYNC_TASKS.map((t) => t.id),
         'endpoint-ids': allEndpoints().map((e) => e.id),
         'callable-endpoint-ids': allEndpoints().filter((e) => e.callable).map((e) => e.id),
+        open: [],
       },
     })
     expect(r.violations).toEqual([])

@@ -859,6 +859,7 @@ function checkContext(): CheckContext {
         'task-ids': SYNC_TASKS.map((t) => t.id),
         'endpoint-ids': endpoints.map((e) => e.id),
         'callable-endpoint-ids': endpoints.filter((e) => e.callable).map((e) => e.id),
+        'open': [],
       },
     }
   }

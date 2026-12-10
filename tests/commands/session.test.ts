@@ -291,3 +291,68 @@ describe('session get：图例', () => {
     }
   })
 })
+
+/** messages 行夹具：键名取自 key-sets.md，值合成。 */
+const MSG_ROW = {
+  autoReply: 0, clickType: '', escrowAccount: '', evaluation: 0, from: 1,
+  id: 7201, isRichMedia: 0, mType: 1, matchKnowledgeId: 0, matchType: 0,
+  msg: '客户正文哨兵-CUSTOM-MARKER', sessionId: 13900139000, staffId: 6374289,
+  staffName: '客服甲', status: 1, time: 1765345725, userId: 987654, userName: '客户乙',
+}
+
+describe('session messages：请求体、行级脱敏与正文警告', () => {
+  it('默认 mTypes 显式发送；号码形态 sessionId 打码、userName 整值、msg 正文保留', async () => {
+    const spy = stubJson({ code: 200, data: [MSG_ROW] })
+    expect(await sessionCommand(['messages', '13900139000'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ sessionId: '13900139000', mTypes: '1,2,3,4,5,6,7,8' })
+    expect(meta().endpoint).toBe('export.session.one.message')
+    expect(meta().applied).toEqual({ session_id: '139****9000', mtypes: '1,2,3,4,5,6,7,8' })
+    const rows = data() as Array<Record<string, unknown>>
+    expect(rows[0]!.sessionId).toBe('139****9000')
+    expect(rows[0]!.userName).toBe('<已脱敏>')
+    expect(rows[0]!.msg).toBe('客户正文哨兵-CUSTOM-MARKER')
+    expect(rows[0]!.time).toBe(1765345725)
+    expect(meta().masked_columns).toContain('[].sessionId')
+    expect(meta().masked_columns).toContain('[].userName')
+    expect(meta().warnings).toEqual(['响应含会话正文（未脱敏），可能携带客户 PII'])
+  })
+
+  it('--mtypes 自定义值透传；空数组（A 型 notFound）→ data:null', async () => {
+    const spy = stubJson({ code: 200, data: [MSG_ROW] })
+    await sessionCommand(['messages', 'x1', '--mtypes', '1,2'])
+    expect(bodyOf(spy)).toEqual({ sessionId: 'x1', mTypes: '1,2' })
+
+    out = ''
+    stubJson({ code: 200, data: [] })
+    expect(await sessionCommand(['messages', 'x2'])).toBe(0)
+    expect(data()).toBeNull()
+    expect(meta().not_found).toBe(true)
+    expect(meta().warning).toBe('接口返回成功但无数据')
+  })
+
+  it('--mtypes 校验：全角逗号/尾逗号/四位项/超长/空串 → 退出 2 且错误不回显取值', async () => {
+    const spy = stubJson({ code: 200, data: [MSG_ROW] })
+    const bads = ['1，2', '1,', '1234', '1,' + '2,'.repeat(64), '', ' 1,2', '1,2 ']
+    for (const bad of bads) {
+      out = ''; err = ''
+      expect(await sessionCommand(['messages', 'x3', '--mtypes', bad])).toBe(2)
+      if (bad !== '') { // 空串无法被「包含」判定回显，只验退出码
+        expect(out.includes(bad)).toBe(false)
+        expect(err.includes(bad)).toBe(false)
+      }
+    }
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('--no-mask：正文与 PII 原样 + 恒警告 + NO_MASK_WARNING', async () => {
+    stubJson({ code: 200, data: [MSG_ROW] })
+    expect(await sessionCommand(['messages', 'x4', '--no-mask'])).toBe(0)
+    const rows = data() as Array<Record<string, unknown>>
+    expect(rows[0]!.sessionId).toBe(13900139000)
+    expect(rows[0]!.userName).toBe('客户乙')
+    expect(meta().masked).toBe(false)
+    expect(meta().masked_columns).toEqual([])
+    expect(meta().warnings).toContain('响应含会话正文（未脱敏），可能携带客户 PII')
+    expect(meta().warnings).toContain('输出包含未脱敏的客户 PII；不要写入日志或对外报表')
+  })
+})
