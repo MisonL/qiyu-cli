@@ -82,8 +82,16 @@ const QUEUE_SPEC: CommandSpec = {
   rejected: [],
 }
 
+const EVALUATION_SPEC: CommandSpec = {
+  path: ['session', 'evaluation'],
+  flags: [...GLOBAL_FLAGS, { name: '--profile', kind: 'value' }, { name: '--no-mask', kind: 'bool' },
+    { name: '--from-type', kind: 'value' }],
+  positionals: [],
+  rejected: ['--db', '--backend'],
+}
+
 export const SESSION_SPECS: CommandSpec[] = [
-  GET_SPEC, TEMPLATE_SPEC, MESSAGES_SPEC, LIVE_SPEC, CATEGORIES_SPEC, QUEUE_SPEC,
+  GET_SPEC, TEMPLATE_SPEC, MESSAGES_SPEC, LIVE_SPEC, CATEGORIES_SPEC, QUEUE_SPEC, EVALUATION_SPEC,
 ]
 
 
@@ -147,9 +155,6 @@ export function parseSessionArgv(
   const bools = new Set<string>()
   const positionals: string[] = []
   const valueFlags = new Set(spec.flags.filter((f) => f.kind !== 'bool').map((f) => f.name))
-  const nameOf = new Map(spec.flags.map((f) => [
-    f.name, f.name.replace(/^--?/, '').replace(/^./, (c) => c.toUpperCase()),
-  ]))
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!
     if (a.startsWith('-')) {
@@ -160,10 +165,10 @@ export function parseSessionArgv(
       }
       const f = known.get(a)!
       if (f.kind === 'bool') { bools.add(a); continue }
-      if (values.has(a)) throw new SessionArgError(`${nameOf.get(a)} 只能出现一次`)
+      if (values.has(a)) throw new SessionArgError(`${a} 只能出现一次`)
       const next = argv[i + 1]
       if (next === undefined || next.startsWith('-')) {
-        throw new SessionArgError(`${nameOf.get(a)} 缺少取值（取值不能以 - 开头）`)
+        throw new SessionArgError(`${a} 缺少取值（取值不能以 - 开头）`)
       }
       values.set(a, next)
       i++
@@ -182,11 +187,16 @@ export function parseSessionArgv(
   // 此处不得按「flag 已知」硬判——queue 合法接受 --db/--backend 做组名解析。
   // 校验错误一律不回显取值：仅预定义参数名/槽位名出现。
   for (const [k, v] of values) {
-    const flag = nameOf.get(k) ?? k
+    const flag = k // 报错点名字面 flag（与 query.ts/sync-run.ts 同形，Agent 可直接改命令行）
     if (v === '' || /[\u0000- \u007f-\u009f　]/.test(v)) {
       throw new SessionArgError(`${flag} 含空白或控制字符（不回显取值）`)
     }
     if (k === '--profile' && v.length > 128) throw new SessionArgError(`${flag} 过长`)
+    // --from-type 是开放取值（服务端不校验未知值），长度上限必须硬卡；
+    // 取值一律不回显（v4 §4.2 规则 1）。
+    if (k === '--from-type' && v.length > 32) {
+      throw new SessionArgError(`${flag} 长度不得超过 32（不回显取值）`)
+    }
   }
   for (const p of positionals) {
     if (p === '' || /[\u0000- \u007f-\u009f　]/.test(p)) {
@@ -567,8 +577,30 @@ const CATEGORIES_ENDPOINT: SessionEndpointSpec = {
   appliedOf: () => ({ type: 1 }),
 }
 
+/** evaluation 已知键集：顶层 5 键 + list 元素 5 键（取自 private 证据 07 的结构）。 */
+const EVAL_KNOWN = new Set([
+  'list', 'messageInvite', 'note', 'title', 'type',
+  'commentRequired', 'name', 'tagList', 'tagRequired', 'value',
+])
+const EVALUATION_ENDPOINT: SessionEndpointSpec = {
+  endpoint: 'evaluation.setting.get', flags: EVALUATION_SPEC.flags, positionals: 0,
+  container: 'object', fieldNotes: () => ({
+    list: '评价选项数组（每项含 name/value/commentRequired/tagRequired/tagList），租户配置、不脱敏',
+    title: '评价标题（租户配置文本，不脱敏）',
+    note: '评价说明文本（租户配置，不脱敏）',
+    messageInvite: '邀请评价话术文本（租户配置，不脱敏）',
+    type: '评价类型，数值（枚举语义未文档化，原样透传）',
+    masked_columns: '本端点无已裁决的 PII 字段，恒为空数组',
+    mask_warnings: '响应出现未登记的键时在此告警（该键未脱敏）',
+    applied: '已发请求参数回显，from_type 只表请求值（服务端不做枚举校验，未知渠道静默返回 WEB 配置）',
+  }),
+  mask: {}, nested: {}, knownKeys: EVAL_KNOWN,
+  appliedOf: (body) => ({ from_type: body.fromType }),
+}
+
 async function sessionZeroPositional(argv: string[], spec: CommandSpec, ep: SessionEndpointSpec,
-                                      body: Record<string, unknown>, usage: string): Promise<number> {
+                                      bodyOf: (values: Map<string, string>) => Record<string, unknown>,
+                                      usage: string): Promise<number> {
   let parsed: ReturnType<typeof parseSessionArgv>
   try {
     parsed = parseSessionArgv(argv, {
@@ -588,6 +620,7 @@ async function sessionZeroPositional(argv: string[], spec: CommandSpec, ep: Sess
   if (profileProblem !== undefined) return usageFail(profileProblem.message, profileProblem.hint)
   try {
     const endpoint = byId(ep.endpoint)
+    const body = bodyOf(parsed.values)
     const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile })
     if (!credOutcome.ok) return fail(credOutcome.error)
     const r = await call(endpoint, body, { credentials: credOutcome.creds })
@@ -692,13 +725,20 @@ export async function sessionCommand(argv: string[]): Promise<number> {
   if (sub === 'messages') return sessionMessages(rest)
   if (sub === 'template') return sessionTemplate(rest)
   if (sub === 'live') {
-    return sessionZeroPositional(rest, LIVE_SPEC, LIVE_ENDPOINT, { ...LIVE_BODY },
+    return sessionZeroPositional(rest, LIVE_SPEC, LIVE_ENDPOINT, () => ({ ...LIVE_BODY }),
       '用法：qiyu session live [--profile <档>] [--no-mask]\n实时会话总览快照（固定筛选：全部）；只读；不打开本地库。\n')
   }
   if (sub === 'queue') return sessionQueue(rest)
   if (sub === 'categories') {
-    return sessionZeroPositional(rest, CATEGORIES_SPEC, CATEGORIES_ENDPOINT, { type: 1 },
+    return sessionZeroPositional(rest, CATEGORIES_SPEC, CATEGORIES_ENDPOINT, () => ({ type: 1 }),
       '用法：qiyu session categories [--profile <档>] [--no-mask]\n咨询分类树（type 固定 1）；只读；不打开本地库。\n')
+  }
+  if (sub === 'evaluation') {
+    return sessionZeroPositional(rest, EVALUATION_SPEC, EVALUATION_ENDPOINT,
+      (values) => ({ fromType: values.get('--from-type') ?? 'WEB' }), // 缺参→14500：默认值也显式发
+      '用法：qiyu session evaluation [--from-type <渠道>] [--profile <档>] [--no-mask]\n'
+      + '评价设置（默认渠道 WEB，未带 flag 也显式发送）。只读；不打开本地库。\n'
+      + '取值原样透传（服务端不做枚举校验，未知渠道静默返回 WEB 配置）。\n')
   }
   return usageFail(`未知子命令：${sub}。可用子命令：get、messages、live、queue、categories、template、evaluation`)
 }

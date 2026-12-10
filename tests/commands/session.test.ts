@@ -12,6 +12,10 @@ import { sessionCommand, sessionGetFieldNotes } from '../../src/commands/session
 import { __resetBuckets } from '../../src/core/http.js'
 import { createDuckDbStore } from '../../src/store/duckdb.js'
 
+// queue 的组名路径要建真库（开库正控），冷启动在重载机器上远超默认 5s；
+// 与 ticket-read.test.ts:22 同一处置（20s 预算，不是放宽判据）。
+vi.setConfig({ testTimeout: 20_000 })
+
 // 零开库的行为主判据（v4 §4.5）：在**实际开库边界**（openSandbox）计数，
 // 而不是只数守卫入口（openGuardedSession）——顶层绕过守卫的路径也必须计入。
 const openCount = vi.hoisted(() => ({ n: 0 }))
@@ -597,5 +601,91 @@ describe('session queue：多义空形与容器', () => {
     await sessionCommand(['queue', '483642104'])
     expect(errorOf().kind).toBe('internal')
     expect(out.includes('not-an-array')).toBe(false)
+  })
+})
+
+/** evaluation 合成载荷（键集取自 private 证据 07 的结构，值全部合成）。 */
+const EVAL_PAYLOAD = (): unknown => ({
+  list: [{ name: '满意', value: 1, commentRequired: 0, tagRequired: 0, tagList: [] }],
+  messageInvite: '邀请评价话术占位', note: '评价说明占位', title: '满意度评价', type: 1,
+})
+
+describe('session evaluation：--from-type 与 A 型空载荷', () => {
+  it('未带 --from-type 仍显式发送 WEB；applied.from_type=WEB；零开库', async () => {
+    const spy = stubJson({ code: 200, data: EVAL_PAYLOAD() })
+    expect(await sessionCommand(['evaluation'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ fromType: 'WEB' }) // 缺参→14500，故默认值必须显式发
+    expect(meta().applied).toEqual({ from_type: 'WEB' })
+    expect(openCount.n).toBe(0)
+    expect((data() as Record<string, unknown>).list).toBeInstanceOf(Array)
+    expect(meta().masked_columns).toEqual([])
+    expect(meta().mask_warnings).toEqual([])
+  })
+
+  it('--from-type 原样透传：不改写大小写、不裁剪', async () => {
+    const spy = stubJson({ code: 200, data: EVAL_PAYLOAD() })
+    expect(await sessionCommand(['evaluation', '--from-type', 'mobile'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ fromType: 'mobile' })
+    expect(meta().applied).toEqual({ from_type: 'mobile' })
+  })
+
+  it('空白/控制字符/空串/超长 → 退出 2、零 fetch、不回显取值', async () => {
+    const spy = stubJson({ code: 200, data: EVAL_PAYLOAD() })
+    const long = '渠道哨兵'.repeat(9) // 36 字符 > 32
+    const bad = [' ', '\tWEB', String.fromCharCode(27) + 'WEB', '', '  ', long]
+    for (const v of bad) {
+      __resetBuckets()
+      out = ''; err = ''
+      expect(await sessionCommand(['evaluation', '--from-type', v])).toBe(2)
+      // 报错必须点名参数名（不是「未知子命令」那种蒙对）
+      expect(out.includes('--from-type') || err.includes('--from-type')).toBe(true)
+      expect(out.includes(long) || err.includes(long)).toBe(false)
+      expect(out.includes('WEB') || err.includes('WEB')).toBe(false)
+    }
+    expect(spy).not.toHaveBeenCalled()
+    expect(openCount.n).toBe(0)
+  })
+
+  it('data:{}（A 型 notFound）→ data:null + not_found + warning', async () => {
+    stubJson({ code: 200, data: {} })
+    expect(await sessionCommand(['evaluation'])).toBe(0)
+    expect(data()).toBeNull()
+    expect(meta().not_found).toBe(true)
+    expect(String(meta().warning)).toContain('无数据')
+  })
+
+  it('未登记键 → mask_warnings 恰一条（键名可回显，值不可）', async () => {
+    stubJson({ code: 200, data: { ...EVAL_PAYLOAD() as object, newContactField: '13800008000' } })
+    expect(await sessionCommand(['evaluation'])).toBe(0)
+    const w = meta().mask_warnings as string[]
+    expect(w.length).toBe(1)
+    expect(String(w[0])).toContain('newContactField')
+    expect(JSON.stringify(data()).includes('13800008000')).toBe(true) // 未登记键不脱敏，只告警
+  })
+
+  it('14500 → 固定文案、正文标记不出现、kind/code 钉住', async () => {
+    stubJson({ code: 14500, message: 'Internal Error, retry later' })
+    expect(await sessionCommand(['evaluation'])).toBe(1)
+    expect(errorOf().kind).toBe('internal')
+    expect(errorOf().code).toBe('14500')
+    expect(String(errorOf().message)).toContain('正文不回显')
+    expect(out.includes('retry later') || err.includes('retry later')).toBe(false)
+  })
+
+  it('多余位置参数 → 退出 2 且不回显取值', async () => {
+    const spy = stubJson({ code: 200, data: EVAL_PAYLOAD() })
+    out = ''; err = ''
+    expect(await sessionCommand(['evaluation', '会话哨兵-XYZ'])).toBe(2)
+    expect(out.includes('位置参数') || err.includes('位置参数')).toBe(true)
+    expect(out.includes('会话哨兵-XYZ') || err.includes('会话哨兵-XYZ')).toBe(false)
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('图例点破：服务端不做枚举校验、applied.from_type 只表请求值', async () => {
+    stubJson({ code: 200, data: EVAL_PAYLOAD() })
+    expect(await sessionCommand(['evaluation'])).toBe(0)
+    const notes = meta().field_notes as Record<string, string>
+    expect(JSON.stringify(notes)).toContain('不做枚举校验')
+    expect(JSON.stringify(notes)).toContain('只表请求值')
   })
 })
