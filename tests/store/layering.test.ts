@@ -107,6 +107,17 @@ describe('分层约束（架构不变量）', () => {
   // ⚠️ 第三条规则（Q 组 Q-中-2）：静态 import 扫描拦不住 commands 层的动态 import ——
   // 「auth/api 完全不加载 @duckdb/node-api」是 Global Constraints 红线，用源文本
   // 字面量扫描补上（覆盖 ~95% 风险；进程级断言成本高，不采用）。
+  it('commands/session.ts 不得直接 import store/ 或 sync/（开库只经 query/sandbox 守卫入口）', () => {
+    // 会话读族的分层承诺（v4 §4.5）：除 query 的只读沙箱外，命令层不碰存储驱动/同步引擎。
+    // queue 的组名解析走 nameCtx → resolveRef → openGuardedSession；直接 import store 会让
+    // 「零开库」判据（openSandbox 边界计数）出现绕过守卫的旁路。query/mask.ts 的纯函数
+    // （maskValue/maskPhoneLike）不属存储层，允许 —— 本规则只拦存储与同步两个目录。
+    const f = join(src, 'commands', 'session.ts')
+    for (const m of importSpecifiers(f)) {
+      expect(m, `${f} → ${m}`).not.toMatch(/(^|\/)store\/|\.\.\/store\/|(^|\/)sync\/|\.\.\/sync\//)
+    }
+  })
+
   it('auth/api 不得出现 @duckdb/node-api 字面量与 /store/ import（零加载红线的源文本防线）', () => {
     for (const f of ['auth.ts', 'api.ts'].map((n) => join(src, 'commands', n))) {
       const text = readFileSync(f, 'utf8')

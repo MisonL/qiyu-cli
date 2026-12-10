@@ -148,6 +148,12 @@ describe('skill 文档', () => {
         file: 'SKILL.md',
         pattern: /`qiyu ticket search`/,
       },
+      {
+        since: 11,
+        name: '会话读族：路由表指向 session 组，默认 PII 脱敏口径与工单→会话直达纪律',
+        file: 'SKILL.md',
+        pattern: /`qiyu session get <session-id>`/,
+      },
     ]
 
     it('标记条数 == 契约号 - 1（版本 1 为初版，无标记）', () => {

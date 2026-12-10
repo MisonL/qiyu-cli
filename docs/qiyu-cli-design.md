@@ -74,6 +74,12 @@
 >   语义校验、容器形态校验（原始数词层拒绝舍入陷阱）与短读说明；**只读、无 `--yes`**，
 >   限流出口不消费本地回退建议。设计详见
 >   `docs/superpowers/specs/2026-12-09-工单实时读命令族-design.md`。
+> · **会话领域的读命令（实时查询）** —— **已交付**（2026-12-10）：`qiyu session` 的 7 条只读子命令
+>   （get/messages/live/queue/categories/template/evaluation，逐一对应 7 条实时端点），
+>   默认 PII 脱敏（`--no-mask` 才拿原值）、错误文本零回显（未知 token 一律不回显）；
+>   **只读、无 `--yes`**；除 `session queue` 按组名解析要读本地快照外，其余六条不打开本地库
+>   （`--db`/`--backend` 被叶级拒绝）。`queue` 的非空行键集取证前如实告警。设计详见
+>   `docs/superpowers/specs/2026-12-10-会话实时读命令族-design.md`。
 > **数据两条通道仍然成立**（语义命令只是包装）：工单的**数据**都能拿到 —— 远程走
 > `api call <接口 id>`（如 `v2/ticket/search`），落库后走 `query --table` / `query --sql`
 > （`tickets` / `ticket_logs` 等都在 `TABLES` 里、都有对应同步任务）。

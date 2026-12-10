@@ -13,6 +13,7 @@ import { skillCommand } from '../../src/commands/skill.js'
 import { kbCommand } from '../../src/commands/kb.js'
 import { resolveCommand } from '../../src/commands/resolve.js'
 import { ticketCommand } from '../../src/commands/ticket.js'
+import { sessionCommand } from '../../src/commands/session.js'
 import { TICKET_READ_SPECS } from '../../src/commands/ticket-read.js'
 import { SKILL_SPECS } from '../../src/commands/skill-specs.js'
 import { DB_PATH_HELP } from '../../src/commands/store-flags.js'
@@ -70,10 +71,14 @@ describe('COMMAND_TREE', () => {
     // 24 → 34：2026-12-01 工单写族（G2b）—— 10 条 ticket 写端点。
     // 34 → 35：2026-12-04 月报取数 —— `sync coverage`（本地覆盖自检）。
     // 35 → 41：2026-12-10 工单实时读族 —— search/get/logs/list/filters/count。
+    // 41 → 48：2026-12-10 会话实时读族 —— get/messages/live/queue/categories/template/evaluation。
     expect(paths).toEqual([
       'api call', 'api list', 'api schema', 'auth login', 'auth whoami', 'db describe', 'db tables',
       'kb categories', 'kb detail', 'kb search',
-      'query', 'resolve', 'skill check', 'skill install', 'skill where', 'stats fields',
+      'query', 'resolve',
+      'session categories', 'session evaluation', 'session get', 'session live', 'session messages',
+      'session queue', 'session template',
+      'skill check', 'skill install', 'skill where', 'stats fields',
       'store init', 'store status',
       'sync coverage', 'sync install', 'sync run', 'sync status', 'sync tasks', 'sync uninstall', 'sync verify',
       'ticket apply', 'ticket batch-modify', 'ticket count', 'ticket create', 'ticket filters',
@@ -81,17 +86,30 @@ describe('COMMAND_TREE', () => {
       'ticket modify', 'ticket reminder', 'ticket reopen', 'ticket reply', 'ticket search', 'ticket transfer',
     ])
   })
-  it('每条 spec 都带 --help/-h，且 rejected 为空（G1 起 --pretty 已实现、机制保留）', () => {
+  it('每条 spec 都带 --help/-h 与 --pretty；rejected 只允许登记过的存储层 flag 且不与 flags 重叠', () => {
+    // 2026-12-10 会话实时读族首次真的用上 rejected：六条命令叶级拒绝 --db/--backend
+    // （queue 例外——组名解析要开库）。原先「rejected 必须为空」的断言改成两条更强的
+    // 判据：①只能拒**登记过**的存储层 flag，②同一个 flag 不能既在 flags 又在 rejected
+    // （同时声明接受与拒绝 = 两个互相矛盾的事实源）。
+    const STORE_FLAG_NAMES = ['--db', '--backend']
     for (const s of COMMAND_TREE) {
       const names = s.flags.map((f) => f.name)
       expect(names, s.path.join(' ')).toContain('--help')
       expect(names, s.path.join(' ')).toContain('-h')
       // G1（2026-10-24）：--pretty 已实现为缩进输出，REJECTED_FLAGS 清空。
-      // 断言每条 spec 的 rejected 数组存在且为空 —— 若将来又出现「已知但拒绝」的
-      // flag，这里要改成受影响的子集，而不是恢复全量拒绝。
-      expect(s.rejected, s.path.join(' ')).toEqual([])
       expect(names, s.path.join(' ')).toContain('--pretty')
+      for (const r of s.rejected ?? []) {
+        expect(STORE_FLAG_NAMES, `${s.path.join(' ')} 拒绝了未登记的 flag ${r}`).toContain(r)
+        expect(names, `${s.path.join(' ')} 的 ${r} 同时在 flags 与 rejected`).not.toContain(r)
+      }
     }
+    // 精确面：恰好是会话读族那六条拒绝这两个 flag；queue 不拒（它要用）。
+    const rejecters = COMMAND_TREE.filter((s) => (s.rejected ?? []).length > 0)
+      .map((s) => s.path.join(' ')).sort()
+    expect(rejecters).toEqual([
+      'session categories', 'session evaluation', 'session get', 'session live',
+      'session messages', 'session template',
+    ])
   })
   it('api call 接受 --body/--yes/--no-validate/--strict，api list 只接受 --all', () => {
     const call = COMMAND_TREE.find((s) => s.path.join(' ') === 'api call')!
@@ -117,7 +135,7 @@ describe('COMMAND_TREE', () => {
   it('每个 flag 都在对应命令模块源码里以字面量出现', () => {
     const fileOf: Record<string, string> = {
       auth: 'auth.ts', api: 'api.ts', store: 'store.ts', sync: 'sync.ts', db: 'db.ts', query: 'query.ts', stats: 'stats.ts',
-      kb: 'kb.ts', resolve: 'resolve.ts', ticket: 'ticket.ts',
+      kb: 'kb.ts', resolve: 'resolve.ts', ticket: 'ticket.ts', session: 'session.ts',
       // skill 三条的 flag 声明在 `skill-specs.ts`（叶子模块，避开 skill.ts ↔ tree.ts 循环 import）。
       skill: 'skill-specs.ts',
     }
@@ -207,13 +225,17 @@ describe('COMMAND_TREE', () => {
     const HANDLERS: Record<string, (argv: string[]) => Promise<number>> = {
       auth: authCommand, api: apiCommand, store: storeCommand, sync: syncCommand,
       db: dbCommand, query: queryCommand, stats: statsCommand, skill: skillCommand,
-      kb: kbCommand, resolve: resolveCommand, ticket: ticketCommand,
+      kb: kbCommand, resolve: resolveCommand, ticket: ticketCommand, session: sessionCommand,
     }
     const POSITIONAL: Record<string, string[]> = {
       'api call': ['ticket.search'],
       'api schema': ['ticket.search'],
       'db describe': ['sessions'],
       'stats fields': ['daily_overview'],
+      'session get': ['13800008000'],
+      'session messages': ['13800008000'],
+      'session template': ['13800008000'],
+      'session queue': ['483642104'],
     }
     // skill 三条会碰 home 下的 agent 目录探测（`agentSkillDirs(homedir())`），所以把它们
     // 指到临时 HOME（`os.homedir()` 在 POSIX 上读 HOME）；所有探针都止步于「未知参数」，
@@ -232,8 +254,16 @@ describe('COMMAND_TREE', () => {
       out = ''; err = ''
       const baseCode = await handler([...head, SENTINEL])
       const baseMsg = messageOf()
-      expect(unknownSegment(baseMsg), `${key}：未知参数检测不可达（message=${baseMsg}）`).toContain(SENTINEL)
-      expect(baseCode, `${key} 的基线探针`).toBe(2)
+      if (s.path[0] === 'session') {
+        // 会话实时读族的契约是**错误零回显**（v4 §4.2）：未知 token/多余位置参数
+        // 一律不点名取值。所以这里不断言哨兵出现在 message 里，反而断言它**不出现**
+        // —— 检测可达性仍由退出码 2 保证（解析期抛错，早于凭证与网络）。
+        expect(baseCode, `${key} 的基线探针`).toBe(2)
+        expect(out + err, `${key} 违反零回显契约（哨兵出现在输出里）`).not.toContain(SENTINEL)
+      } else {
+        expect(unknownSegment(baseMsg), `${key}：未知参数检测不可达（message=${baseMsg}）`).toContain(SENTINEL)
+        expect(baseCode, `${key} 的基线探针`).toBe(2)
+      }
 
       // ② 排除探针：每个非全局 flag 单独一次
       for (const flag of s.flags.map((f) => f.name).filter((n) => !GLOBAL_FLAG_NAMES.includes(n))) {
@@ -282,6 +312,7 @@ describe('COMMAND_TREE', () => {
   it('spec 的 first 标记与解析器行为完全一致（漏标/误标都红）', async () => {
     const HANDLERS: Record<string, (argv: string[]) => Promise<number>> = {
       api: apiCommand, sync: syncCommand, db: dbCommand, stats: statsCommand,
+      session: sessionCommand,
     }
     // 每条**带位置参数**的 spec → 该槽位的第一个合法取值（探针用）。
     const SAMPLE: Record<string, string> = {
@@ -292,6 +323,11 @@ describe('COMMAND_TREE', () => {
       'sync verify': 'dim.staff',
       'db describe': 'sessions',
       'stats fields': 'daily_overview',
+      // 会话读族四条带位置参数：get/messages/template 是 session-id，queue 是组 id。
+      'session get': '13800008000',
+      'session messages': '13800008000',
+      'session template': '13800008000',
+      'session queue': '483642104',
     }
     const withPositionals = COMMAND_TREE.filter((s) => s.positionals.length > 0)
     // 守卫：SAMPLE 必须覆盖每一条带位置参数的 spec（新增带位置参数的命令却忘了给探针值时，

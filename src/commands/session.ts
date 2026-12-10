@@ -739,18 +739,18 @@ export async function sessionCommand(argv: string[]): Promise<number> {
   if (sub === 'template') return sessionTemplate(rest)
   if (sub === 'live') {
     return sessionZeroPositional(rest, LIVE_SPEC, LIVE_ENDPOINT, () => ({ ...LIVE_BODY }),
-      '用法：qiyu session live [--profile <档>] [--no-mask]\n实时会话总览快照（固定筛选：全部）；只读；不打开本地库。\n')
+      '用法：qiyu session live [--profile <档>] [--no-mask]\n实时会话总览快照（固定筛选：全部）；只读；不打开本地库；--db/--backend 不适用。\n')
   }
   if (sub === 'queue') return sessionQueue(rest)
   if (sub === 'categories') {
     return sessionZeroPositional(rest, CATEGORIES_SPEC, CATEGORIES_ENDPOINT, () => ({ type: 1 }),
-      '用法：qiyu session categories [--profile <档>] [--no-mask]\n咨询分类树（type 固定 1）；只读；不打开本地库。\n')
+      '用法：qiyu session categories [--profile <档>] [--no-mask]\n咨询分类树（type 固定 1）；只读；不打开本地库；--db/--backend 不适用。\n')
   }
   if (sub === 'evaluation') {
     return sessionZeroPositional(rest, EVALUATION_SPEC, EVALUATION_ENDPOINT,
       (values) => ({ fromType: values.get('--from-type') ?? 'WEB' }), // 缺参→14500：默认值也显式发
       '用法：qiyu session evaluation [--from-type <渠道>] [--profile <档>] [--no-mask]\n'
-      + '评价设置（默认渠道 WEB，未带 flag 也显式发送）。只读；不打开本地库。\n'
+      + '评价设置（默认渠道 WEB，未带 flag 也显式发送）。只读；不打开本地库；--db/--backend 不适用。\n'
       + '取值原样透传（服务端不做枚举校验，未知渠道静默返回 WEB 配置）。\n')
   }
   return usageFail(`未知子命令：${sub}。可用子命令：get、messages、live、queue、categories、template、evaluation`)

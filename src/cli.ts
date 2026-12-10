@@ -21,6 +21,7 @@ import { skillCommand } from './commands/skill.js'
 import { kbCommand } from './commands/kb.js'
 import { resolveCommand } from './commands/resolve.js'
 import { ticketCommand } from './commands/ticket.js'
+import { sessionCommand } from './commands/session.js'
 // `COMMAND_TREE` 的**权威位置**是 `commands/tree.ts`（worktree 裁定，见那里顶部注释）：
 // 它只 import 各命令模块、不含入口逻辑，将来 `src/skill/check.ts` 从**那里**消费。
 // 本文件 re-export 只是兼容入口（计划原文写的是 `cli.ts` 汇总），免得调用方改路径。
@@ -69,6 +70,8 @@ const COMMANDS: Record<string, (argv: string[]) => Promise<number>> = {
   // 工单命令族：写族 10 条（2026-12-01，G2b；每条 --yes 门禁 + preview）与读族 6 条
   // （2026-12-10；实时只读、无 --yes）。组级声明与单点分派在 `commands/ticket.ts`。
   ticket: ticketCommand,
+  // 会话实时读族（2026-12-10，7 条）：只读、默认 PII 脱敏，无 --yes（没有可写的东西）。
+  session: sessionCommand,
   // skill 是 F 子项目对用户的正式门面（install/check/where 三子命令）。
   // `commands/skill.ts` 是全仓唯一允许 import `skill/` 的 commands 文件（分层豁免）。
   skill: skillCommand,
@@ -135,6 +138,9 @@ const USAGE = `用法：qiyu <子命令> [参数]
   ticket <子命令> [参数]   工单命令两族：读族 6 条（search/get/logs/list/filters/count，实时只读、
                            无 --yes）；写族 10 条（create/reply/finish/reopen/transfer/apply/
                            modify/reminder/followers/batch-modify；不可逆，--yes 门禁 + preview）
+  session <子命令> [参数]  会话实时读族 7 条（get/messages/live/queue/categories/template/evaluation）：
+                           全部只读、无 --yes，默认 PII 脱敏（--no-mask 关闭）；除 queue 按组名
+                           解析要开本地库外，六条都不打开本地库（--db/--backend 被叶级拒绝）
   skill install [--dir <path>] [--link <agent>]... [--no-link] [--force] [--dry-run]
                            安装 skill 正文并链接到已存在的 agent 目录
   skill check [--installed [--dir <path>] | --compare [--dir <path>]]

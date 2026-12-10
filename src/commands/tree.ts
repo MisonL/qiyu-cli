@@ -26,6 +26,7 @@ import { KB_SPECS } from './kb.js'
 import { RESOLVE_SPECS } from './resolve.js'
 import { TICKET_SPECS } from './ticket.js'
 import { TICKET_READ_SPECS } from './ticket-read.js'
+import { SESSION_SPECS } from './session.js'
 import type { CommandSpec } from './spec-types.js'
 
 export const COMMAND_TREE: CommandSpec[] = [
@@ -36,4 +37,6 @@ export const COMMAND_TREE: CommandSpec[] = [
   // 工单两族（2026-12-01 写族 / 2026-12-10 实时读族）。两族分文件声明、同属 `ticket` 命令组，
   // 组级分派与合并声明在 `ticket.ts`（`ticket-read.ts` 不 import 它，无环）。
   ...TICKET_SPECS, ...TICKET_READ_SPECS,
+  // 会话实时读族（2026-12-10，7 条）：全部只读、默认 PII 脱敏；除 `queue` 的组名解析外零开库。
+  ...SESSION_SPECS,
 ]

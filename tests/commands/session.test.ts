@@ -253,8 +253,7 @@ describe('session get：错误零回显', () => {
   })
 })
 
-describe('session get：参数校验（用法错误零取值回显）', () => {
-  it('缺位置参数 → 退出 2、零 fetch（--help 先于缺参）', async () => {
+describe('session get：参数校验（用法错误零取值回显）', () => {  it('缺位置参数 → 退出 2、零 fetch（--help 先于缺参）', async () => {
     const spy = stubJson(getPayload())
     expect(await sessionCommand(['get'])).toBe(2)
     expect(spy).not.toHaveBeenCalled()
@@ -674,5 +673,26 @@ describe('session evaluation：--from-type 与 A 型空载荷', () => {
     const notes = meta().field_notes as Record<string, string>
     expect(JSON.stringify(notes)).toContain('不做枚举校验')
     expect(JSON.stringify(notes)).toContain('只表请求值')
+  })
+})
+
+describe('session 各叶级 --help（集成面）', () => {
+  it('六条零开库命令的 --help 都点破 --db/--backend 不适用；退出 0 且零 fetch', async () => {
+    const spy = stubJson({ code: 200, data: {} })
+    for (const cmd of ['get', 'messages', 'template', 'live', 'categories', 'evaluation']) {
+      out = ''
+      expect(await sessionCommand([cmd, '--help']), cmd).toBe(0)
+      expect(out, cmd).toContain('qiyu session')
+      expect(out, `${cmd} 的帮助必须点破 --db/--backend 被叶级拒绝`).toContain('--db/--backend 不适用')
+    }
+    expect(spy).not.toHaveBeenCalled()
+    expect(openCount.n).toBe(0)
+  })
+
+  it('queue 的 --help 点破组名解析要开库、数字 id 路径零开库', async () => {
+    out = ''
+    expect(await sessionCommand(['queue', '--help'])).toBe(0)
+    expect(out).toContain('组名解析会打开本地库')
+    expect(out).toContain('数字 id 不读本地库')
   })
 })

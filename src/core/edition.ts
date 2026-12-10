@@ -54,8 +54,13 @@
  *     凭证上下文」纪律（`--profile` / `QIYU_PROFILE` / 环境凭证在写与复核之间必须一致）。
  *     **必须递增**：旧 CLI 没有 `ticket search/get/logs/list/filters/count`，新正文会把
  *     Agent 引向不存在的入口。
+ *   · 11 —— 2026-12-10：会话实时读族交付。`SKILL.md` 路由表新增 session 组（7 条实时
+ *     只读）、「工单 → 会话」直达纪律（ticket 的 connectionId 可当 session-id）与默认
+ *     PII 脱敏口径（`--no-mask` 才拿原值）。**必须递增**：旧 CLI 没有 `session` 组，
+ *     新正文会把 Agent 引向不存在的入口，且旧版本不知道「响应里 PII 默认已打码」——
+ *     Agent 会把 `138****8000` 当成真实号码转述给用户。
  */
-export const SKILL_CONTRACT_VERSION = 10
+export const SKILL_CONTRACT_VERSION = 11
 
 /** 包版本占位值；构建期被 copy-assets.mjs 替换为 package.json 的 version。 */
 export const PACKAGE_VERSION = '0.0.0-dev'

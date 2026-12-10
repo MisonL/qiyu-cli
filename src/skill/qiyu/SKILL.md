@@ -91,6 +91,7 @@ qiyu sync status
 | 只有人名/组名，要拿 id 去查或指派 | 本地同步库（名称解析，零外呼） | `qiyu resolve --name <名字>` |
 | 工单检索/详情/操作日志/保存视图（列表、筛选器、计数，实时） | 实时 API（ticket 读命令，只读、无 `--yes`） | `qiyu ticket search`（另有 get/logs/list/filters/count，见 `qiyu ticket search --help`） |
 | 工单的建/回/关/重开/转交/认领/改字段/催单/关注（10 条语义命令） | 实时 API（ticket 写命令，--yes 门禁 + preview） | `qiyu ticket create`（另有 reply/finish/reopen/transfer/apply/modify/reminder/followers/batch-modify，见 `qiyu ticket create --help`） |
+| 会话详情/消息记录/排队人数/咨询分类/评价设置模板（实时） | 实时 API（session 读命令，只读、默认 PII 脱敏） | `qiyu session get <session-id>`（另有 messages/live/queue/categories/template/evaluation，见 `qiyu session get --help`） |
 | 其他写操作（未包成语义命令的接口） | 实时 API（有确认闸门） | `qiyu api call <接口id> --body <JSON>` |
 | 本地库里没有要的表 | 先补同步，或走实时 API | `qiyu db tables` 确认 → `qiyu sync run` 或 `qiyu api call <接口id>` |
 
@@ -127,6 +128,13 @@ qiyu sync status
   用环境凭证（`QIYU_APP_KEY`/`QIYU_APP_SECRET`）的，复核时保持环境变量不变。读族
   search/get/logs 的 `--profile` **仅凭证选档**（不读写本地库），与写命令的选档语义对齐——
   换了档等于换了租户，会查不到刚写的工单或查到别人的。
+- **会话实时查询优先用会话读族命令（`qiyu session get` 等 7 条，只读、无 `--yes`），不要用
+  `api call` 手拼 `export.session.one` 等接口**。默认 PII 脱敏：电话/姓名/邮箱/地址与自由文本类字段按值级
+  规则打码，`meta.masked_columns` 列出实际被改写的路径——**打码值不是真实数据**，不要把
+  `138****8000` 这类形态当作原值转述；确需原值才加 `--no-mask`，且原值不得写进日志或
+  大范围传播。工单的 `connectionId` 可直接当作 `session-id` 传给 `qiyu session get`
+  （该等价关系的直接证据仅 `export.session.one`）。除 `session queue` 按组名解析要读本地快照外，
+  其余六条不打开本地库（`--db`/`--backend` 被叶级拒绝）。
 
 ## 输出与退出码
 

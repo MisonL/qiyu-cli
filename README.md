@@ -425,6 +425,24 @@ qiyu ticket batch-modify --ticket-id <id> --staff S --custom-fields JSON
 工单写命令不可逆：全部需要 --yes 确认（未给时返回 needs_confirmation + preview，不发请求）；
 工单读命令（search/get/logs/list/filters/count）实时只读、无 --yes；
 名字参数（--staff/--assignee/--group/--follower）走本地库解析，歧义拒绝发送。
+qiyu session get <session-id> [--profile <档>] [--no-mask]
+                                     会话详情（实时；默认 PII 脱敏、--no-mask 拿原值；
+                                     工单的 connectionId 可直接当作 session-id 传入）
+qiyu session messages <session-id> [--mtypes <csv>] [--profile <档>] [--no-mask]
+                                     会话消息记录（mTypes 逗号串，缺省 1..8；msg 正文默认不脱敏）
+qiyu session live [--profile <档>] [--no-mask]
+                                     实时会话总览（固定筛选：全部；响应 -1 = 无数据）
+qiyu session queue <组 id 或组名> [--db <路径>] [--backend <后端>] [--profile <档>] [--no-mask]
+                                     组排队情况（组名走本地快照解析；数字 id 零开库；
+                                     空数组 = 无人在线，非空行键集未取证）
+qiyu session categories [--profile <档>] [--no-mask]
+                                     咨询分类树（实时；children 叶子是 null 不是空数组）
+qiyu session template <session-id> [--profile <档>] [--no-mask]
+                                     会话自定义字段模板与历史值（实时）
+qiyu session evaluation [--from-type <渠道>] [--profile <档>] [--no-mask]
+                                     评价设置（默认渠道 WEB，未带 flag 也显式发送）
+会话读命令全部只读、无 --yes，默认 PII 脱敏（--no-mask 才拿原值）；
+除 session queue 按组名解析读本地快照外，其余六条不打开本地库（--db/--backend 被叶级拒绝）。
 qiyu skill install [--dir <path>] [--link <agent>]... [--no-link] [--force] [--dry-run]
                                      安装 skill 正文并链接进各 Agent 的 skills 目录
 qiyu skill check [--installed [--dir <path>] | --compare [--dir <path>]]

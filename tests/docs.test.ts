@@ -731,6 +731,14 @@ describe('PR5 文档一致性回写 —— 陈旧声明与承诺收窄（2026-10
       .toMatch(/search\/get\/logs\/list\/filters\/count/)
     expect(block, '状态注必须写明读族只读、无 --yes').toMatch(/只读、无 `--yes`/)
     expect(block, '读族已交付后不得再写「读命令未交付」').not.toMatch(/读命令[^\n]*\*\*未交付\*\*/)
+    // 2026-12-10：会话实时读族交付 —— 正锚点名七条子命令与默认脱敏口径；
+    // 反向钉：会话读族已交付后，状态注不得再出现「会话读命令未交付」这类旧口径。
+    expect(block, '状态注必须点名会话读族七条子命令（2026-12-10 回写）')
+      .toMatch(/get\/messages\/live\/queue\/categories\/template\/evaluation/)
+    expect(block, '状态注必须写明默认 PII 脱敏口径').toMatch(/默认 PII\s*脱敏/)
+    expect(block, '状态注必须写明除 queue 外零开库的边界').toMatch(/其余六条不打开本地库/)
+    expect(block, '会话读族已交付后不得再写「会话读命令未交付」')
+      .not.toMatch(/会话领域的读命令[^\n]*\*\*未交付\*\*/)
     expect(block, '状态注必须点名知识库领域').toMatch(/知识库领域的语义化命令（只读）/)
     expect(block, '状态注必须点名已交付的 kb 三条').toMatch(/`kb search` \/ `kb detail` \/[\s\S]{0,40}`kb categories`/)
     expect(block, '状态注必须写明 group_id 聚合等没有做成独立命令').toMatch(/\*\*没有\*\*做成独立命令/)
