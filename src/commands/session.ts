@@ -429,7 +429,8 @@ export function sessionGetFieldNotes(): Record<string, string> {
     customerSensitiveWords: '客户命中敏感词列表，逐项整值脱敏',
     status: '会话状态码（枚举语义未文档化，原样透传）',
     staffName: '接待员工姓名（员工名不是客户 PII，不脱敏）',
-    connectionId: '工单 connectionId 可作 sessionId 查询（有直接证据的仅 export.session.one）',
+    // ⚠️ connectionId 不是本响应的字段（97 键样本里没有它），所以它不进 field_notes ——
+    // 「工单 connectionId 可作 session-id 查询」是**入参**事实，写在 --help 里（图例只解释输出）。
     masked_columns: '实际被改写的键路径列表, 空数组表示开关开启但未命中，不代表响应无 PII',
     mask_warnings: '响应出现未登记的键时在此告警（该键未脱敏，可能含 PII）',
     applied: '已发请求参数回显, session_id 按号码形态打码，不能据此反推完整输入',
@@ -444,7 +445,9 @@ async function sessionGet(argv: string[]): Promise<number> {
     })
     if (parsed.bools.has('--help') || parsed.bools.has('-h')) {
       process.stdout.write('用法：qiyu session get <session-id> [--profile <档>] [--no-mask]\n'
-        + '只读；不打开本地库；--db/--backend 不适用。\n')
+        + '只读；不打开本地库；--db/--backend 不适用。\n'
+        + '工单里的 connectionId 可直接当作 session-id 传入（本命令按 sessionId 发请求；'
+        + '该等价关系有直接证据的仅 export.session.one）。\n')
       return EXIT.OK
     }
     if (parsed.positionals.length < 1) {
@@ -483,14 +486,21 @@ const TEMPLATE_KNOWN = new Set([
 const TEMPLATE_ENDPOINT: SessionEndpointSpec = {
   endpoint: 'online.session.customfield.template', flags: TEMPLATE_SPEC.flags, positionals: 1,
   container: 'object', fieldNotes: () => ({
-    templates: '模板列表（是数组不是对象）；assignFields 是字段分配配置',
+    // 释义的键**必须是输出里真实存在的路径**（图例三向守卫 shape 向，v4 §4.6）：
+    // 裸写 remarks/category/fieldValue 时，Agent 按键找 `data.remarks` 会找不到 ——
+    // 真实路径是 sessionInfo.* 与 historyFieldValues[].fieldValue。
+    templates: '模板列表（是数组不是对象）；每项 id/name/isDefault/assignFields 是租户配置，原样',
     selectedTemplateId: '当前选中的模板 id，原样',
-    historyFieldValues: '历史字段值列表；fieldValue 为自由文本，已整值脱敏',
-    sessionInfo: '会话侧信息；remarks 为自由文本整值脱敏，category 可为 null（实测形态）',
-    remarks: '备注自由文本，整值脱敏',
-    category: '会话分类名，可为 null，原样',
-    fieldValue: '历史字段值自由文本，整值脱敏',
-    masked_columns: '实际被改写的键路径列表，嵌套路径形如 sessionInfo.remarks',
+    historyFieldValues: '历史字段值列表（每项键逐个释义，见 historyFieldValues[].*）',
+    'historyFieldValues[].fieldId': '字段 id，数值，原样',
+    'historyFieldValues[].fieldName': '字段名（租户配置文本），原样',
+    'historyFieldValues[].assignType': '分配方式码（枚举语义未文档化），原样透传',
+    'historyFieldValues[].fieldValue': '历史字段值自由文本，整值脱敏（--no-mask 时原样）',
+    sessionInfo: '会话侧信息容器（resolvedStatus/category/remarks）',
+    'sessionInfo.resolvedStatus': '客户解决状态码（枚举语义未文档化），原样透传',
+    'sessionInfo.category': '会话分类名，可为 null（实测形态），原样',
+    'sessionInfo.remarks': '会话备注自由文本，整值脱敏（--no-mask 时原样）',
+    masked_columns: '实际被改写的键路径列表，嵌套路径形如 sessionInfo.remarks、行级形如 historyFieldValues[].fieldValue',
     mask_warnings: '响应出现未登记的键时在此告警（该键未脱敏）',
     applied: '已发请求参数回显；session_id 按号码形态打码',
   }),
@@ -652,7 +662,10 @@ const QUEUE_KNOWN = new Set<string>([])
 const QUEUE_ENDPOINT: SessionEndpointSpec = {
   endpoint: 'chat.queue.group.query', flags: QUEUE_SPEC.flags, positionals: 1,
   container: 'array', fieldNotes: () => ({
-    staffInfo: '组内在线的客服列表（空数组 = 无人在线，正常态，不是查无此物）',
+    // 锚 `data` 而不是 `staffInfo`：本命令把接口的 staffInfo 数组**直接**作为 data 输出
+    // （envelope null → payload=o.staffInfo），响应里不存在名为 staffInfo 的键。
+    // 写成 staffInfo 会让 Agent 去查 `data.staffInfo`（图例三向守卫 shape 向拦的就是这个）。
+    data: '在线客服数组，即接口的 staffInfo 载荷本身（不是 data.staffInfo）；空数组 = 无人在线，正常态，不是查无此物',
     masked_columns: '本端点无已裁决的 PII 字段，恒为空数组',
     mask_warnings: '行键集未取证（2026-12-10 live 样本均为空组）：非空行出现时每个未登记键在此告警',
     applied: '已发请求参数回显（group_id 为解析后的数字 id）',

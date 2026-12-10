@@ -5,12 +5,12 @@
 // ⚠️ 全部合成数据：夹具值取自通用测试号 138****8000 形态与占位文本，不得出现真实 PII。
 import { describe, expect, vi, beforeEach, afterEach } from 'vitest'
 import { it, captureSinks } from '../helpers/capture.js'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { sessionCommand, sessionGetFieldNotes } from '../../src/commands/session.js'
 import { __resetBuckets } from '../../src/core/http.js'
-import { createDuckDbStore } from '../../src/store/duckdb.js'
+import { seedStaffGroupsDb } from '../helpers/store-fixtures.js'
 
 // queue 的组名路径要建真库（开库正控），冷启动在重载机器上远超默认 5s；
 // 与 ticket-read.test.ts:22 同一处置（20s 预算，不是放宽判据）。
@@ -488,21 +488,8 @@ describe('session categories', () => {
   })
 })
 
-/** 建一个只含 staff_groups 的 DuckDB 夹具（建完即关：读侧才能拿锁）。 */
-async function seedGroupsDb(
-  path: string, rows: Array<{ id: number; name: string; synchronized_at?: string }>,
-): Promise<void> {
-  mkdirSync(dirname(path), { recursive: true })
-  const s = await createDuckDbStore(
-    { backend: 'duckdb', path, readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
-  try {
-    await s.init()
-    await s.upsert('staff_groups',
-      rows.map(r => ({ ...r, synchronized_at: r.synchronized_at ?? '2026-12-01T00:00:00.000Z' })))
-  } finally {
-    await s.close()
-  }
-}
+// 真库夹具与图例守卫共用同一份实现（tests/helpers/store-fixtures.ts）。
+const seedGroupsDb = seedStaffGroupsDb
 
 const defaultStorePath = (): string => join(home, '.qiyu', 'duckdb', 'qiyu.duckdb')
 const QUEUE_EMPTY_OK = (): unknown => ({ code: 200, staffInfo: [] })

@@ -37,6 +37,7 @@ import { createDuckDbStore } from '../src/store/duckdb.js'
 import { resolveCommand } from '../src/commands/resolve.js'
 import { kbCommand } from '../src/commands/kb.js'
 import { ticketCommand } from '../src/commands/ticket.js'
+import { assertLeavesCovered, covered, leaves } from './helpers/legend-guard.js'
 import {
   ticketReadCommand, ticketSearchFieldNotes, ticketGetFieldNotes, ticketLogsFieldNotes,
   ticketListFieldNotes, ticketFiltersFieldNotes, ticketCountFieldNotes,
@@ -69,101 +70,11 @@ const data = (): unknown => parsed().data
 const meta = (): Record<string, unknown> => (parsed().meta ?? {}) as Record<string, unknown>
 const notes = (): Record<string, string> => (meta().field_notes ?? {}) as Record<string, string>
 
-/**
- * 收集 data 的**叶子路径**（不含 field_notes —— 它自身不是被解释的字段）。
- *
- * 数组只取首元素（`x[]`）：同一数组的元素形状相同，取一个即代表。空数组不贡献叶子
- * （没有可解释的元素字段）。元素是标量的数组（如 query 的 `columns`）按**该键本身**
- * 记一个叶子 —— 里面每个字符串不是「字段」。
- *
- * `opaque` 是「里面的键是数据不是契约」的容器（如 query 的 `rows` 是查询结果行，
- * 列名随表而变）：停在那里记一个叶子，不再往下拆。
- */
-function leaves(value: unknown, prefix = '', opaque: string[] = []): string[] {
-  if (opaque.includes(prefix)) return [prefix]
-  if (Array.isArray(value)) {
-    const first = value[0]
-    if (first === undefined) return []
-    if (first === null || typeof first !== 'object') return prefix === '' ? [] : [prefix]
-    // 根数组（api list / sync tasks 的 data 是数组）不加 `[]` 前缀：行字段名即图例键。
-    return leaves(first, prefix === '' ? '' : `${prefix}[]`, opaque)
-  }
-  if (value !== null && typeof value === 'object') {
-    return Object.entries(value as Record<string, unknown>)
-      .flatMap(([k, v]) => leaves(v, prefix === '' ? k : `${prefix}.${k}`, opaque))
-  }
-  return [prefix]
-}
-
-/** 图例键的**段**（`.` 与 `[]` 都是分隔；`[]` 先剥掉，`<字段>` 保留为一段）。 */
-function segments(path: string): string[] {
-  return path.replace(/\[\]/g, '').split('.').filter((s) => s !== '')
-}
-
-/**
- * 叶子 `leaf` 是否被图例解释。
- *
- * 「段前缀」匹配：图例键 `tables` 覆盖 `tables[].rows`；`declared.<字段>.unit` 覆盖
- * `declared.assignedRatio.unit`（`<字段>` / `<name>` / `*` 通配**恰好一段**；`[]` 剥掉）。
- *
- * ⚠️ 但段前缀单独用会太松：只要有一条容器粗说明（如 `tasks[].gaps`），它就会盖住漏掉的
- * 元素键（`tasks[].gaps[].detail`）—— 正是「元素层删一个键还有别的键顶着」的假护栏形态。
- * 所以加一条**枚举判据**：一旦某容器下**已经有任一子键释义**（如 `tasks[].gaps[].reason`），
- * 这个容器就被视为「已开始枚举」—— 它的**每一个**子字段都必须有自己的释义，容器粗说明不再兜底。
- *
- * 两条合起来：没开始枚举的容器（如 store status 的 `tables` 只有一条粗说明）可以一段话解释
- * 一整块；一旦开始逐个解释，就必须解释完（db tables 的 `tables[].rows` 存在 → `tables[].name`
- * 也得有）。
- */
-function covered(leaf: string, legendKeys: string[]): boolean {
-  const ls = segments(leaf)
-  const wild = (seg: string, i: number): boolean =>
-    seg === ls[i] || seg === '<字段>' || seg === '<name>' || seg === '*'
-  const isPrefix = (k: string): boolean => {
-    const ns = segments(k)
-    return ns.length <= ls.length && ns.every(wild)
-  }
-  const parent = ls.slice(0, -1)
-  // 父容器是否已被「开始枚举」：存在一条图例键恰好比 parent 深一段（即它在该容器下
-  // 直接解释了一个子字段）。**只比 parent 的段**（parent.every），不能比 key 的全部段
-  // ——否则「多出来的那一子段」永远对不上 parent，判据恒 false（本判据初版就踩过：
-  // 于是枚举规则成了死代码，`tasks[].gaps[].detail` 靠容器粗说明兜底蒙混过关）。
-  // 顶层（parent 为空）永远按「已枚举」处理 —— 顶层叶子没有更粗的容器可兜底。
-  const enumerated = parent.length === 0 || legendKeys.some((k) => {
-    const ns = segments(k)
-    return ns.length === parent.length + 1 && parent.every((seg, i) =>
-      ns[i] === seg || ns[i] === '<字段>' || ns[i] === '<name>' || ns[i] === '*')
-  })
-  if (enumerated) {
-    // 已开始枚举 → 叶子必须自己有释义（段前缀到达叶子这一层）
-    return legendKeys.some((k) => isPrefix(k) && segments(k).length >= ls.length)
-  }
-  // 未枚举 → 容器粗说明即可
-  return legendKeys.some(isPrefix)
-}
-
-/**
- * 全命令共享、在 README 里集中说明的 meta 键 —— 不进各命令的 field_notes。
- *
- * `warnings` 是所有命令共用的提示通道（README「输出契约」段的 `meta.warnings` 一处说明），
- * 每个命令的 field_notes 再各写一份就是抄 18 遍。`notice` 同理（`db tables` / `db describe`
- * 恒带的 PII 提示，README 一处说明）。允许它们缺席，但**必须**显式列在这里，
- * 而不是靠「图例里没有就跳过」—— 那会让这条反向判据对 meta 全失效。
- */
-const GLOBAL_META_KEYS = ['warnings', 'notice']
-
-/** 断言 data 与 meta 的每个叶子都有释义（或在自明清单 / 全局 meta 白名单里）。 */
+// 判据（叶子路径 / 覆盖 / 承载）在 tests/helpers/legend-guard.ts —— 与 complete、
+// shape 两向共用同一实现点，不在这里各写一份。
 function assertAllCovered(where: string, selfEvident: string[] = [], opaque: string[] = []): void {
-  const keys = Object.keys(notes())
-  for (const leaf of leaves(data(), '', opaque)) {
-    if (selfEvident.includes(leaf)) continue
-    expect(covered(leaf, keys), `${where} 的字段 ${leaf} 没有释义（图例键：${keys.join('、')}）`).toBe(true)
-  }
-  for (const k of Object.keys(meta())) {
-    if (k === 'field_notes' || GLOBAL_META_KEYS.includes(k)) continue
-    if (selfEvident.includes(k)) continue
-    expect(covered(k, keys), `${where} 的 meta.${k} 没有释义（图例键：${keys.join('、')}）`).toBe(true)
-  }
+  assertLeavesCovered(where, Object.keys(notes()), leaves(data(), '', opaque),
+    Object.keys(meta()), selfEvident, opaque)
 }
 
 /** 跑一条命令并断言返回码，便于在用例里连锁 & 保持 out 干净。 */
@@ -662,6 +573,18 @@ describe('两个 data 形状特殊、需生产构造函数或预置数据才有�
 describe('covered() 判据自身的自检（最小反例，防判据空转/过松）', () => {
   // ⚠️ 每条断言都带一个**只有它能拦住的**反例（memory: 下限断言被别处满足 →
   // 判据必须自带最小反例）。删掉实现里的任一条规则，这里必红。
+  it('数组按**全部元素**取叶子：第二行独有的键必须进判据（此前只取首元素 = 假绿）', () => {
+    // 反例即本判据要拦的形态：首行齐、第二行多一个键，只看首元素时它整段逃过检查。
+    expect(leaves([{ a: 1 }, { a: 2, operatorId: 3 }])).toEqual(['a', 'operatorId'])
+    expect(covered('operatorId', ['a'])).toBe(false)
+    // 嵌套数组同样逐元素并集（rows[].detail 只在第二行出现时也要进判据）。
+    expect(leaves({ rows: [{ id: 1 }, { id: 2, detail: 'x' }] }))
+      .toEqual(['rows[].id', 'rows[].detail'])
+    // 全标量元素数组仍按该键本身记一个叶子；空数组不贡献叶子。
+    expect(leaves({ columns: ['a', 'b'] })).toEqual(['columns'])
+    expect(leaves({ rows: [] })).toEqual([])
+  })
+
   it('段前缀覆盖：容器粗说明覆盖子树（未开始枚举时）', () => {
     expect(covered('tables[].rows', ['tables'])).toBe(true)
     expect(covered('entity.installed', ['entity.source', 'entity.installed'])).toBe(true)
