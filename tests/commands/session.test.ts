@@ -778,7 +778,7 @@ describe('评审第二轮：queue 存储错误重渲（§4.2 规则 2 v4）', ()
     out = ''; err = ''
     expect(await sessionCommand(['queue', '某组', '--db', db])).toBe(1)
     expect(errorOf().kind).toBe('store_not_initialized') // 保留分类
-    expect(String(errorOf().message)).toContain('本地库不可用')
+    expect(String(errorOf().message)).toContain('存储后端不可用')
     // scoped 复评 N1：本地 code 保留（此前被上游码白名单降级成 unknown），hint 给可执行出口
     expect(errorOf().code).toBe('store_not_initialized')
     expect(String(errorOf().hint)).toContain('qiyu store status')
@@ -865,7 +865,7 @@ describe('评审第三轮：本地存储链重渲的完整性与诊断口径', (
     expect(await sessionCommand(['queue', '某组'])).toBe(1)
     // 权限告警在解析阶段先发生，随后缺库失败被重渲为存储链固定文案。
     expect(errorOf().kind).toBe('store_not_initialized')
-    expect(String(errorOf().message)).toContain('本地库不可用')
+    expect(String(errorOf().message)).toContain('存储后端不可用')
     expect(err.includes('.config/qiyu')).toBe(false)
     expect(err.includes(cfgPath)).toBe(false)
   })
@@ -879,9 +879,17 @@ describe('评审第三轮：本地存储链重渲的完整性与诊断口径', (
     out = ''; err = ''
     expect(await sessionCommand(['queue', '某组'])).toBe(1)
     expect(errorOf().kind).toBe('config_insecure')
-    expect(String(errorOf().message)).toContain('配置文件权限过宽')
-    expect(String(errorOf().message)).not.toContain('本地库不可用')
-    expect(String(errorOf().hint)).toContain('chmod 600')
+    expect(String(errorOf().message)).toContain('配置文件权限配置不安全')
+    expect(String(errorOf().message)).not.toContain('过宽')
+    // hint 必须平台化（Windows 是 ACL/icacls，POSIX 才是 chmod）——钉平台口径而不是钉 POSIX 字符串
+    const hint = String(errorOf().hint)
+    if (process.platform === 'win32') {
+      expect(hint).toContain('icacls')
+      expect(hint).not.toContain('chmod')
+    } else {
+      expect(hint).toContain('chmod 600')
+      expect(hint).toContain('无读取权限') // unreadable 方向相反的情形也要有出路
+    }
     expect(err.includes(cfgPath)).toBe(false)
   })
 
@@ -895,5 +903,29 @@ describe('评审第三轮：本地存储链重渲的完整性与诊断口径', (
     out = ''; err = ''
     expect(await sessionCommand(['queue', '某组', '--db', '/tmp/x​.duckdb'])).toBe(2)
     expect(out + err).toContain('不可见格式字符')
+  })
+})
+
+describe('评审第四轮：config_insecure 平台化（win32 分支在 POSIX 上伪造验证）', () => {
+  it('伪造 win32：hint 给 icacls、不出现 chmod', async () => {
+    const orig = process.platform
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+    try {
+      const cfgDir = join(home, '.config', 'qiyu')
+      mkdirSync(cfgDir, { recursive: true })
+      const cfgPath = join(cfgDir, 'config.json')
+      writeFileSync(cfgPath, JSON.stringify({ profiles: { default: { credentials: { appKey: 'k-file', appSecret: 's-file' } } } }), { mode: 0o644 })
+      chmodSync(cfgPath, 0o644)
+      out = ''; err = ''
+      await sessionCommand(['queue', '某组'])
+      // win32 上 POSIX 位检查不成立，配置未必判 insecure —— 本用例只钉「若给出
+      // config_insecure 重渲，文案必须走 icacls 分支」。判 insecure 与否交给真机 CI。
+      if (errorOf().kind === 'config_insecure') {
+        expect(String(errorOf().hint)).toContain('icacls')
+        expect(String(errorOf().hint)).not.toContain('chmod')
+      }
+    } finally {
+      Object.defineProperty(process, 'platform', { value: orig, configurable: true })
+    }
   })
 })

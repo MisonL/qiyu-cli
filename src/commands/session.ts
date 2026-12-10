@@ -277,7 +277,7 @@ function storeChainErrorText(kind: string): { message: string; hint?: string } {
   switch (kind) {
     case 'store_not_initialized':
       return {
-        message: '本地库不可用（路径与底层正文不回显）',
+        message: '存储后端不可用（可能尚未初始化；路径与底层正文不回显）',
         hint: '确认库文件位置与状态：运行 `qiyu store status`（同一 --db/档位）；'
           + '需要新建库时用 `qiyu store init`（保留已有文件），再 `qiyu sync run` 同步',
       }
@@ -288,15 +288,25 @@ function storeChainErrorText(kind: string): { message: string; hint?: string } {
           + '若持续，确认没有其他同步/查询进程正在写同一库，或把 --db 指向其他数据库文件',
       }
     case 'config_insecure':
+      // 成因有六种（file/dir/acl/acl-unchecked/unreadable/dir-unreadable），其中
+      // unreadable 系与「过宽」**方向相反**，且 Windows 上修法不是 chmod —— 文案
+      // 必须平台化并同时覆盖两个方向（scoped 复评第四轮 P2；core/config.ts:265
+      // 的 insecureConfigError 是带路径的完整版，这里只能给路径无关的执行口径）。
       return {
-        message: '配置文件权限过宽（位置与底层正文不回显），重试无用',
-        hint: '这是配置文件的权限问题：请把配置文件收紧到仅本人可读（chmod 600）后重试',
+        message: '配置文件权限配置不安全（位置与底层正文不回显），重试无用',
+        hint: process.platform === 'win32'
+          ? '这是配置文件或其目录的权限/ACL 问题：用 icacls 查看并收紧到仅当前用户可读写，'
+            + '或对读取被拒的情形恢复继承 ACL 后重试'
+          : '这是配置文件或其目录的权限问题：把配置文件收紧到仅本人可读（chmod 600，目录建议 700）；'
+            + '若错误是「无读取权限」（与过宽方向相反），需为本用户添加读取权限后重试',
       }
     default:
+      // 打开失败也可能来自远端后端（postgres/mysql 连接类失败会落到这里），
+      // 不能一律假定「本地库文件」（scoped 复评第四轮 P3）。
       return {
-        message: '本地库访问失败（路径与底层正文不回显）',
-        hint: '运行 `qiyu store status` 查看库位置与状态；文件损坏时可用 `qiyu store init` '
-          + '指向新库文件重建并重新同步',
+        message: '存储后端不可访问（连接信息与底层正文不回显）',
+        hint: '运行 `qiyu store status` 查看后端与库位置；postgres/mysql 另查网络连通与数据库服务状态；'
+          + '本地库文件损坏时可用 `qiyu store init` 指向新文件重建并重新同步',
       }
   }
 }
@@ -368,7 +378,8 @@ function sessionExit(r: CallResult, spec: SessionEndpointSpec, noMask: boolean, 
     const out: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(o)) {
       const path = prefix === '' ? k : `${prefix}.${k}`
-      if (!Object.prototype.hasOwnProperty.call(spec.mask, k) && !(k in spec.nested)
+      if (!Object.prototype.hasOwnProperty.call(spec.mask, k)
+          && !Object.prototype.hasOwnProperty.call(spec.nested, k)
           && !spec.knownKeys.has(k) && !maskWarnings.some((w) => w.includes(` ${k}（`))) {
         maskWarnings.push(`响应出现未登记键 ${k}（未脱敏，可能含 PII）`)
       }
@@ -381,8 +392,10 @@ function sessionExit(r: CallResult, spec: SessionEndpointSpec, noMask: boolean, 
         out[k] = masked
         continue
       }
-      if (k in spec.nested && Array.isArray(v)) {
-        const rowKnown = spec.nestedRowKnown[k] ?? new Set<string>() // 未登记行键集 → 全告警（安全默认）
+      if (Object.prototype.hasOwnProperty.call(spec.nested, k) && Array.isArray(v)) {
+        // 未登记行键集 → 全告警（安全默认）；取键同样走 hasOwn（防原型链）
+        const rowKnown = Object.prototype.hasOwnProperty.call(spec.nestedRowKnown, k)
+          ? spec.nestedRowKnown[k]! : new Set<string>()
         out[k] = v.map((item) => {
           if (item === null || typeof item !== 'object') return item
           const row = item as Record<string, unknown>
