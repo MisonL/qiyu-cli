@@ -906,6 +906,30 @@ describe('评审第三轮：本地存储链重渲的完整性与诊断口径', (
   })
 })
 
+// 自查（2026-12-11）：捕获区的静默承诺只服务于「失败重渲/重放」路径。组名解析**成功**
+// 时区内缓冲的权限告警必须补发——否则同一本地状态（644 配置）在 `resolve --name` 下
+// 警告、在 `session queue` 下静默丢失，属于「同一契约两条出口」。失败路径仍保持静默
+// （上一条 store_not_initialized 用例钉着），两个方向互为对照。
+describe('自查第五轮：捕获区成功结束时的诊断补发', () => {
+  it('组名解析成功：644 配置的权限告警补发到 stderr（不再静默丢失）', async () => {
+    const cfgDir = join(home, '.config', 'qiyu')
+    mkdirSync(cfgDir, { recursive: true })
+    const cfgPath = join(cfgDir, 'config.json')
+    // 无凭证的 644 配置走「权限告警」分支；凭证来自环境变量（beforeEach 的哨兵值）。
+    writeFileSync(cfgPath, JSON.stringify({ profiles: {} }), { mode: 0o644 })
+    chmodSync(cfgPath, 0o644)
+    const dbPath = join(home, 'seeded.duckdb')
+    await seedStaffGroupsDb(dbPath, [{ id: 11, name: '某组' }])
+    stubJson({ code: 200, data: [] })
+    out = ''; err = ''
+    expect(await sessionCommand(['queue', '某组', '--db', dbPath])).toBe(0)
+    expect(parsed().ok).toBe(true)
+    // 成功路径没有「路径不回显」的声明，告警保留原文（含路径）才有可执行性。
+    expect(err).toContain('权限过宽')
+    expect(err).toContain(cfgPath)
+  })
+})
+
 describe('评审第四轮：config_insecure 平台化（win32 分支在 POSIX 上伪造验证）', () => {
   it('伪造 win32：hint 给 icacls、不出现 chmod', async () => {
     const orig = process.platform

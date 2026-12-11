@@ -568,13 +568,18 @@ Promise<{ value: T; failure?: CapturedFailure }> {
   const prev = failureCapture
   failureCapture = []
   beginDiagnosticCapture()
+  // 诊断缓冲的去向（2026-12-11 自查）：以失败收场 → 丢弃（失败会被重渲/重放，
+  // 区内告警再补发就重现 N2 的「一次调用两套说法」）；无失败 → 补发（成功路径没有
+  // 「路径不回显」的声明，吞掉权限告警等于让同一本地状态在两个命令下两种行为）。
+  let flushDiagnostics = false
   try {
     const value = await fn()
     const failure = failureCapture[0]
+    flushDiagnostics = failure === undefined
     return failure === undefined ? { value } : { value, failure }
   } finally {
     failureCapture = prev
-    endDiagnosticCapture()
+    endDiagnosticCapture(flushDiagnostics)
   }
 }
 
