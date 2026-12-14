@@ -733,8 +733,9 @@ describe('query --sql · 参数与错误分派（spec §十一）', () => {
     expect(rowsOf()).toHaveLength(1)
     // SUM(BIGINT) 是 HUGEINT，经 getRowObjectsJson 是**字符串**（spec §5.3）：原样断言，不转 Number
     expect(String(rowsOf()[0].s)).toBe('1999999999000000000')
-    // ⚠️ 本用例含一条确定性 >1s 的查询 + 两次子进程锁验证，15s 全局超时在慢 CI 上不够。
-  }, 40_000)
+    // ⚠️ 本用例含一条确定性 >1s 的查询 + 两次子进程锁验证；2026-12-14 本机 loadavg
+    // 236–385 下 40s 仍被顶穿（DuckDB 冷启动 + 超大 range 查询的调度饥饿），抬到 120s。
+  }, 120_000)
 
   it('命令形态：--help 不吞额外参数 / --pretty 显式拒绝 / 未知参数 / 值位守卫', async () => {
     // --help → stdout 用法、退出码 0，两条通道都在

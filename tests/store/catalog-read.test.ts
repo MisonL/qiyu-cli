@@ -98,7 +98,10 @@ describe.skipIf(!NODE_OK)('读路径目录查询 · 运行状况失败不降级'
     const db = new Database(path)
     db.exec('CREATE TABLE "good" ("a" TEXT)')
     db.close()
-    const s = await openSqliteSandbox({ backend: 'sqlite', path, readOnlyRetryMs: 1500, batchSize: 1000 })
+    // 预算 10s（2026-12-14 实测）：本机 loadavg 171–315 时，打开沙箱要新建 SQLite 读子进程，
+    // 1.5s 的旧预算在 open 阶段就被耗尽（报 1500ms 超时），用例假红；10s 给子进程启动留余量，
+    // 同时保留「写者持 EXCLUSIVE 直到预算耗尽」的语义（该阶段固定等满这个预算）。
+    const s = await openSqliteSandbox({ backend: 'sqlite', path, readOnlyRetryMs: 10_000, batchSize: 1000 })
     // 先在空闲连接上完成目录对象查询，再让写者独占：列查询撞锁并耗尽预算。
     const writer = new Database(path)
     try {
@@ -111,7 +114,7 @@ describe.skipIf(!NODE_OK)('读路径目录查询 · 运行状况失败不降级'
       writer.close()
       await s.close()
     }
-  })
+  }, 60_000)
 })
 
 describe.skipIf(!NODE_OK)('读路径目录查询 · 两后端同形', () => {
