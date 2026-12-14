@@ -822,8 +822,9 @@ async function sessionQueue(argv: string[]): Promise<number> {
       if (f === undefined) return ref.exit // 防御：不该发生（exit 必有对应失败）
       // resolveRef 自己产生的用户面错误只有两类 kind：usage（找不到组/数字越界/
       // 凭证选档）与 ambiguous（重名候选）——原信封重放，文案本身已按 inputEcho:false
-      // 生成、candidates/hint 一字不改、stderr 诊断随之补回。其余 kind 只可能来自
-      // 存储链（store_* / config_insecure / 驱动 classify 的 internal 等），一律重渲。
+      // 生成、candidates/hint 一字不改；usage 的 stderr 诊断随之补回，ambiguous 只有
+      // 信封（没有 stderr 文本）。其余 kind 只可能来自存储链（store_* / config_insecure /
+      // 驱动 classify 的 internal 等），一律重渲。
       if (f.kind === 'usage' || f.kind === 'ambiguous') return replayCapturedFailure(f)
       // 其余全部来自本地存储链（捕获区只包 resolveRef）：按固定分类文案重渲，
       // 保留 kind 与本地 code（code 是本地常量，不走上游白名单——重渲曾把它降级成

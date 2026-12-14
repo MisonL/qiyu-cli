@@ -71,4 +71,19 @@ describe('stderr-notice：捕获区诊断的缓冲、补发与丢弃', () => {
     endDiagnosticCapture(false)
     expect(sink.text()).toBe('')
   })
+
+  it('嵌套成功：内层不提前写，最外层一次补发且保留内外层的顺序', () => {
+    // 反例判据（Codex scoped 复评 P3-1）：把「深度 1 才建缓冲」改成「每层 begin 都重置」
+    // 时，内层 begin 会清掉外层已缓冲的诊断——本用例断言两条都在场，该变异必红；
+    // 只测「外层丢弃」的用例挡不住它（丢弃路径下看不出内容被清过）。
+    const sink = captureStderr(); restore = sink.restore
+    beginDiagnosticCapture()
+    stderrDiagnostic('外层')
+    beginDiagnosticCapture()
+    stderrDiagnostic('内层')
+    endDiagnosticCapture(true) // 深度 2→1：不写
+    expect(sink.text()).toBe('')
+    endDiagnosticCapture(true) // 最外层：按缓冲顺序一次补发
+    expect(sink.text()).toBe('外层\n内层\n')
+  })
 })
