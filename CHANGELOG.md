@@ -11,8 +11,9 @@
 
 - **工单实时读命令族**（2026-12-09）：`qiyu ticket search|get|logs|list|filters|count` 六条只读命令。
   双时间轴（创建轴 `--since/--until`、操作轴 `--op-since/--op-until`，跨度 ≤90 天）、
-  `resolved_range` 与 `applied` 分离、`--staff`/`--group` 名字解析（数字 id 零开库）、
-  `14106` 修复贯通与 `repairUnquotedIntKeys` 交付、六个图例的双向守护。Skill 正文契约升到 10。
+  `resolved_range` 与 `applied` 分离、`--staff` 名字解析（数字 id 零开库；与写族共用
+  `resolveRef` 唯一实现点）、`14106` 修复贯通与 `repairUnquotedIntKeys` 交付、六个图例的
+  双向守护。Skill 正文契约升到 10。
 - **会话实时读命令族**（2026-12-10）：`qiyu session get|messages|live|queue|categories|template|evaluation`
   七条只读命令。默认 PII 脱敏（`--no-mask` 关闭并在信封里声明）；错误文本零回显（参数错误只点名
   flag、上游正文不回显）；`queue` 按组名解析时与凭证同一 `--profile` 档并做归属披露；数字 id
@@ -23,8 +24,8 @@
 - **`session queue` 静默吞掉配置权限告警**（2026-12-11 自查）：失败捕获区在组名解析**成功**时
   仍丢弃区内 stderr 诊断，导致 644 配置的「建议 chmod 600」告警丢失；现在区内缓冲、成功补发，
   失败路径维持静默（避免同一次调用两套说法）。
-- 负载敏感用例（skill install 跨树实体建链）显式 30s 预算：本机 loadavg 161–214 下实测 5.7s
-  超过默认 5s，属调度饥饿；判据不变。
+- **工单写族的 `--profile` 选档与读族对齐**（`933e21f`）：凭证与本地库按同一档解析；
+  `--profile` 空档名、以及环境凭证与档名并列时前置拒发（此前两族在错误档位下会各自解析）。
 
 ## [0.7.3] - 2026-12-07
 
