@@ -1021,6 +1021,9 @@ describe('B1：agent skills 目录是符号链接时的建链', () => {
     expect(r.warnings.filter((w) => !w.includes(NO_LINK_HINT))).toEqual([])
   })
 
+  // 预算 30s：本用例在临时实体目录上做建链 + 安装 + 复核，全部是真实文件系统调用。
+  // 2026-12-11 本机 loadavg 161/190/214（外部 VM 常年占满）时整段实测 5.7s，超过
+  // 默认 5s 预算被判红；抬高预算后同一用例体 1.1s 通过——是调度饥饿，不是产品问题。
   it('实体目录在 home 之外（另一棵树上）时同样能建出可解析的链接', async () => {
     const src = makeSource()
     const dotfiles = join(home, 'dotfiles', 'nested', 'claude-skills')
@@ -1041,7 +1044,7 @@ describe('B1：agent skills 目录是符号链接时的建链', () => {
     } finally {
       rmSync(entity, { recursive: true, force: true })
     }
-  })
+  }, 30_000)
 
   it('建链成功但复核不通过时不得报 ok（如实记 dangling + 警告）', async () => {
     const src = makeSource()
