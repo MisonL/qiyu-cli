@@ -912,6 +912,11 @@ describe('评审第三轮：本地存储链重渲的完整性与诊断口径', (
 // （上一条 store_not_initialized 用例钉着），两个方向互为对照。
 describe('自查第五轮：捕获区成功结束时的诊断补发', () => {
   it('组名解析成功：644 配置的权限告警补发到 stderr（不再静默丢失）', async () => {
+    // Windows 上 POSIX 权限位不成立：配置权限走 NTFS ACL 三态（src/core/config.ts 的
+    // win32 分支），告警文案是「Windows ACL 不处于受信状态」或干脆不警告——本用例钉的
+    // 是 POSIX 权限告警的端到端接线。补发机制本身由 tests/core/stderr-notice.test.ts
+    // 跨平台钉住（CodeRabbit 首轮 major）。
+    if (process.platform === 'win32') return
     const cfgDir = join(home, '.config', 'qiyu')
     mkdirSync(cfgDir, { recursive: true })
     const cfgPath = join(cfgDir, 'config.json')
