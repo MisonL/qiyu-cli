@@ -1,6 +1,7 @@
 import { describe, expect, vi, beforeEach, afterEach } from 'vitest'
 import { it, captureSinks } from './helpers/capture.js'
-import { ok, fail, usageFail, failFromTagged, describeArgs, sanitizeControlChars, setSkillWarning, setPretty } from '../src/output.js'
+import { ok, fail, usageFail, failFromTagged, describeArgs, sanitizeControlChars, setSkillWarning, setPretty, captureFailures } from '../src/output.js'
+import { stderrDiagnostic } from '../src/core/stderr-notice.js'
 import { ERROR_KINDS } from '../src/core/errors.js'
 
 let out: string
@@ -651,5 +652,30 @@ describe('failFromTagged —— 带 kind 的错误如实透传，且同样在出
     const e = JSON.parse(out).error
     expect(e.message).toBe('第一行\n第二行')
     expect(e.retryable).toBe(true)
+  })
+})
+
+// captureFailures 的诊断缓冲去向（2026-12-11 自查）：成功补发、失败/异常丢弃。
+// 机制细节（顺序、换行、嵌套）在 tests/core/stderr-notice.test.ts；这里钉 output.ts
+// 的接线——flush 只在 fn 正常返回且没有捕获失败时为真。
+describe('captureFailures 的诊断缓冲去向', () => {
+  it('成功返回：区内缓冲的诊断补发到 stderr', async () => {
+    out = ''; err = ''
+    const r = await captureFailures(async () => {
+      stderrDiagnostic('捕获区内的告警')
+      return 42
+    })
+    expect(r.value).toBe(42)
+    expect(r.failure).toBeUndefined()
+    expect(err).toBe('捕获区内的告警\n')
+  })
+
+  it('fn 抛异常：缓冲的诊断丢弃，异常照常抛出', async () => {
+    out = ''; err = ''
+    await expect(captureFailures(async () => {
+      stderrDiagnostic('不应补发')
+      throw new Error('boom')
+    })).rejects.toThrow('boom')
+    expect(err).toBe('')
   })
 })
