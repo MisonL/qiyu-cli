@@ -5,6 +5,27 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 新增
+
+- **工单实时读命令族**（2026-12-09）：`qiyu ticket search|get|logs|list|filters|count` 六条只读命令。
+  双时间轴（创建轴 `--since/--until`、操作轴 `--op-since/--op-until`，跨度 ≤90 天）、
+  `resolved_range` 与 `applied` 分离、`--staff`/`--group` 名字解析（数字 id 零开库）、
+  `14106` 修复贯通与 `repairUnquotedIntKeys` 交付、六个图例的双向守护。Skill 正文契约升到 10。
+- **会话实时读命令族**（2026-12-10）：`qiyu session get|messages|live|queue|categories|template|evaluation`
+  七条只读命令。默认 PII 脱敏（`--no-mask` 关闭并在信封里声明）；错误文本零回显（参数错误只点名
+  flag、上游正文不回显）；`queue` 按组名解析时与凭证同一 `--profile` 档并做归属披露；数字 id
+  路径零开库。Skill 正文契约升到 11。
+
+### 修复
+
+- **`session queue` 静默吞掉配置权限告警**（2026-12-11 自查）：失败捕获区在组名解析**成功**时
+  仍丢弃区内 stderr 诊断，导致 644 配置的「建议 chmod 600」告警丢失；现在区内缓冲、成功补发，
+  失败路径维持静默（避免同一次调用两套说法）。
+- 负载敏感用例（skill install 跨树实体建链）显式 30s 预算：本机 loadavg 161–214 下实测 5.7s
+  超过默认 5s，属调度饥饿；判据不变。
+
 ## [0.7.3] - 2026-12-07
 
 ### 修复
@@ -1103,6 +1124,7 @@
 - 响应信封归一化，含畸形 JSON（整数键未加引号）的容错修复
 - 逐接口限频表与 `retry_after` 提示
 
+[未发布]: https://github.com/MisonL/qiyu-cli/compare/v0.7.3...HEAD
 [0.7.3]: https://github.com/MisonL/qiyu-cli/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/MisonL/qiyu-cli/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/MisonL/qiyu-cli/compare/v0.7.0...v0.7.1
