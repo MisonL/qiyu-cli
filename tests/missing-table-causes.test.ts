@@ -32,7 +32,10 @@ import { missingTableCauses } from '../src/query/errors.js'
 import type { Store } from '../src/store/types.js'
 
 // DuckDB 冷启动偶发 >5s（与 tests/commands/db.test.ts 同款放宽）。
-vi.setConfig({ testTimeout: 15_000 })
+// 源码文本扫描（全仓 AST/文本扫）属仓库既定的负载敏感类，按扫描类用例统一预算
+// 120s（2026-12-08 标定，见 HANDOFF「扫描类用例显式超时」）；15s 在本机 loadavg
+// 170–258 下被顶穿（2026-12-14）。
+vi.setConfig({ testTimeout: 120_000 })
 
 let dir = ''
 let out = ''

@@ -12,6 +12,11 @@ import { storeCommand } from '../../src/commands/store.js'
 import { queryCommand } from '../../src/commands/query.js'
 import { createDuckDbStore } from '../../src/store/duckdb.js'
 
+// 真 DuckDB 端到端（init/写/查询）：2026-12-14 本机 loadavg 170–258 时两条 e2e 用例
+// 在默认 5s 预算下超时（该文件 setup 的 DuckDB 预热实测 97.9s）；与 session/ticket-read
+// 的真库用例同一处置，文件级 60s。纯参数用例仍会很快返回，不受影响。
+vi.setConfig({ testTimeout: 60_000 })
+
 let dir = ''
 let home = ''
 let out = ''
