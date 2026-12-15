@@ -39,6 +39,7 @@ import { resolveCredentialsUsingFile, currentCredentialEnv, profileFlagProblem }
 // 这里只取它的三样东西：specs（组级声明合并）、usage（组级帮助合并）、命令入口（单点分派）。
 import { TICKET_READ_SPECS, TICKET_READ_USAGE, ticketReadCommand } from './ticket-read.js'
 import { type Ctx, nameCtx, resolveRef } from './name-resolve-ctx.js'
+import { assertNoControlChars } from './write-guard.js'
 
 const YES: FlagSpec = { name: '--yes', kind: 'bool' }
 
@@ -216,33 +217,7 @@ function parseJsonArray(raw: string | undefined, flag: string, maxItems?: number
 // 非负整数（typeId 的 0 合法；其余 id 用 parsePositiveInt）—— 判据收在
 // value-flags.ts（读族 --status/--offset 共用同一实现点，两处各写一份必然漂移）。
 
-/**
- * 发送前拒绝**控制字符**（除了换行与制表符）。
- *
- * 为什么写族要额外严格：`fail()` 会把 preview 里的字符串净化成 `·`，而真正发送的是
- * **原文**（未净化）—— 若放行控制字符，人类在 preview 里看到的与实际发出的字节不同，
- * 「确认的内容就是发送的内容」就不成立。写进工单的文本也不该携带 C0/C1 控制字节。
- * 拒绝之后 preview 与发送体逐字节一致（对比测试见 tests/commands/ticket.test.ts）。
- */
-function assertNoControlChars(body: Record<string, unknown>): void {
-  const scan = (v: unknown, path: string): void => {
-    if (typeof v === 'string') {
-      // eslint-disable-next-line no-control-regex
-      if (/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(v)) {
-        throw new ValueFlagError(
-          `${path} 含控制字符（U+0000-U+001F / U+007F-U+009F 中除换行与制表符外的字符）—— `
-          + '写族拒绝发送：这类字节在确认预览里会被显示为 ·，与实际发送内容不一致，且不应写进工单',
-        )
-      }
-      return
-    }
-    if (Array.isArray(v)) { v.forEach((x, i) => scan(x, `${path}[${i}]`)); return }
-    if (v !== null && typeof v === 'object') {
-      for (const [k, x] of Object.entries(v as Record<string, unknown>)) scan(x, `${path}.${k}`)
-    }
-  }
-  scan(body, 'body')
-}
+// 控制字符守卫已抽到 write-guard.ts（键+值递归扫描；kb 写族共用同一实现点）。
 
 function requiredValue(values: Map<string, string>, flag: string): string {
   const v = values.get(flag)
@@ -571,7 +546,7 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
 
     // 控制字符检查必须在门禁与发送之前：它保证 preview（净化前原文）与真实发送体一致。
     try {
-      assertNoControlChars(built.body)
+      assertNoControlChars(built.body, '工单')
     } catch (e) {
       if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
       throw e

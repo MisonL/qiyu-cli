@@ -130,6 +130,15 @@ describe('ticket —— 本地校验（触网前）', () => {
     expect(bodyOf(spy)).toMatchObject({ comment: '第一行\n第二行' })
   })
 
+  it('控制字符在对象键里同样被拒（键+值递归扫描，preview 键不会与发送体不一致）', async () => {
+    // JSON 字面量里的 \u0007 解析进键名——只扫值的话 preview 键被净化为 ·、实际发送为原字节。
+    const spy = stubFetch()
+    expect(await ticketCommand(['batch-modify', '--ticket-id', '1', '--staff', '1',
+      '--custom-fields', '[{"a\\u0007b":"v"}]', '--yes'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    expect(err).toContain('对象键含控制字符')
+  })
+
   it('properties 按字符串发送（文档 ≤1024 字符）；非法 JSON / 超长 → 退出码 2', async () => {
     const spy = stubFetch()
     await ticketCommand(['create', '--title', 't', '--content', 'c', '--unique-id', 'u', '--staff', '1',
