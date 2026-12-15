@@ -46,8 +46,8 @@
 - 本地数据仓库：DuckDB（默认），外部数据库可选
 - 同步引擎：增量 + 全量重同步 + 断点续传 + 单写者并发模型
 - **同步范围**：
-  - 维度表：`staff`、`staff_groups`、`staff_group_members`、`tags`、`ticket_categories`、`ticket_templates`、`ticket_template_fields`
-  - 报表：**10 张表**（见 §6.2；其中 2 张不是“一行一个人工客服”：座席考勤在传入 `startTime` 时是**座席 × 小时**，不传时是**座席 × 天**，而实时数据是**无法回补的快照**）
+  - 维度表：`staff`、`staff_groups`、`staff_group_members`、`tags`、`ticket_categories`、`ticket_templates`、`ticket_template_fields`（⚠️ 2026-12-15 核实：`tags` 表在 V1 已建，但 `sync tasks` **没有**对应任务、`sync run` 不会填充它——`tag.all` 只是可调接口，不是同步数据集 id，见 `src/sync/tasks/dim.ts` 头注；其余 6 张都有快照任务）
+  - 报表：**9 张报表 + 2 张实时快照**（见 §6.2；其中座席考勤在传入 `startTime` 时是**座席 × 小时**，不传时是**座席 × 天**，而 2 张实时数据是**无法回补的快照**）
   - **会话明细 `sessions`（不含 `messages`）** —— **同时覆盖人工客服与机器人会话**，其中机器人约占 68%，按 `session_type` 分支处理（§7.5）
   - **机器人知识库**：`knowledge_items`（截至 2026-09-30 为 12778 行 —— 见 §10.5 的漂移说明，覆盖全部 5 个机器人）+ `knowledge_points`（309 行）+ `knowledge_categories`（按 robotId 隔离）。**只读**，见 §10.5
   - 工单 `tickets` + `ticket_logs`
@@ -603,7 +603,9 @@ Kysely **没有官方的 DuckDB dialect**（内置只有 5 种：PG/MySQL/MSSQL/
 - **三张知识库表**（`knowledge_items` / `knowledge_points` / `knowledge_categories`）—— **企业级全量快照，只读**。字段与实测分布见 §10.5.3；`categoryInfo` 可能缺键的情况见 §10.5.9。
   > **⚠️ 两个反直觉之处**：① `knowledge_items` **是所有机器人的并集**（12778 行，涵盖 5 个机器人），而 `knowledge_categories` **按 robotId 隔离** —— **两个接口语义不同，谁也不能从对方推断出来**；② **73% 的行是相似问**（`type=10`，`answer` 始终为空）→ **"知识条数"必须声明其定义**；报告 12778 会把业务实体数量夸大约 **3.75 倍**（12778/3410；标准问实际是 3410 条）。
 
-**报表**（10 张表，**全部实测**，粒度和主键如下）。最后两行是**实时快照，不是报表** —— 它们列在这里是因为共用 shape-C 信封和 `-1` 哨兵值，但它们无法作为历史数据同步：
+**报表**（9 张报表 + 2 张实时快照，**全部实测**，粒度和主键如下）。最后两行是**实时快照，不是报表** —— 它们列在这里是因为共用 shape-C 信封和 `-1` 哨兵值，但它们无法作为历史数据同步：
+>
+> ⚠️ 2026-12-15 修正：此前标题写「10 张表」，与表内实际 9 张报表 + 2 张快照不符（`sync tasks` 的 `reports.*` 恰为 9 条）；以本表与实现为准。
 
 | 表 | 接口 | 实测粒度 | 主键 | 最大跨度 |
 |---|---|---|---|---|
@@ -617,7 +619,7 @@ Kysely **没有官方的 DuckDB dialect**（内置只有 5 种：PG/MySQL/MSSQL/
 | `robot_summary` | `robot.statistic.summary` | 一行全局汇总（27 个字段） | `stat_date` | 31d |
 | `transfer_human` | `ai.statistic.transferHuman` | 永远 1 行（`type` 始终为 0） | `stat_date` | **365d** |
 | `realtime_session` | `data.overview.session` | **全局实时快照** —— **线上 28 个字段 vs 文档 15 个**；文档中的 `evaluationCount` 在线上**不存在** | `captured_at` | **不支持任何时间参数**；`toGroup`/`toStaff`/`assignStaff` 为**必填**，`-1` 表示"全部" |
-| `realtime_ipcc` | `data.overview.ipcc` | **全局实时快照** —— **线上 31 个字段 vs 文档 16 个** | `captured_at` | **不支持任何时间参数**，但 JSON body **是**必需的（没有则 `14004 Not found param`）。⚠️ **不属于那 10 张报表** —— 与 `realtime_session` 一样它是快照，列在这里只是因为共用 shape-C 信封 |
+| `realtime_ipcc` | `data.overview.ipcc` | **全局实时快照** —— **线上 31 个字段 vs 文档 16 个** | `captured_at` | **不支持任何时间参数**，但 JSON body **是**必需的（没有则 `14004 Not found param`）。⚠️ **不属于那 9 张报表** —— 与 `realtime_session` 一样它是快照，列在这里只是因为共用 shape-C 信封 |
 
 > **⚠️ 版本 1 把 `staff_attendance` 称为"每个客服一行"是错的** —— 实测 `date` 是**按小时对齐的时间戳**（100/100 满足 `% 3600000 == 0`），粒度是**客服 × 小时**。1 天窗口约 614 行。
 >
@@ -2093,7 +2095,7 @@ knowledge_categories(           -- 按 robotId 隔离，必须把 robot_id 纳�
 | 1 | 「报表的 5 分钟限频是硬约束」 | **错。** 5 分钟间隔只存在于呼叫中心接口；6 个在线报表接口完全没有文档记载的限频。而且 Version 1 自己的 §7.3 表格是对的 —— 是 §1/§7.4 与之矛盾 |
 | 2 | 「14 种响应信封」 | 实际是 **26** 种顶层 key 组合 / **40** 种 key+type 签名 |
 | 3 | 「154 个接口全部可达」 | 实际**可对外调用的只有 132 个** / 共 150 个 / 17 个结构上不可调用 + 1 条坏路径 |
-| 4 | 「报表表主键是 `date + staff_id`」 | 8 张表里只有 3 张成立；`date` 的含义是「查询开始时间」，不是数据日期。**Version 2 仍然是错的**：`staff_attendance` 实际是按 **客服 × 小时**（`date` 是整点对齐的时间戳），`satisfaction.date` 是 `startTime` 的逐字节回显，`staffworklod.date` 恒为 0 → **§6.2 已改写为 10 张表，日期一律由调用方提供** |
+| 4 | 「报表表主键是 `date + staff_id`」 | 8 张表里只有 3 张成立；`date` 的含义是「查询开始时间」，不是数据日期。**Version 2 仍然是错的**：`staff_attendance` 实际是按 **客服 × 小时**（`date` 是整点对齐的时间戳），`satisfaction.date` 是 `startTime` 的逐字节回显，`staffworklod.date` 恒为 0 → **§6.2 已改写为 9 张报表（另 2 张实时快照同表列出），日期一律由调用方提供** |
 | 5 | 「必须本地持久化」的论证 | 论证是错的（它建立在第 1 条之上），但**结论仍然成立** —— 真正的原因在 §1 核心洞见 |
 | 6 | 未处理 DuckDB 跨进程锁 | 实测：读写锁会阻塞一切，包括只读 |
 | 7 | 「拒绝非 SELECT + 强制 LIMIT」就够了 | 实测：可经 `COPY` / `read_csv` / SSRF 绕过 |
@@ -2113,7 +2115,7 @@ knowledge_categories(           -- 按 robotId 隔离，必须把 robot_id 纳�
 | 风险 | 缓解措施 |
 |---|---|
 | **DuckDB 锁**：`sync` 运行期间 `query` 会被阻塞 | 有界重试 + `store_locked` 状态；skill 会告知同步窗口 |
-| ~~报表粒度未实测~~ | **已实测（2026-09-30，183 次探测）**：10 张报表的粒度**各不相同** —— 多数是每个客服一行，但 **`staff_attendance` 是按客服 × 按小时**，`salaryDetail` 是「一次调用 = 一个客服，且只含窗口的起始日」，而 `data.overview.session` **是实时快照，无法作为历史存储**。`date` 字段在每个接口里含义都不同（恒为 0 / startTime 的回显 / 账号创建时间）→ **日期一律由调用方提供**。见 §6.2 |
+| ~~报表粒度未实测~~ | **已实测（2026-09-30，183 次探测）**：9 张报表的粒度**各不相同** —— 多数是每个客服一行，但 **`staff_attendance` 是按客服 × 按小时**，`salaryDetail` 是「一次调用 = 一个客服，且只含窗口的起始日」，而 `data.overview.session` **是实时快照，无法作为历史存储**。`date` 字段在每个接口里含义都不同（恒为 0 / startTime 的回显 / 账号创建时间）→ **日期一律由调用方提供**。见 §6.2 |
 | ~~限频粒度未知~~ | **已实测**：大约是 **30 秒冷却**，**按接口（路径）**计，不是全局。**不同路径可以连续背靠背调用 7 次** → 报表按**天**轮转，而不是按接口串行 |
 | ~~逐日调用报表的成本~~ | **已更正**：按天轮转后，31 天约 **16 分钟**（原先 2.6 小时的估计错误地假设了串行模型）。完整的一年 365 天仍然需要可中断 + 进度输出 + ETA |
 | **报表时间跨度上限不统一** | 实测：**31 天 / 365 天 / 不限**，共三档，且超限错误码在 `14501` / `14004` / `14500` 之间变化，文案中英混杂 → **CLI 必须按接口注册 `maxWindowDays` 并提前校验**，而不是依赖错误码。`transferHuman` 在 364 天时也会报 `Internal error`（边界不稳定），因此**要留余量，上限压到 ≤360 天**—— ⚠️ **本行与 §7.4.1 的 2026-09-30 二分结论（「不存在边界不稳定」）互斥，两边都自称实测**；且 sync 侧 `transferHuman` 早已 `maxWindowDays: 1` 按天切片，360/365 之争不再是运行时约束。在拿新的复测证据裁决之前，本行按原样保留、**不作为实现依据**（引用方见 §7.3 表与 §7.4.1 注） |

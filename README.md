@@ -1058,7 +1058,7 @@ Skill 化——`skill install`（复制正文 + 建 Agent 链接，幂等，`--d
 ```bash
 npm install
 npm run typecheck         # 类型检查（含测试）
-npm test                  # 运行测试（默认 4 分片并行，本机实测约 6 分半；CI 单片串行，整个 job 约 5 分钟）
+npm test                  # 运行测试（默认 4 分片并行；本机低负载 ≈2.5 分钟、负载高时可到 6 分钟以上；CI 单片串行，整个 job 约 5 分钟）
 
 # ⚠️ 每个分片内部仍是**单进程单 worker**。vitest.config.ts 写死 maxWorkers: 1 +
 #    fileParallelism: false，分片 runner 也照传这两个参数——不要去掉。
@@ -1076,7 +1076,8 @@ QIYU_TEST_HEAP_MB=1024 npm test   # 收紧每片 Node 堆上限（默认 2048）
 
 > **本机负载高时会有假红**：4 分片并行下，个别跑完只要几十毫秒的源码扫描用例（`tests/cli.test.ts`
 > 的分层约束、`tests/store-hint-selection.test.ts` 的漂移守卫）可能被外部占满的 CPU/磁盘拖过自己的
-> 超时（2026-12-15 实测：同一棵树上 4 片跑出两条 `Test timed out`，隔离单跑这两条分别是 12ms / 80ms）。
+> 超时（2026-12-15 实测：同一棵树上 4 片跑出两条 `Test timed out`，隔离单跑这两条分别是 12ms / 80ms；
+> 负载回落到 loadavg ≈10 后同一棵树 4 片 145s 全绿）。
 > 这类失败先看是不是超时、再用 `QIYU_TEST_SHARDS=2 npm test` 或等负载降下来复跑；**不要靠抬高
 > 超时把它盖过去**。负载高时 2 片可能比 4 片更快也更稳（2026-12-15 同一棵树实测：4 片 382s
 > 且两处超时，2 片 282s 全绿）。CI 用 `QIYU_TEST_SHARDS=1` 单片串行（见下）——本机结果有疑问时以 CI 为准。
