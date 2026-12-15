@@ -364,13 +364,24 @@ function writeSnapshotOrFail(opts: {
   }
 }
 
-/** 合并后的必填字段校验（spec §5.1 第 4 步）：只有「flag 没给且当前值缺失/null」才拒发。 */
+/** 合并后必填字段校验（spec §5.1 第 4 步）：只有「flag 没给且当前值缺失/null」才拒发。 */
 function incompleteSourceFail(missing: string[]): number {
   return fail({
     code: 'incomplete_source', kind: 'param', retryable: false,
     message: `当前知识条目缺少合并后必填字段：${missing.join('、')} —— 整单拒发，未发出任何写请求`,
     hint: '读-改-写需要完整对象：请用对应 flag 显式指定缺失字段后重试',
   })
+}
+
+/** 合并后答案长度校验（spec §5.1 表格：合并值 ≤3500）：旧值超长时拒发，要求显式 --answer。 */
+function mergedAnswerLengthFail(answer: unknown): number | undefined {
+  if (typeof answer !== 'string') return undefined
+  const len = [...answer].length
+  if (len <= MAX_ANSWER_LEN) return undefined
+  return usageFail(
+    `当前条目的 answer 超长：${len} 字符，上限 ${MAX_ANSWER_LEN}（合并后必填校验）——`
+    + '请用 --answer 显式给出不超过上限的文本后重试（未发出任何写请求）',
+  )
 }
 
 function mergedMissing(
@@ -488,7 +499,7 @@ export function kbDeleteFieldNotes(): Record<string, string> {
       + '内容变了会重新确认。覆盖边界：只覆盖 getDetail 可见字段（含 updateTime），连 updateTime 都不变的不可见变更'
       + '（例如只改有效期窗口）检测不到，指纹只比对发送前重新读取的内容，N 次读取之间及读取后到删除请求之间的并发修改'
       + '没有服务端版本条件可检测（API 无版本字段）',
-    result: '按响应形状判定重组的删除结果。仅当载荷是整数数组且元素全部在请求 id 集合内才给 status:ok，'
+    result: '按响应形状判定重组的删除结果。仅当载荷是整数数组、无重复、数量不超过请求数且元素全部在请求 id 集合内才给 status:ok，'
       + '其余形状一律 status:unknown 并附 warning —— 绝不把未知结果报告成全部成功',
     'result.status': 'ok = 响应形状可判定（failed 是失败 id 列表，空数组 = 全部成功）。'
       + 'unknown = 形状不符合预期或载荷缺失，无法判定哪些删除成功',
@@ -649,6 +660,8 @@ export async function kbEdit(argv: string[], usageText: string): Promise<number>
   const nextCategory = hasCategory ? categoryIdFlag : snap.categoryId
   const missing = mergedMissing(nextName, nextAnswer, nextValidity, nextCategory)
   if (missing.length > 0) return incompleteSourceFail(missing)
+  const answerLenFail = mergedAnswerLengthFail(nextAnswer)
+  if (answerLenFail !== undefined) return answerLenFail
 
   const body: Record<string, unknown> = {
     id: knowledgeId, robotId, name: nextName, answer: nextAnswer,
@@ -808,6 +821,8 @@ export async function kbEditNosim(argv: string[], usageText: string): Promise<nu
   const nextCategory = hasCategory ? categoryIdFlag : snap.categoryId
   const missing = mergedMissing(nextQuestion, nextAnswer, nextValidity, nextCategory, 'question')
   if (missing.length > 0) return incompleteSourceFail(missing)
+  const answerLenFail = mergedAnswerLengthFail(nextAnswer)
+  if (answerLenFail !== undefined) return answerLenFail
 
   const body: Record<string, unknown> = {
     id: knowledgeId, robotId, question: nextQuestion, answer: nextAnswer,
@@ -1113,13 +1128,15 @@ export async function kbDelete(argv: string[], usageText: string): Promise<numbe
   let result: Record<string, unknown>
   let warning: string | undefined
   if (Array.isArray(payload) && payload.every((x) =>
-    typeof x === 'number' && Number.isInteger(x) && requestedSet.has(x))) {
+    typeof x === 'number' && Number.isInteger(x) && requestedSet.has(x))
+    && new Set(payload as number[]).size === payload.length
+    && payload.length <= ids.length) {
     const failed = payload as number[]
     result = { status: 'ok', requested: ids.length, deleted: ids.length - failed.length, failed }
   } else {
     result = { status: 'unknown' }
     warning = '写响应未实测，无法判定哪些删除成功——用 kb search/detail 复核'
-      + '（响应形状不符合「失败 id 的整数数组且全部在请求集合内」的预期）'
+      + '（响应形状不符合「失败 id 的整数数组、无重复、数量不超过请求数且全部在请求集合内」的预期）'
   }
 
   return ok({ data: r.payload ?? null }, {

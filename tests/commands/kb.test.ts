@@ -4,7 +4,7 @@
 // fetch 打桩 + spy stdout/stderr。全程不打真实七鱼服务：fetch 被 `vi.stubGlobal` 替换。
 import { describe, expect, vi, beforeEach, afterEach } from 'vitest'
 import { it, captureSinks } from '../helpers/capture.js'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { kbCommand } from '../../src/commands/kb.js'
@@ -523,6 +523,29 @@ describe('kb edit', () => {
     expect(String(errorOf().message)).toContain('answer')
   })
 
+  it('当前条目 answer 超 3500 且未点名 --answer → 退出 2 零写（合并后长度校验）', async () => {
+    const longDetail = { ...DETAIL, answer: 'x'.repeat(3501) }
+    const spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: longDetail } : EDIT_OK))
+    expect(await kbCommand([...editBase, '--category-id', '7'])).toBe(2)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
+    expect(err).toContain('超长')
+    expect(err).toContain('3500')
+  })
+
+  it('已存在快照目录权限过宽（0755）→ 退出 1 零写，不自行 chmod 用户目录', async () => {
+    if (process.platform === 'win32') return
+    const wideDir = join(home, 'wide-snapshots')
+    mkdirSync(wideDir, { recursive: true })
+    chmodSync(wideDir, 0o755)
+    vi.stubEnv('QIYU_SNAPSHOT_DIR', wideDir)
+    const spy = stubRoutes(detailOrEdit)
+    expect(await kbCommand([...editBase, '--question', '新问题', '--yes'])).toBe(1)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
+    expect(errorOf().code).toBe('snapshot_write_failed')
+    expect(String(errorOf().message)).toContain('权限过宽')
+    expect(statSync(wideDir).mode & 0o777).toBe(0o755)
+  })
+
   it('--answer "" 是显式改动项（空串允许）；changed 与 from 比较', async () => {
     stubRoutes(detailOrEdit)
     expect(await kbCommand([...editBase, '--answer', ''])).toBe(4)
@@ -613,6 +636,15 @@ describe('kb edit-nosim', () => {
     expect(await kbCommand([...nosimBase, '--clear-answers'])).toBe(2)
     expect(spy).not.toHaveBeenCalled()
     expect(err).toContain('channel-answer')
+  })
+
+  it('当前条目 answer 超 3500 → 退出 2 零写（合并后长度校验）', async () => {
+    const longDetail = { ...DETAIL, answer: 'x'.repeat(3501) }
+    const spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: longDetail } : NOSIM_OK))
+    expect(await kbCommand([...nosimBase, '--clear-answers', '--category-id', '7'])).toBe(2)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
+    expect(err).toContain('超长')
+    expect(err).toContain('3500')
   })
 
   it('--yes：body 用 question 键（不是 name）；--answers-json 原样透传；ruleType 固定 1；snapshot 落盘', async () => {
@@ -923,11 +955,26 @@ describe('kb delete', () => {
     }
   })
 
+  it('响应形状：重复失败 id / 失败数超过请求数 → unknown（不输出负数 deleted）', async () => {
+    for (const raw of [{ code: 200, data: [9, 9] }, { code: 200, data: [12, 9, 9] }]) {
+      out = ''; __resetBuckets()
+      const spy = stubRoutes((path, body) => (path === WRITE_PATHS.detail ? detailById(body) : raw))
+      expect(await kbCommand([...deleteBase, '--knowledge-id', '12', '--knowledge-id', '9',
+        '--confirm-delete', '2', '--confirm-snapshot', HASH_2IDS, '--yes']), JSON.stringify(raw)).toBe(0)
+      expect(pathsOf(spy), JSON.stringify(raw)).toEqual([WRITE_PATHS.detail, WRITE_PATHS.detail, WRITE_PATHS.delete])
+      const r = meta().result as Record<string, unknown>
+      expect(r, JSON.stringify(raw)).toEqual({ status: 'unknown' })
+      expect(r).not.toHaveProperty('deleted')
+      expect(String(meta().warning)).toContain('无法判定')
+    }
+  })
+
   it('快照文件独占创建：同名已存在 → 追加 -2 后缀，绝不覆盖既有恢复记录', async () => {
     const fixed = Date.UTC(2026, 11, 16, 2, 3, 4, 5)
     const hash = computeSnapshotHash(1000001, 'default', [{ id: 9, data: DETAIL }])
     const dir = join(home, 'snapshots')
-    mkdirSync(dir, { recursive: true })
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    chmodSync(dir, 0o700) // 现有目录也必须 0700（产品判据）；夹具不依赖宿主 umask
     const existing = join(dir, snapshotFileName(fixed, hash.slice(0, 8)))
     writeFileSync(existing, 'OLD')
     vi.spyOn(Date, 'now').mockReturnValue(fixed)

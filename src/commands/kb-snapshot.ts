@@ -10,7 +10,7 @@
 //   · writeSnapshotFile：目录 0700、文件 0600、`wx` 独占创建（EEXIST 追加 -2/-3… 绝不覆盖既有
 //     恢复记录）、写完 fsync 文件（POSIX 另 fsync 父目录）；任一步失败清理残留并抛错（调用方拒发）。
 import { createHash } from 'node:crypto'
-import { closeSync, fsyncSync, mkdirSync, openSync, unlinkSync, writeSync } from 'node:fs'
+import { closeSync, fsyncSync, mkdirSync, openSync, statSync, unlinkSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { nonEmptyValue } from '../core/config.js'
@@ -91,6 +91,18 @@ export function writeSnapshotFile(opts: WriteSnapshotInput): string {
   const nowMs = opts.nowMs ?? Date.now()
   const dir = opts.dir ?? snapshotDir()
   mkdirSync(dir, { recursive: true, mode: 0o700 })
+  // mkdir 的 mode 只对新建目录生效；已存在目录若权限过宽（group/other 有任何位）就拒写，
+  // 不自行 chmod（QIYU_SNAPSHOT_DIR 可能指向用户的共享目录）。POSIX 位在 Windows 上无意义，跳过。
+  if (process.platform !== 'win32') {
+    const st = statSync(dir)
+    if (!st.isDirectory()) throw new Error(`快照目录不是目录：${dir}`)
+    if ((st.mode & 0o077) !== 0) {
+      throw new Error(
+        `快照目录权限过宽（${(st.mode & 0o777).toString(8)}，要求 0700），拒绝写入：${dir}`
+        + ' —— 请 chmod 700 该目录或改用新的 QIYU_SNAPSHOT_DIR',
+      )
+    }
+  }
   const content = {
     captured_at: new Date(nowMs).toISOString(),
     endpoint: opts.endpoint,
