@@ -46,7 +46,7 @@
 - 本地数据仓库：DuckDB（默认），外部数据库可选
 - 同步引擎：增量 + 全量重同步 + 断点续传 + 单写者并发模型
 - **同步范围**：
-  - 维度表：`staff`、`staff_groups`、`staff_group_members`、`tags`、`ticket_categories`、`ticket_templates`、`ticket_template_fields`（⚠️ 2026-12-15 核实：`tags` 表在 V1 已建，但 `sync tasks` **没有**对应任务、`sync run` 不会填充它——`tag.all` 只是可调接口，不是同步数据集 id，见 `src/sync/tasks/dim.ts` 头注；其余 6 张都有快照任务）
+  - 维度表：`staff`、`staff_groups`、`staff_group_members`、`tags`、`ticket_categories`、`ticket_templates`、`ticket_template_fields`（⚠️ 2026-12-15 核实：`tags` 表在 V1 已建，但 `sync tasks` **没有**对应任务、`sync run` 不会填充它——`tag.all` 只是可调接口，不是同步数据集 id，见 `src/sync/tasks/dim.ts` 头注（该头注只声明「没有任务声明它」，不承诺接线）；其余 6 张都有快照任务）
   - 报表：**9 张报表 + 2 张实时快照**（见 §6.2；其中座席考勤在传入 `startTime` 时是**座席 × 小时**，不传时是**座席 × 天**，而 2 张实时数据是**无法回补的快照**）
   - **会话明细 `sessions`（不含 `messages`）** —— **同时覆盖人工客服与机器人会话**，其中机器人约占 68%，按 `session_type` 分支处理（§7.5）
   - **机器人知识库**：`knowledge_items`（截至 2026-09-30 为 12778 行 —— 见 §10.5 的漂移说明，覆盖全部 5 个机器人）+ `knowledge_points`（309 行）+ `knowledge_categories`（按 robotId 隔离）。**只读**，见 §10.5
@@ -2095,7 +2095,7 @@ knowledge_categories(           -- 按 robotId 隔离，必须把 robot_id 纳�
 | 1 | 「报表的 5 分钟限频是硬约束」 | **错。** 5 分钟间隔只存在于呼叫中心接口；6 个在线报表接口完全没有文档记载的限频。而且 Version 1 自己的 §7.3 表格是对的 —— 是 §1/§7.4 与之矛盾 |
 | 2 | 「14 种响应信封」 | 实际是 **26** 种顶层 key 组合 / **40** 种 key+type 签名 |
 | 3 | 「154 个接口全部可达」 | 实际**可对外调用的只有 132 个** / 共 150 个 / 17 个结构上不可调用 + 1 条坏路径 |
-| 4 | 「报表表主键是 `date + staff_id`」 | 8 张表里只有 3 张成立；`date` 的含义是「查询开始时间」，不是数据日期。**Version 2 仍然是错的**：`staff_attendance` 实际是按 **客服 × 小时**（`date` 是整点对齐的时间戳），`satisfaction.date` 是 `startTime` 的逐字节回显，`staffworklod.date` 恒为 0 → **§6.2 已改写为 9 张报表（另 2 张实时快照同表列出），日期一律由调用方提供** |
+| 4 | 「报表表主键是 `date + staff_id`」 | 8 张表里只有 3 张成立；`date` 的含义是「查询开始时间」，不是数据日期。**Version 2 仍然是错的**：`staff_attendance` 实际是按 **客服 × 小时**（`date` 是整点对齐的时间戳；需传 `startTime`，省略则天粒度，见 §6.2），`satisfaction.date` 是**窗口起点向下取整到当天零点**（早期版本写的「`startTime` 逐字节回显」不准确，见 §6.2 逐接口表），`staffworklod.date` 恒为 0 → **§6.2 已改写为逐表粒度（2026-10-30 时写作「10 张表」——该计数本身有误；2026-12-15 复核为 9 张报表 + 2 张实时快照，见 §6.2 修正注），日期由调用方按窗口提供（例外：`staff_attendance` 的 `stat_date` 由本行 `hour_ts` 推导，不受窗口起点约束）** |
 | 5 | 「必须本地持久化」的论证 | 论证是错的（它建立在第 1 条之上），但**结论仍然成立** —— 真正的原因在 §1 核心洞见 |
 | 6 | 未处理 DuckDB 跨进程锁 | 实测：读写锁会阻塞一切，包括只读 |
 | 7 | 「拒绝非 SELECT + 强制 LIMIT」就够了 | 实测：可经 `COPY` / `read_csv` / SSRF 绕过 |
