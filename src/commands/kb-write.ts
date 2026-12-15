@@ -14,7 +14,7 @@ import type { EndpointSpec } from '../core/registry/index.js'
 import { call } from '../core/http.js'
 import type { CallResult } from '../core/http.js'
 import { parseTimePoint } from '../core/time.js'
-import { nonEmptyValue } from '../core/config.js'
+import { resolveProfileName } from '../core/config.js'
 import type { QiyuError } from '../core/errors.js'
 import type { Credentials } from '../core/credentials.js'
 import { currentCredentialEnv, profileFlagProblem, resolveCredentialsUsingFile } from './credentials-source.js'
@@ -200,8 +200,7 @@ function parseAnswersFlags(parsed: ParsedValueFlags): unknown[] | undefined {
 }
 
 function profileLabelOf(profileInput: string | undefined): string {
-  if (profileInput !== undefined) return profileInput
-  return nonEmptyValue(process.env.QIYU_PROFILE) ?? 'default'
+  return resolveProfileName({ flag: profileInput, envProfile: process.env.QIYU_PROFILE }).name
 }
 
 /** 凭证档位前置校验 + 凭证解析（spec §4.7）；返回 exit 时调用方直接返回该退出码。 */

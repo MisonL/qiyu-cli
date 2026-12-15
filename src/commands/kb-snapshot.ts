@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto'
 import { closeSync, fsyncSync, mkdirSync, openSync, unlinkSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { nonEmptyValue } from '../core/config.js'
 
 /** 对象键递归排序（不直接赋值，避免 `__proto__` 这类 own key 被 setter 吞掉）。 */
 function sortKeys(v: unknown): unknown {
@@ -55,8 +56,8 @@ export function snapshotContentHash8(
 
 /** 快照目录：`QIYU_SNAPSHOT_DIR`（未设或空串时回落 `~/.qiyu/snapshots`，同 shell `${VAR:-默认}`）。 */
 export function snapshotDir(): string {
-  const env = process.env.QIYU_SNAPSHOT_DIR
-  if (env !== undefined && env !== '') return env
+  const env = nonEmptyValue(process.env.QIYU_SNAPSHOT_DIR)
+  if (env !== undefined) return env
   return join(homedir(), '.qiyu', 'snapshots')
 }
 
