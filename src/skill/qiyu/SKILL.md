@@ -87,7 +87,9 @@ qiyu sync status
 | 月报：按月同步 + 自定义字段分布 + 覆盖自检 | 本地同步库（按月便捷入口） | `qiyu query --custom-field <字段名> --month <YYYY-MM>`（覆盖自检用 `qiyu sync coverage --table <表> --month <YYYY-MM>`） |
 | 需要 JOIN、跨表聚合，受约束查询表达不了 | 本地同步库（只读 SQL） | `qiyu query --sql <SQL>` |
 | 刚刚发生的事、单条记录明细 | 实时 API | `qiyu api list` 找接口 → `qiyu api call <接口id>` |
-| 知识库检索/看一条知识/看分类树（实时） | 实时 API（知识库语义命令） | `qiyu kb search`（三条子命令，见 `qiyu kb detail --help`） |
+| 知识库检索/看一条知识/看分类树（实时） | 实时 API（知识库语义命令，只读） | `qiyu kb search`（另有 detail/categories，见 `qiyu kb detail --help`） |
+| 知识库答复查询/常用问题/关联问题/分类热门（实时） | 实时 API（kb 语义读 4 条，只读、无 `--yes`） | `qiyu kb answer`（另有 common/associate/hot，见 `qiyu kb answer --help`） |
+| 知识库新增/修改/改规则答案/删除标准问题（5 条语义命令） | 实时 API（kb 写命令，--yes 门禁 + preview/snapshot/changes） | `qiyu kb add --help`（另有 edit/edit-nosim/channel-answer/delete） |
 | 只有人名/组名，要拿 id 去查或指派 | 本地同步库（名称解析，零外呼） | `qiyu resolve --name <名字>` |
 | 工单检索/详情/操作日志/保存视图（列表、筛选器、计数，实时） | 实时 API（ticket 读命令，只读、无 `--yes`） | `qiyu ticket search`（另有 get/logs/list/filters/count，见 `qiyu ticket search --help`） |
 | 工单的建/回/关/重开/转交/认领/改字段/催单/关注（10 条语义命令） | 实时 API（ticket 写命令，--yes 门禁 + preview） | `qiyu ticket create`（另有 reply/finish/reopen/transfer/apply/modify/reminder/followers/batch-modify，见 `qiyu ticket create --help`） |
@@ -106,10 +108,22 @@ qiyu sync status
 - **名字 → id 一律走 `qiyu resolve`**，不要自己拼 SQL 从本地表里取第一个同名行：它按
   「username 优先、展示名歧义即返回候选」的口径解析，重名时返回 `kind: ambiguous` +
   `candidates`——把候选原样交给人类选定，**不要自行选择**（见 errors.md）。
-- 知识库结论要分清口径：`qiyu kb search` 等三条命令是**实时**通道（只查标准问题、不按启用状态过滤、
+- 知识库结论要分清口径：`qiyu kb search` 等三条只读检索命令是**实时**通道（只查标准问题、不按启用状态过滤、
   响应没有 `total`/`isEnd`）；本地的知识库表是**企业级全量并集**，且「行数 ≠ 知识条数」
   （相似问占多数，见 metrics.md）。两者不要互相推断。
-- `qiyu kb search` / `qiyu kb detail` / `qiyu kb categories` 都要求 `--robot-id`，该编号必须由人类提供（见 setup.md）。
+- `qiyu kb search` / `qiyu kb detail` / `qiyu kb categories` / `qiyu kb answer` / `qiyu kb hot` 与写族五条都要求 `--robot-id`，该编号必须由人类提供（见 setup.md）；语义读的 `qiyu kb common` / `qiyu kb associate` 的 `--robot-id` 可选。
+- **知识库写操作优先用 `qiyu kb add` / `edit` / `edit-nosim` / `channel-answer` / `delete` 五条语义子命令，不要用 `api call` 手拼知识库写接口**。六条纪律：
+  ① 未给 `--yes` 时**不发写请求**，返回退出码 4 + `kind: needs_confirmation`：`error.preview` 是将要发送的完整请求体；`edit` / `edit-nosim` 另带 `error.snapshot`（写前 `getDetail` 原样载荷）与 `error.changes`（只列显式点名字段的旧→新）；`delete` 带 `error.snapshot` 与 `error.snapshot_hash`；显式给了 `--profile` 时另带 `error.profile`。把 preview、目标与档位复述给人类，得到许可后才加 `--yes`，**绝不自动追加**；
+  ② `edit` / `edit-nosim` 是读-改-写：**未点名的字段按 `--yes` 那次发送前最新读取的 `getDetail` 回填**（不是预览时的旧值），确认期间别人改过的字段不会被覆盖；必须至少点名一个改动项；`edit-nosim` 的 `--question` 对应写体 `question`、`edit` 对应 `name`；`edit` 的 similars 三态：`--similar` 替换 / `--clear-similars` 清空 / 都不给不发送该字段；`edit-nosim` 与 `channel-answer` 必须显式二选一 `--answers-json` 或 `--clear-answers`（`[]` 会**清空**全部规则答案，不是无操作）；
+  ③ `delete` 必须 `--confirm-delete <n>`（等于 `--knowledge-id` 个数，1..10 个且不重复）；`--yes` 的同一调用还必须带 `--confirm-snapshot <hash>`（取上一次 `needs_confirmation` 的 `error.snapshot_hash`）。确认后内容变化会再退出 4 并给出新 hash，**必须重新交给人类确认**；成功输出的 `meta.result.status` 为 `ok` 才可断言删除结果，`unknown` 表示响应形状不可判定、**不得当作全部成功**，用 `qiyu kb search` / `qiyu kb detail` 复核；
+  ④ 写前快照：`edit` / `edit-nosim` / `channel-answer` / `delete` 在发写请求前把 `getDetail` 原样载荷落盘到 `~/.qiyu/snapshots/`（可用环境变量 `QIYU_SNAPSHOT_DIR` 改目录），**落盘失败即拒发**；成功输出的 `meta.snapshot` 已净化（控制字符显示为 `·`），`meta.snapshot_file` 指向的快照文件是**原值**（含客户内容，转述前当心）；
+  ⑤ 时间字段只收绝对形态（`YYYY-MM-DD` 或完整 ISO 8601；拒绝 `7d` / `yesterday` 这类相对写法），`--effective-time` 与 `--failure-time` 必须成对且后者更晚；`getDetail` 不返回原有效期窗口，**两个都不给时服务端对原窗口怎么处理没有文档依据**（可能变成永久有效），需要保留窗口时先向人类说明并用 `qiyu kb detail` 复核；
+  ⑥ 写端点响应信封从未实测：`ok:true` 只代表 HTTP 200 且宽松解包成功，写完**必须**用 `qiyu kb search` / `qiyu kb detail` 复核，并沿用同一 `--profile` / `QIYU_PROFILE` / 环境凭证；新增/修改/删除限频 1 次/秒（规则答案两条 10 次/秒），被限流按 `retry_after` 退避，不要连打。
+- **知识库机器人语义读优先用 `qiyu kb answer` / `common` / `associate` / `hot` 四条只读命令（无 `--yes`），不要用 `api call` 手拼**。口径：
+  `qiyu kb answer` 是完全匹配——多一个字都不命中，机器人会怎么答这个问题只由它支撑，空结果仍是退出码 0（`meta.not_found: true` + `meta.warning`），不代表没有相似知识；
+  `qiyu kb common`（咨询引导常用问题）与 `qiyu kb associate`（按访客输入关联问题）是引导/推荐，不是答复承诺；
+  `qiyu kb hot` 返回分类热门排行，默认近 6 天窗口（`--category-name` 1..5 级、`--limit` 默认 10 上限 1000），空数组仍是退出码 0（`meta.not_found: true` + `meta.warning`），只说明**该窗口没有使用记录**，不等于该分类没有知识；
+  四条命令不打开本地库（`--db`/`--backend` 被叶级拒绝）；`common` / `associate` 未实测限流，不要连续高频打；字段释义见各自 `--help` 输出的 `meta.field_notes`。
 - **工单查询优先用 `qiyu ticket search` 等读族六条（search/get/logs/list/filters/count，实时只读、无 `--yes`），不要用 `api call` 手拼 ticket 读接口**。search 的创建/操作两条时间轴、op 轴的成对与跨度纪律由命令校验（手拼 body 会把 `opEnd:0`、倒序对发出去并拿到合法的全量响应）；分页与限流口径见 `qiyu ticket search --help`。
 - **工单写操作优先用 `qiyu ticket create` 等 10 条语义子命令，不要用 `api call` 手拼 ticket 写接口**。四条纪律：
   ① 未给 `--yes` 时命令**不发请求**，返回退出码 4 + `error.preview`（将要发送的完整请求体；

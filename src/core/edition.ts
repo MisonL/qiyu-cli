@@ -59,8 +59,13 @@
  *     PII 脱敏口径（`--no-mask` 才拿原值）。**必须递增**：旧 CLI 没有 `session` 组，
  *     新正文会把 Agent 引向不存在的入口，且旧版本不知道「响应里 PII 默认已打码」——
  *     Agent 会把 `138****8000` 当成真实号码转述给用户。
+ *   · 12 —— 2026-12-15：知识库写命令族与机器人语义读。`SKILL.md` 路由表新增 kb 写族
+ *     （5 条，--yes 门禁 + preview/changes/snapshot/snapshot_hash）与语义读四命令
+ *     （answer/common/associate/hot），`errors.md` 的 needs_confirmation 补齐 kb 写族
+ *     字段与删除指纹流程。**必须递增**：旧 CLI 没有这些入口、旧正文不知道确认信封与
+ *     写前快照/内容指纹流程，Agent 会把写命令当成不存在或跳过复核。
  */
-export const SKILL_CONTRACT_VERSION = 11
+export const SKILL_CONTRACT_VERSION = 12
 
 /** 包版本占位值；构建期被 copy-assets.mjs 替换为 package.json 的 version。 */
 export const PACKAGE_VERSION = '0.0.0-dev'

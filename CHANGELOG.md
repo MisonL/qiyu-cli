@@ -19,6 +19,14 @@
   flag、上游正文不回显）；`queue` 按组名解析时与凭证同一 `--profile` 档并做归属披露；数字 id
   路径零开库。Skill 正文契约升到 11。⚠️ `session messages` 的 `msg` 消息正文默认**不**脱敏
   （命令的存在意义；`meta.warnings` 恒含正文警告）——它是本族脱敏的明确例外。
+- **知识库写命令族与机器人语义读**（2026-12-15/16）：`qiyu kb add|edit|edit-nosim|channel-answer|delete`
+  五条写命令（不可逆、`--yes` 门禁，未确认返回退出码 4 + `preview`；`edit`/`edit-nosim` 读-改-写并带
+  `changes` 与 `snapshot`；`channel-answer` 只改规则答案；`delete` 带数量门禁 `--confirm-delete`
+  与内容指纹 `--confirm-snapshot` 重新确认；写前快照落盘失败即拒发；写端点信封未实测、写后须只读复核）
+  与 `qiyu kb answer|common|associate|hot` 四条只读语义命令（`answer` 完全匹配答复、`hot` 近 6 天窗口）。
+  两族复用 `assertNoControlChars`（键+值控制字符扫描，写族零 HTTP 拒发）；成功/错误信封里的 `snapshot`
+  经 `sanitizeDeepForOutput` 净化（C1 控制字符显示为 `·`），快照文件保留原值。Skill 正文契约升到 12，
+  命令树 48 → 57。
 
 ### 修复
 

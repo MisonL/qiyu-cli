@@ -154,6 +154,12 @@ describe('skill 文档', () => {
         file: 'SKILL.md',
         pattern: /`qiyu session get <session-id>`/,
       },
+      {
+        since: 12,
+        name: '知识库写命令族与语义读：路由表指向 kb 写族（--yes 门禁 + preview/snapshot/changes）与读四命令',
+        file: 'SKILL.md',
+        pattern: /知识库写操作优先用 `qiyu kb add`/,
+      },
     ]
 
     it('标记条数 == 契约号 - 1（版本 1 为初版，无标记）', () => {

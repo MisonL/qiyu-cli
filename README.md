@@ -385,6 +385,27 @@ qiyu kb search --robot-id <id> [--keyword <词>] [--category-id <id>] [--page-si
 qiyu kb detail --robot-id <id> --knowledge-id <id>
                                      知识库条目详情（knowledgeId 只接受标准问 id）
 qiyu kb categories --robot-id <id>   知识库分类树（按 robotId 隔离）
+qiyu kb answer --robot-id <id> --question <文本>
+                                     完全匹配标准问题并取答复（机器人怎么答这个问题只由它支撑）
+qiyu kb common [--robot-id <id>] [--from-type <类型>]
+                                     咨询引导常用问题（原载荷透传，不误判 not_found）
+qiyu kb associate --content <文本> [--robot-id <id>]
+                                     按访客输入关联问题（咨询引导，不等于答复）
+qiyu kb hot --robot-id <id> --category-name <分类名>... [--limit <n>]
+                                     分类热门问题排行（1..5 级；limit 默认 10 上限 1000；空数组 = 近 6 天无使用记录）
+qiyu kb add --robot-id <id> --question <文本> --answer <文本> --category-id <id>
+                                     新增标准问题（--similar 可重复 ≤200 条且每条 ≤50 字符，
+                                     --answer ≤3500，--validity-switch 默认 1；--yes 门禁 + preview）
+qiyu kb edit --robot-id <id> --knowledge-id <id>
+                                     读-改-写标准问题（未点名字段按最新 getDetail 回填；
+                                     similars 三态：--similar 替换 / --clear-similars 清空 / 都不给不发送）
+qiyu kb edit-nosim --robot-id <id> --knowledge-id <id> (--answers-json <JSON数组> | --clear-answers )
+                                     读-改-写并联合提交规则答案（写侧字段名 question；规则答案二选一必填）
+qiyu kb channel-answer --robot-id <id> --knowledge-id <id> (--answers-json <JSON数组> | --clear-answers )
+                                     只改渠道规则答案（ruleType 固定 1；发送前 getDetail 取快照）
+qiyu kb delete --robot-id <id> --knowledge-id <id>... --confirm-delete <n>
+                                     批量删除标准问题（1..10 个且不重复；首次 preview 给
+                                     snapshot_hash，--yes 重跑须带 --confirm-snapshot，内容变化会重新确认）
 qiyu resolve --name <名字> [--by auto|username|realname|nickname]
                                      名字 → id（客服/客服组；本地库零外呼，重名返回候选不替你选）
 qiyu ticket search [--since T] [--until T] [--op-since T] [--op-until T] [--status n]
@@ -1031,8 +1052,12 @@ body 分级校验：`api call` 的 `--body` 与注册表参数表比对——缺
 （三层只读沙箱、默认脱敏、时间列三形态语义化、`-1` 哨兵呈现、声明与观测分离）。
 只读语义层——`kb search` / `kb detail` / `kb categories`（知识库实时通道，带上 §10.5 的护栏：
 翻页无 `total`/`isEnd`、pageSize 实测上限 200、相似问 id 静默空返回转显式 `not_found`、
-`robotId` 在 getDetail 不校验的图例说明）与 `resolve`（名字 → id：username 优先、
+`robotId` 在 getDetail 不校验的图例说明）、机器人语义读 4 条（`kb answer` 完全匹配答复、
+`kb common` / `kb associate` 咨询引导、`kb hot` 分类热门排行近 6 天窗口）与 `resolve`（名字 → id：username 优先、
 展示名/组名歧义时返回 `kind: ambiguous` + `candidates`，**绝不静默取第一个**；本地库零外呼）。
+知识库写命令族 5 条（`kb add` / `edit` / `edit-nosim` / `channel-answer` / `delete`，不可逆、
+`--yes` 门禁 + `preview`/`changes`/`snapshot`/`snapshot_hash`；写前快照落盘失败即拒发；
+`delete` 带数量门禁与内容指纹重新确认；写端点信封未实测、写后用只读命令复核）。
 实时命令族——工单读族 6 条（`ticket search` / `get` / `logs` / `list` / `filters` / `count`，
 实时只读、无 `--yes`；`search` 带双时间轴语义校验）与写族 10 条（`create` / `reply` /
 `finish` / `reopen` / `transfer` / `apply` / `modify` / `reminder` / `followers` /
@@ -1040,7 +1065,7 @@ body 分级校验：`api call` 的 `--body` 与注册表参数表比对——缺
 会话读族 7 条（`session get` / `messages` / `live` / `queue` / `categories` / `template` /
 `evaluation`，只读、默认 PII 脱敏——`session messages` 的 msg 正文是明确例外，默认不脱敏；
 除 `queue` 按组名解析外不打开本地库）。
-工单写族随 0.7.3 发布；工单读族与会话读族在 main 上已交付、**尚未发布**。
+工单写族随 0.7.3 发布；工单读族、会话读族与知识库写命令族/语义读在 main 上已交付、**尚未发布**。
 Skill 化——`skill install`（复制正文 + 建 Agent 链接，幂等，`--dry-run` 只算计划）/
 `skill check`（校验正文引用的命令、flag、错误 `kind` 与位置参数取值是否与 CLI 契约一致，
 并拒绝正文里硬编码表名或完整 SQL 关键字序列；`--installed`/`--compare` 改基准；

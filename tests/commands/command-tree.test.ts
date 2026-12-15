@@ -15,6 +15,7 @@ import { resolveCommand } from '../../src/commands/resolve.js'
 import { ticketCommand } from '../../src/commands/ticket.js'
 import { sessionCommand } from '../../src/commands/session.js'
 import { TICKET_READ_SPECS } from '../../src/commands/ticket-read.js'
+import { KB_WRITE_SPECS } from '../../src/commands/kb-write.js'
 import { SKILL_SPECS } from '../../src/commands/skill-specs.js'
 import { DB_PATH_HELP } from '../../src/commands/store-flags.js'
 import { run } from '../../src/cli.js'
@@ -62,7 +63,7 @@ describe('--db 的相对路径语义必须在各命令 --help 里写明（2026-1
 })
 
 describe('COMMAND_TREE', () => {
-  it('覆盖全部 41 条叶命令（含 skill 三条、auth 两条、kb 三条、resolve 一条、ticket 十六条、sync 七条）', () => {
+  it('覆盖全部 57 条叶命令（含 skill 三条、auth 两条、kb 十二条、resolve 一条、ticket 十六条、sync 七条）', () => {
     // 16 → 19：`skill install/check/where` 是 cli.ts 正式注册的真实命令，此前不在树里，
     // 正文写 `` `qiyu skill install` `` 会被 check 判 unknown_command、退 1（假阳性）。
     // 19 → 20：G1 交付 `auth login`（此前只有 `auth whoami`）。
@@ -72,9 +73,11 @@ describe('COMMAND_TREE', () => {
     // 34 → 35：2026-12-04 月报取数 —— `sync coverage`（本地覆盖自检）。
     // 35 → 41：2026-12-10 工单实时读族 —— search/get/logs/list/filters/count。
     // 41 → 48：2026-12-10 会话实时读族 —— get/messages/live/queue/categories/template/evaluation。
+    // 48 → 57：2026-12-15 知识库写命令族与语义读 —— kb 3 → 12（写 5 + 语义读 4）。
     expect(paths).toEqual([
       'api call', 'api list', 'api schema', 'auth login', 'auth whoami', 'db describe', 'db tables',
-      'kb categories', 'kb detail', 'kb search',
+      'kb add', 'kb answer', 'kb associate', 'kb categories', 'kb channel-answer', 'kb common',
+      'kb delete', 'kb detail', 'kb edit', 'kb edit-nosim', 'kb hot', 'kb search',
       'query', 'resolve',
       'session categories', 'session evaluation', 'session get', 'session live', 'session messages',
       'session queue', 'session template',
@@ -154,11 +157,14 @@ describe('COMMAND_TREE', () => {
     // 按**完整子命令路径**选声明文件，不按顶层命令名一刀切 —— 否则读族的
     // `--since`/`--ticket-id` 会去 `ticket.ts` 里找字面量，必然假红。
     const readPaths = new Set(TICKET_READ_SPECS.map((s) => s.path.join(' ')))
+    // kb 写族五条的 flag 声明在 `kb-write.ts`（与读族 `kb.ts` 分文件、同属 kb 命令组）。
+    const kbWritePaths = new Set(KB_WRITE_SPECS.map((s) => s.path.join(' ')))
     for (const s of COMMAND_TREE) {
       const key = s.path.join(' ')
       const file = s.path[0] === 'sync' && s.path[1] === 'run' ? extra
         : readPaths.has(key) ? readFileSync(join(srcRoot, 'ticket-read.ts'), 'utf8')
-          : readFileSync(join(srcRoot, fileOf[s.path[0]]), 'utf8')
+          : kbWritePaths.has(key) ? readFileSync(join(srcRoot, 'kb-write.ts'), 'utf8')
+            : readFileSync(join(srcRoot, fileOf[s.path[0]]), 'utf8')
       for (const f of s.flags) {
         if (GLOBAL_FLAGS.some((g) => g.name === f.name)) continue
         const target = sharedSource[f.name] === undefined ? file : shared

@@ -540,6 +540,15 @@ Agent 拿到的是 405/404 或 302+HTML，这正是触发"漫长的自我调试"
 3. **`deleteKnowledges` 外加一道门禁** —— 它是整个 API 面中唯一的批量破坏性接口；要求显式的数量确认（`--confirm-delete N`），而不仅仅是 `--yes`。
 4. **限流感知** —— **三个** 1/s 的接口会让批量编辑被限流；CLI 应通过令牌桶把它们串行化，而不是让 Agent 以踩坑的方式撞见 `14500`。（⚠️ 本行此前写"两个"，与 §5.4.1 的表格冲突 —— 那张表逐行列的是 **3 个** 1/s：`addKnowledge` / `editKnowledge` / `deleteKnowledges`；10/s 的两个是 `editChannelAnswer` / `editKnowledgeNoSimilars`。以表格为准，2026-10-04 修正。）
 
+> **交付状态（2026-12-16 回写）**：写侧 5 个接口已按
+> `docs/superpowers/specs/2026-12-15-知识库写命令族与语义读-design.md`（v4，implemented）包成
+> 一级语义命令 `qiyu kb add|edit|edit-nosim|channel-answer|delete`，上述四条建议均已落地：
+> 读-改-写与以 diff 呈现（`error.changes`）、写前快照落盘（失败即拒发，`meta.snapshot_file`）、
+> `delete` 的数量门禁（`--confirm-delete`）加内容指纹（`--confirm-snapshot`，内容变化重新确认）、
+> 限频感知沿用现有令牌桶；同批交付机器人语义读 4 条（`kb answer|common|associate|hot`）。
+> ⚠️ **写端点信封仍未对真实租户实测**（`verified:false`）：成功仅代表 HTTP 200 与宽松解包，
+> 写后必须用 `kb search` / `kb detail` 复核；真写验证按 spec §10 待用户逐步授权。
+
 ## 6. 存储层
 
 ### 6.1 后端
