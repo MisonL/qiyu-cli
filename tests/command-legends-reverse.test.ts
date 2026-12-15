@@ -35,7 +35,13 @@ import { taskOut } from '../src/commands/sync-run.js'
 import { runFieldNotes, statusFieldNotes, verifyFieldNotes, tasksFieldNotes, syncInstallFieldNotes } from '../src/commands/sync-notes.js'
 import { createDuckDbStore } from '../src/store/duckdb.js'
 import { resolveCommand } from '../src/commands/resolve.js'
-import { kbCommand } from '../src/commands/kb.js'
+import {
+  kbCommand, kbAnswerFieldNotes, kbCommonFieldNotes, kbAssociateFieldNotes, kbHotFieldNotes,
+} from '../src/commands/kb.js'
+import {
+  kbAddFieldNotes, kbEditFieldNotes, kbEditNosimFieldNotes, kbChannelAnswerFieldNotes, kbDeleteFieldNotes,
+} from '../src/commands/kb-write.js'
+import { computeSnapshotHash } from '../src/commands/kb-snapshot.js'
 import { ticketCommand } from '../src/commands/ticket.js'
 import { assertLeavesCovered, covered, leaves } from './helpers/legend-guard.js'
 import {
@@ -469,6 +475,114 @@ describe.each([
     expect((data() as { target: { members: unknown[] } }).target.members.length, 'fixture 必须真的产生成员，否则 members[] 子键不被检查')
       .toBeGreaterThan(0)
   }],
+  // kb 写族五条（2026-12-15）：成功输出走 --yes + fetch 打桩（写端点宽松信封）；getDetail 读与
+  // 写端点按 URL 路径分派。走成功输出才会检查 meta 的 snapshot/snapshot_file/result 等叶子。
+  ['kb add', async (): Promise<void> => {
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, data: 88001 }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      await ok(() => kbCommand(['add', '--robot-id', '1', '--question', 'q', '--answer', 'a', '--category-id', '7', '--yes']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  ['kb edit', async (): Promise<void> => {
+    const realFetch = globalThis.fetch
+    const detail = { id: 9, name: '旧问题', answer: '旧答案', categoryId: 7, validitySwitch: 1, similarityList: [] }
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname
+      const payload = path.endsWith('/getDetail') ? { code: 200, data: detail } : { code: 200, data: true }
+      return Promise.resolve(new Response(JSON.stringify(payload),
+        { status: 200, headers: { 'content-type': 'application/json' } }))
+    }))
+    try {
+      await ok(() => kbCommand(['edit', '--robot-id', '1', '--knowledge-id', '9', '--question', '新问题', '--yes']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  ['kb edit-nosim', async (): Promise<void> => {
+    const realFetch = globalThis.fetch
+    const detail = { id: 9, name: '旧问题', answer: '旧答案', categoryId: 7, validitySwitch: 1, similarityList: [] }
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname
+      const payload = path.endsWith('/getDetail') ? { code: 200, data: detail } : { code: 200, data: true }
+      return Promise.resolve(new Response(JSON.stringify(payload),
+        { status: 200, headers: { 'content-type': 'application/json' } }))
+    }))
+    try {
+      await ok(() => kbCommand(['edit-nosim', '--robot-id', '1', '--knowledge-id', '9',
+        '--question', '新问题', '--clear-answers', '--yes']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  ['kb channel-answer', async (): Promise<void> => {
+    const realFetch = globalThis.fetch
+    const detail = { id: 9, name: '旧问题', answer: '旧答案', categoryId: 7, validitySwitch: 1, similarityList: [] }
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname
+      const payload = path.endsWith('/getDetail') ? { code: 200, data: detail } : { code: 200, data: true }
+      return Promise.resolve(new Response(JSON.stringify(payload),
+        { status: 200, headers: { 'content-type': 'application/json' } }))
+    }))
+    try {
+      await ok(() => kbCommand(['channel-answer', '--robot-id', '1', '--knowledge-id', '9', '--clear-answers', '--yes']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  ['kb delete', async (): Promise<void> => {
+    const realFetch = globalThis.fetch
+    const detail = { id: 9, name: '旧问题', answer: '旧答案', categoryId: 7, validitySwitch: 1, similarityList: [] }
+    const hash = computeSnapshotHash(1, 'default', [{ id: 9, data: detail }])
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname
+      // 写响应给未知形状：同时让 meta.result(unknown) 与 meta.warning 被反向检查
+      const payload = path.endsWith('/getDetail') ? { code: 200, data: detail } : { code: 200, data: false }
+      return Promise.resolve(new Response(JSON.stringify(payload),
+        { status: 200, headers: { 'content-type': 'application/json' } }))
+    }))
+    try {
+      await ok(() => kbCommand(['delete', '--robot-id', '1', '--knowledge-id', '9', '--confirm-delete', '1',
+        '--confirm-snapshot', hash, '--yes']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  // kb 语义读四命令（2026-12-15）：data 透传原载荷，元素/字段必须被图例覆盖。
+  ['kb answer', async (): Promise<void> => {
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, data: { answer: '答复文本' } }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      await ok(() => kbCommand(['answer', '--robot-id', '1', '--question', '怎么退款']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  ['kb common', async (): Promise<void> => {
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, data: {
+        groupQuestions: [1], questionGuide: [2], questionList: [{ question: 'q' }], robotId: 1,
+      } }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      await ok(() => kbCommand(['common', '--robot-id', '1', '--from-type', 'web']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  ['kb associate', async (): Promise<void> => {
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, data: {
+        content: '怎么退款', questionList: [{ id: 1, question: '退款流程', type: 1 }], robotId: 1,
+      } }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      await ok(() => kbCommand(['associate', '--content', '怎么退款', '--robot-id', '1']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
+  ['kb hot', async (): Promise<void> => {
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, data: [{ question: '问题一' }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      await ok(() => kbCommand(['hot', '--robot-id', '1', '--category-name', '售前']))
+    } finally { vi.stubGlobal('fetch', realFetch) }
+  }],
 ])('%s：data 与 meta 的每个叶子字段都必须被图例覆盖（反向，含元素层）', (label, body) => {
   it('全覆盖', async () => {
     await body()
@@ -642,6 +756,10 @@ describe('图例自身的形态约束（跨全部命令）', () => {
       // ticket 读族六函数：新族从第一天就进形态约束清单（kb 老图例的加粗属历史宽限）。
       ticketSearchFieldNotes(), ticketGetFieldNotes(), ticketLogsFieldNotes(),
       ticketListFieldNotes(), ticketFiltersFieldNotes(), ticketCountFieldNotes(),
+      // kb 写族五函数 + 语义读四函数（2026-12-15）：新族从严，与 kb 老图例分开。
+      kbAddFieldNotes(), kbEditFieldNotes(), kbEditNosimFieldNotes(),
+      kbChannelAnswerFieldNotes(), kbDeleteFieldNotes(),
+      kbAnswerFieldNotes(), kbCommonFieldNotes(), kbAssociateFieldNotes(), kbHotFieldNotes(),
     ]
     for (const notes of all) {
       for (const [k, v] of Object.entries(notes)) {
@@ -663,6 +781,9 @@ describe('图例自身的形态约束（跨全部命令）', () => {
     const newFamily = [
       ticketSearchFieldNotes(), ticketGetFieldNotes(), ticketLogsFieldNotes(),
       ticketListFieldNotes(), ticketFiltersFieldNotes(), ticketCountFieldNotes(),
+      kbAddFieldNotes(), kbEditFieldNotes(), kbEditNosimFieldNotes(),
+      kbChannelAnswerFieldNotes(), kbDeleteFieldNotes(),
+      kbAnswerFieldNotes(), kbCommonFieldNotes(), kbAssociateFieldNotes(), kbHotFieldNotes(),
     ]
     for (const notes of newFamily) {
       for (const [k, v] of Object.entries(notes)) {

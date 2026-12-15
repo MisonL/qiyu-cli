@@ -392,7 +392,7 @@ async function kbCategories(argv: string[]): Promise<number> {
 export function kbAnswerFieldNotes(): Record<string, string> {
   return {
     answer: '接口载荷字段（answer 的 {answer}）：命中标准问题的答复文本。'
-      + '⚠️ 本接口是**完全匹配**（questionName 必须与标准问题文本完全一致）——机器人会怎么答这个问题只由它支撑',
+      + '⚠️ 本接口是完全匹配（questionName 必须与标准问题文本完全一致）——机器人会怎么答这个问题只由它支撑',
     applied: '本次实际发送的参数（回显输入，用来把结果与请求对上）',
     'applied.robot_id': '本次查询的机器人 id（回显输入）。⚠️ 该参数真正生效，但缺省会静默退化为无数据',
     'applied.question': '本次查询的问题文本（questionName，完全匹配）',
@@ -410,8 +410,8 @@ export function kbCommonFieldNotes(): Record<string, string> {
     questionList: '原样透传的厂商载荷字段（常用问题列表）。元素结构未实测，以接口文档为准',
     robotId: '机器人 id（载荷回显）',
     applied: '本次实际发送的参数（回显输入）',
-    'applied.robot_id': '本次查询的机器人 id；null = 未传',
-    'applied.from_type': '本次的 fromType 取值；null = 未传',
+    'applied.robot_id': '本次查询的机器人 id，null 表示未传',
+    'applied.from_type': '本次的 fromType 取值，null 表示未传',
     endpoint: '本次调用的接口 id',
   }
 }
@@ -424,7 +424,7 @@ export function kbAssociateFieldNotes(): Record<string, string> {
     robotId: '机器人 id（载荷回显）',
     applied: '本次实际发送的参数（回显输入）',
     'applied.content': '本次请求的访客输入文本',
-    'applied.robot_id': '本次查询的机器人 id；null = 未传',
+    'applied.robot_id': '本次查询的机器人 id，null 表示未传',
     endpoint: '本次调用的接口 id',
   }
 }
