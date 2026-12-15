@@ -45,17 +45,49 @@ const DETAIL_FLAGS: FlagSpec[] = [
 ]
 /** `kb categories` 的业务 flag。 */
 const CATEGORIES_FLAGS: FlagSpec[] = [{ name: '--robot-id', kind: 'value' }]
+/** 语义读四命令的业务 flag。 */
+const ANSWER_FLAGS: FlagSpec[] = [
+  { name: '--robot-id', kind: 'value' },
+  { name: '--question', kind: 'value' },
+]
+const COMMON_FLAGS: FlagSpec[] = [
+  { name: '--robot-id', kind: 'value' },
+  { name: '--from-type', kind: 'value' },
+]
+const ASSOCIATE_FLAGS: FlagSpec[] = [
+  { name: '--content', kind: 'value' },
+  { name: '--robot-id', kind: 'value' },
+]
+const HOT_FLAGS: FlagSpec[] = [
+  { name: '--robot-id', kind: 'value' },
+  { name: '--category-name', kind: 'repeatable' },
+  { name: '--limit', kind: 'value' },
+]
 
 /**
  * 命令契约（F 组 D4）：`skill check` 据此判断 skill 正文里的 `qiyu kb …` 是否真的存在。
  * `flags` 是**完整接受集**（含全局 flag）。三条命令都**没有位置参数**（id 一律走 flag，
  * 避免把自由文本位置参数塞进 `skill check` 的闭集域机制 —— 那是给枚举值准备的）。
  */
+const ANSWER_SPEC: CommandSpec = {
+  path: ['kb', 'answer'], flags: [...GLOBAL_FLAGS, ...ANSWER_FLAGS], positionals: [], rejected: REJECTED_FLAGS,
+}
+const COMMON_SPEC: CommandSpec = {
+  path: ['kb', 'common'], flags: [...GLOBAL_FLAGS, ...COMMON_FLAGS], positionals: [], rejected: REJECTED_FLAGS,
+}
+const ASSOCIATE_SPEC: CommandSpec = {
+  path: ['kb', 'associate'], flags: [...GLOBAL_FLAGS, ...ASSOCIATE_FLAGS], positionals: [], rejected: REJECTED_FLAGS,
+}
+const HOT_SPEC: CommandSpec = {
+  path: ['kb', 'hot'], flags: [...GLOBAL_FLAGS, ...HOT_FLAGS], positionals: [], rejected: REJECTED_FLAGS,
+}
+
 export const KB_SPECS: CommandSpec[] = [
   { path: ['kb', 'search'], flags: [...GLOBAL_FLAGS, ...SEARCH_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
   { path: ['kb', 'detail'], flags: [...GLOBAL_FLAGS, ...DETAIL_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
   { path: ['kb', 'categories'], flags: [...GLOBAL_FLAGS, ...CATEGORIES_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
   ...KB_WRITE_SPECS,
+  ANSWER_SPEC, COMMON_SPEC, ASSOCIATE_SPEC, HOT_SPEC,
 ]
 
 /** 组级可用子命令清单（从 KB_SPECS 派生，不手写第二份）。 */
@@ -97,6 +129,17 @@ const KB_USAGE = `用法：qiyu kb <子命令> [参数]
                            批量删除标准问题（一次 1..10 个且不可重复；--confirm-delete 必须等于 id 个数）。
                            首次无 --yes 只读取并给 preview/snapshot/snapshot_hash；
                            --yes 重跑必须带 --confirm-snapshot <hash>（取 preview 的 snapshot_hash），内容变了会重新确认
+
+语义读命令（实时通道，只读；不加 --profile）：
+  qiyu kb answer --robot-id <id> --question <文本>
+                           完全匹配标准问题并取答复（机器人会怎么答只由它支撑）
+  qiyu kb common [--robot-id <id>] [--from-type <类型>]
+                           咨询引导常用问题（原载荷透传，不误判 not_found）
+  qiyu kb associate --content <文本> [--robot-id <id>]
+                           按访客输入关联问题（咨询引导，不等于答复）
+  qiyu kb hot --robot-id <id> --category-name <分类名>... [--limit <n>]
+                           分类热门问题排行（--category-name 可重复 ≤5 级；--limit 1..1000 默认 10；
+                           默认时间窗近 6 天，空数组 = 该窗口无使用记录，不等于分类无知识）
 
 --robot-id     机器人 id（三条命令都必填）。search/categories 实测按它隔离；
                detail 必填但服务端不校验 —— 用别的机器人的 robotId 查同一个
@@ -346,6 +389,201 @@ async function kbCategories(argv: string[]): Promise<number> {
   }))
 }
 
+export function kbAnswerFieldNotes(): Record<string, string> {
+  return {
+    answer: '接口载荷字段（answer 的 {answer}）：命中标准问题的答复文本。'
+      + '⚠️ 本接口是**完全匹配**（questionName 必须与标准问题文本完全一致）——机器人会怎么答这个问题只由它支撑',
+    applied: '本次实际发送的参数（回显输入，用来把结果与请求对上）',
+    'applied.robot_id': '本次查询的机器人 id（回显输入）。⚠️ 该参数真正生效，但缺省会静默退化为无数据',
+    'applied.question': '本次查询的问题文本（questionName，完全匹配）',
+    endpoint: '本次调用的接口 id',
+    not_found: '接口返回成功但载荷为空（data 缺失或空对象）。最常见成因：问题文本与标准问题不完全一致'
+      + '（本接口为完全匹配，多一个字都不命中），或该 robotId 下没有对应标准问题',
+    warning: '与 not_found 配套的人读说明',
+  }
+}
+
+export function kbCommonFieldNotes(): Record<string, string> {
+  return {
+    groupQuestions: '原样透传的厂商载荷字段（分组常用问题）。元素结构未实测，以接口文档为准',
+    questionGuide: '原样透传的厂商载荷字段（问题引导）。元素结构未实测，以接口文档为准',
+    questionList: '原样透传的厂商载荷字段（常用问题列表）。元素结构未实测，以接口文档为准',
+    robotId: '机器人 id（载荷回显）',
+    applied: '本次实际发送的参数（回显输入）',
+    'applied.robot_id': '本次查询的机器人 id；null = 未传',
+    'applied.from_type': '本次的 fromType 取值；null = 未传',
+    endpoint: '本次调用的接口 id',
+  }
+}
+
+export function kbAssociateFieldNotes(): Record<string, string> {
+  return {
+    content: '原样透传的厂商载荷字段（本次请求的访客输入内容回显）',
+    questionList: '原样透传的厂商载荷字段（关联问题列表，历史实测元素含 id / question / type）。'
+      + '这是咨询引导，不等于标准答复（答复请用 kb answer）',
+    robotId: '机器人 id（载荷回显）',
+    applied: '本次实际发送的参数（回显输入）',
+    'applied.content': '本次请求的访客输入文本',
+    'applied.robot_id': '本次查询的机器人 id；null = 未传',
+    endpoint: '本次调用的接口 id',
+  }
+}
+
+export function kbHotFieldNotes(): Record<string, string> {
+  return {
+    question: '原样透传的厂商载荷元素字段（该分类下的热门问题文本，历史实测元素只含 question 键）。'
+      + '这是使用排行（默认时间窗近 6 天），不是答复或全量知识',
+    applied: '本次实际发送的参数（回显输入，含默认 limit）',
+    'applied.robot_id': '本次查询的机器人 id',
+    'applied.category_names': '本次查询的分类名数组（知识库分类树的名字，≤5 级）',
+    'applied.limit': '本次请求的条数上限（默认 10，1..1000）',
+    endpoint: '本次调用的接口 id',
+    not_found: '接口返回成功但结果为空数组：该分类近 6 天窗口内没有使用记录。'
+      + '⚠️ 空数组是合法成功结果，不等于该分类没有知识',
+    warning: '与 not_found 配套的人读说明',
+  }
+}
+
+async function kbAnswer(argv: string[]): Promise<number> {
+  let parsed: ReturnType<typeof parseValueFlags>
+  try {
+    parsed = parseValueFlags(argv, ANSWER_SPEC.flags, { command: 'kb answer' })
+    if (parsed.bools.has('--help') || parsed.bools.has('-h')) {
+      process.stdout.write(KB_USAGE)
+      return EXIT.OK
+    }
+    requireFlags(parsed.values, ['--robot-id', '--question'])
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+  if (parsed.bools.has('--pretty')) setPretty(true)
+
+  let robotId: number
+  try {
+    robotId = parsePositiveInt(parsed.values.get('--robot-id')!, '--robot-id')
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+  const question = parsed.values.get('--question')!
+  return runKb('robot.data.queryStandardByEffectiveQuestion', { robotId, questionName: question }, (r, spec) => ok(r.payload ?? null, {
+    endpoint: spec.id,
+    field_notes: kbAnswerFieldNotes(),
+    applied: { robot_id: robotId, question },
+    ...(r.notFound
+      ? { not_found: true, warning: '接口返回成功但载荷为空 —— 该接口是完全匹配（questionName 必须与标准问题文本完全一致），'
+        + '多一个字都不命中；请核对文本，或用 qiyu kb search 模糊检索' }
+      : {}),
+  }))
+}
+
+async function kbCommon(argv: string[]): Promise<number> {
+  let parsed: ReturnType<typeof parseValueFlags>
+  try {
+    parsed = parseValueFlags(argv, COMMON_SPEC.flags, { command: 'kb common' })
+    if (parsed.bools.has('--help') || parsed.bools.has('-h')) {
+      process.stdout.write(KB_USAGE)
+      return EXIT.OK
+    }
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+  if (parsed.bools.has('--pretty')) setPretty(true)
+
+  let robotId: number | undefined
+  try {
+    const rawRobot = parsed.values.get('--robot-id')
+    robotId = rawRobot === undefined ? undefined : parsePositiveInt(rawRobot, '--robot-id')
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+  const fromType = parsed.values.get('--from-type')
+  const body: Record<string, unknown> = {}
+  if (robotId !== undefined) body.robotId = robotId
+  if (fromType !== undefined) body.fromType = fromType
+  return runKb('robot.session.commonQuestions', body, (r, spec) => ok(r.payload ?? null, {
+    endpoint: spec.id,
+    field_notes: kbCommonFieldNotes(),
+    applied: { robot_id: robotId ?? null, from_type: fromType ?? null },
+  }))
+}
+
+async function kbAssociate(argv: string[]): Promise<number> {
+  let parsed: ReturnType<typeof parseValueFlags>
+  try {
+    parsed = parseValueFlags(argv, ASSOCIATE_SPEC.flags, { command: 'kb associate' })
+    if (parsed.bools.has('--help') || parsed.bools.has('-h')) {
+      process.stdout.write(KB_USAGE)
+      return EXIT.OK
+    }
+    requireFlags(parsed.values, ['--content'])
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+  if (parsed.bools.has('--pretty')) setPretty(true)
+
+  let robotId: number | undefined
+  try {
+    const rawRobot = parsed.values.get('--robot-id')
+    robotId = rawRobot === undefined ? undefined : parsePositiveInt(rawRobot, '--robot-id')
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+  const content = parsed.values.get('--content')!
+  const body: Record<string, unknown> = { ...(robotId !== undefined ? { robotId } : {}), content }
+  return runKb('robot.session.msgAssociate', body, (r, spec) => ok(r.payload ?? null, {
+    endpoint: spec.id,
+    field_notes: kbAssociateFieldNotes(),
+    applied: { content, robot_id: robotId ?? null },
+  }))
+}
+
+async function kbHot(argv: string[]): Promise<number> {
+  let parsed: ReturnType<typeof parseValueFlags>
+  let robotId: number
+  let names: string[]
+  let limit: number
+  try {
+    parsed = parseValueFlags(argv, HOT_SPEC.flags, { command: 'kb hot' })
+    if (parsed.bools.has('--help') || parsed.bools.has('-h')) {
+      process.stdout.write(KB_USAGE)
+      return EXIT.OK
+    }
+    requireFlags(parsed.values, ['--robot-id'])
+    robotId = parsePositiveInt(parsed.values.get('--robot-id')!, '--robot-id')
+    const rawNames = parsed.multi.get('--category-name')
+    if (rawNames === undefined || rawNames.length === 0) {
+      throw new ValueFlagError('缺少必填参数：--category-name（可重复，1..5 级）')
+    }
+    if (rawNames.length > 5) {
+      throw new ValueFlagError(`--category-name 最多 5 级（收到 ${rawNames.length} 级）`)
+    }
+    names = rawNames
+    const rawLimit = parsed.values.get('--limit')
+    limit = rawLimit === undefined ? 10 : parsePositiveInt(rawLimit, '--limit')
+    if (limit > 1000) throw new ValueFlagError(`--limit 超出上限 1000（收到 ${limit}）`)
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+  if (parsed.bools.has('--pretty')) setPretty(true)
+
+  return runKb('robot.data.getQuestionsByCategoryName', { robotId, categoryName: names, limit }, (r, spec) => ok(r.payload ?? null, {
+    endpoint: spec.id,
+    field_notes: kbHotFieldNotes(),
+    applied: { robot_id: robotId, category_names: names, limit },
+    ...(r.notFound
+      ? { not_found: true, warning: '该分类近 6 天窗口内没有使用记录（接口返回空数组）——'
+        + '空数组是合法成功结果，不等于该分类没有知识；默认时间窗为近 6 天' }
+      : {}),
+  }))
+}
+
 export async function kbCommand(argv: string[]): Promise<number> {
   setPretty(false) // G1：每条命令入口重置输出格式（同进程多次 run 不残留）。
   const [sub, ...rest] = argv
@@ -373,6 +611,10 @@ export async function kbCommand(argv: string[]): Promise<number> {
   if (sub === 'search') return kbSearch(rest)
   if (sub === 'detail') return kbDetail(rest)
   if (sub === 'categories') return kbCategories(rest)
+  if (sub === 'answer') return kbAnswer(rest)
+  if (sub === 'common') return kbCommon(rest)
+  if (sub === 'associate') return kbAssociate(rest)
+  if (sub === 'hot') return kbHot(rest)
   const writeHandler = KB_WRITE_HANDLERS[sub]
   if (writeHandler !== undefined) return writeHandler(rest, KB_USAGE)
   return usageFail(`未知子命令：${describeArgs([sub])}\n可用子命令：${ALL_KB_SUBS.join('、')}`,

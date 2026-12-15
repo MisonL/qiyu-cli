@@ -999,3 +999,120 @@ describe('kb delete', () => {
     expect(errorOf().kind).toBe('network')
   })
 })
+
+describe('kb answer', () => {
+  it('映射 robotId + questionName；data 透传 {answer}；meta.applied 回显', async () => {
+    const spy = stubFetch({ code: 200, data: { answer: '到订单页申请退款' } })
+    expect(await kbCommand(['answer', '--robot-id', '1000001', '--question', '怎么退款'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ robotId: 1000001, questionName: '怎么退款' })
+    expect(data()).toEqual({ answer: '到订单页申请退款' })
+    expect(meta().endpoint).toBe('robot.data.queryStandardByEffectiveQuestion')
+    expect(meta().applied).toEqual({ robot_id: 1000001, question: '怎么退款' })
+  })
+
+  it('缺必填 → 2 零 HTTP；数值非法 → 2 零 HTTP', async () => {
+    const spy = stubFetch({ code: 200, data: {} })
+    expect(await kbCommand(['answer', '--robot-id', '1'])).toBe(2)
+    expect(await kbCommand(['answer', '--question', 'q'])).toBe(2)
+    expect(await kbCommand(['answer', '--robot-id', 'x', '--question', 'q'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('缺 data → not_found + 完全匹配 warning（不误报成功有数据）', async () => {
+    stubFetch({ code: 200, message: 'success' })
+    expect(await kbCommand(['answer', '--robot-id', '1', '--question', '怎么退款'])).toBe(0)
+    expect(data()).toBeNull()
+    expect(meta().not_found).toBe(true)
+    expect(String(meta().warning)).toContain('完全匹配')
+  })
+})
+
+describe('kb common', () => {
+  const COMMON_PAYLOAD = { groupQuestions: [1], questionGuide: [2], questionList: [{ question: 'q' }], robotId: 1000001 }
+  it('映射 robotId / fromType（都可省）；data 原载荷透传', async () => {
+    let spy = stubFetch({ code: 200, data: COMMON_PAYLOAD })
+    expect(await kbCommand(['common', '--robot-id', '1000001', '--from-type', 'web'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ robotId: 1000001, fromType: 'web' })
+    expect(data()).toEqual(COMMON_PAYLOAD)
+    expect(meta().endpoint).toBe('robot.session.commonQuestions')
+    expect(meta().applied).toEqual({ robot_id: 1000001, from_type: 'web' })
+
+    out = ''; __resetBuckets()
+    spy = stubFetch({ code: 200, data: COMMON_PAYLOAD })
+    expect(await kbCommand(['common'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({})
+    expect(meta().applied).toEqual({ robot_id: null, from_type: null })
+  })
+
+  it('robot-id 非法 → 2 零 HTTP；空数组 payload 透传且不误标 not_found', async () => {
+    const spy = stubFetch({ code: 200, data: [] })
+    expect(await kbCommand(['common', '--robot-id', 'abc'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    out = ''
+    expect(await kbCommand(['common'])).toBe(0)
+    expect(data()).toEqual([])
+    expect(meta().not_found).toBeUndefined()
+  })
+})
+
+describe('kb associate', () => {
+  const ASSOC_PAYLOAD = { content: '怎么退款', questionList: [{ id: 1, question: '退款流程', type: 1 }], robotId: 1000001 }
+  it('映射 content + robotId；必填缺失/数值非法 → 2 零 HTTP', async () => {
+    let spy = stubFetch({ code: 200, data: ASSOC_PAYLOAD })
+    expect(await kbCommand(['associate', '--content', '怎么退款', '--robot-id', '1000001'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ robotId: 1000001, content: '怎么退款' })
+    expect(data()).toEqual(ASSOC_PAYLOAD)
+    expect(meta().endpoint).toBe('robot.session.msgAssociate')
+    expect(meta().applied).toEqual({ content: '怎么退款', robot_id: 1000001 })
+
+    const spy2 = stubFetch({ code: 200, data: ASSOC_PAYLOAD })
+    expect(await kbCommand(['associate', '--robot-id', '1'])).toBe(2)
+    expect(await kbCommand(['associate', '--content', 'x', '--robot-id', 'abc'])).toBe(2)
+    expect(spy2).not.toHaveBeenCalled()
+  })
+
+  it('无 data 空报文（D-nf）透传不误标 not_found', async () => {
+    stubFetch({ code: 200 })
+    expect(await kbCommand(['associate', '--content', '怎么退款'])).toBe(0)
+    expect(data()).toBeNull()
+    expect(meta().not_found).toBeUndefined()
+  })
+})
+
+describe('kb hot', () => {
+  it('映射 robotId + categoryName 数组 + limit（默认 10 显式发送）；data 原载荷', async () => {
+    let spy = stubFetch({ code: 200, data: [{ question: '问题一' }] })
+    expect(await kbCommand(['hot', '--robot-id', '1000001', '--category-name', '售前', '--category-name', '退款'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ robotId: 1000001, categoryName: ['售前', '退款'], limit: 10 })
+    expect(data()).toEqual([{ question: '问题一' }])
+    expect(meta().endpoint).toBe('robot.data.getQuestionsByCategoryName')
+    expect(meta().applied).toEqual({ robot_id: 1000001, category_names: ['售前', '退款'], limit: 10 })
+
+    out = ''; __resetBuckets()
+    spy = stubFetch({ code: 200, data: [] })
+    expect(await kbCommand(['hot', '--robot-id', '1', '--category-name', '售前', '--limit', '50'])).toBe(0)
+    expect(bodyOf(spy)).toEqual({ robotId: 1, categoryName: ['售前'], limit: 50 })
+    expect(meta().applied).toMatchObject({ limit: 50 })
+  })
+
+  it('缺必填 / >5 级 / limit 越界 → 2 零 HTTP', async () => {
+    const spy = stubFetch({ code: 200, data: [] })
+    expect(await kbCommand(['hot', '--category-name', 'a'])).toBe(2)
+    expect(await kbCommand(['hot', '--robot-id', '1'])).toBe(2)
+    expect(await kbCommand(['hot', '--robot-id', '1', '--category-name', 'a', '--category-name', 'b',
+      '--category-name', 'c', '--category-name', 'd', '--category-name', 'e', '--category-name', 'f'])).toBe(2)
+    expect(await kbCommand(['hot', '--robot-id', '1', '--category-name', 'a', '--limit', '0'])).toBe(2)
+    expect(await kbCommand(['hot', '--robot-id', '1', '--category-name', 'a', '--limit', '1001'])).toBe(2)
+    expect(await kbCommand(['hot', '--robot-id', '1', '--category-name', 'a', '--limit', 'abc'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('空数组是成功结果：not_found + 近 6 天窗口 warning（不等于分类无知识）', async () => {
+    stubFetch({ code: 200, data: [] })
+    expect(await kbCommand(['hot', '--robot-id', '1', '--category-name', '售前'])).toBe(0)
+    expect(data()).toEqual([])
+    expect(meta().not_found).toBe(true)
+    expect(String(meta().warning)).toContain('近 6 天')
+    expect(String(meta().warning)).toContain('不等于该分类没有知识')
+  })
+})
