@@ -33,7 +33,9 @@
 - **会话族恢复 hint 的「沿用本次选择」说法修正**（2026-12-15 复审）：裸 `qiyu sync run` /
   `qiyu sync status` / `qiyu store status` 在新进程里只按自己的 argv 与环境/配置重解析，
   选择来自本次 flag 时照抄会落到默认库；hint 改为如实要求「把本次用到的
-  --db/--profile/--backend 一并带上」（仍零取值回显，只点名 flag 名）。
+  --db/--profile/--backend 一并带上」（仍零取值回显，只点名 flag 名）；配置错误的
+  诊断 hint 进一步要求**疑似出错的旗标先修好或去掉**——原样带给 `qiyu store status`
+  只会复现同一错误。
 
 - **`session queue` 静默吞掉配置权限告警**（2026-12-11 自查）：失败捕获区在组名解析**成功**时
   仍丢弃区内 stderr 诊断，导致 644 配置的「建议 chmod 600」告警丢失；现在区内缓冲、成功补发，

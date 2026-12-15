@@ -192,8 +192,9 @@ describe('session get：默认脱敏', () => {
     expect(await sessionCommand(['queue', '某组', '--profile', '哨兵档名XYZ'])).toBe(2)
     expect(out + err).not.toContain('哨兵档名XYZ')
     expect(String(errorOf().message)).toContain('配置取值不回显')
-    // 诊断 hint 只点名 flag 名、要求原样再传（新进程不会替你记住本次选择）
-    expect(String(errorOf().message)).toContain('把本次用到的 --db/--profile/--backend 一并带上')
+    // 诊断 hint 只点名 flag 名；疑似出错的旗标不许原样再带（store status 会复现同一
+    // usage 错误——tests/commands/store.test.ts「未知 profile 必须拒绝」钉着）
+    expect(String(errorOf().message)).toContain('疑似出错的那个先修好或去掉')
 
     // 组名路径的 no-match hint 同样不嵌 --db 取值；恢复命令是裸命令 + 「带上本次 flag」
     // 的如实指令——不得再宣称「沿用本次选择」（那是错的：裸命令只按新进程的
@@ -206,8 +207,10 @@ describe('session get：默认脱敏', () => {
     expect(out + err).not.toContain('不存在的组哨兵-Q')
     expect(out + err).not.toContain('db 哨兵目录')
     expect(err).toContain('不回显输入值')
-    // hint 在 stdout 的紧凑 JSON 信封里（stderr 只写 message 一行）
-    expect(out).toContain('把本次用到的 --db/--profile/--backend 一并带上')
+    // hint 在 stdout 的紧凑 JSON 信封里（stderr 只写 message 一行）——直接断言 hint
+    // 字段，不扫 out 全文（别处出现同串会假绿）
+    expect(String(errorOf().hint)).toContain('把本次用到的 --db/--profile/--backend 一并带上')
+    expect(String(errorOf().hint)).not.toContain('沿用本次')
     expect(out + err).not.toContain('沿用本次')
   })
 
