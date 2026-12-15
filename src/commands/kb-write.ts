@@ -69,9 +69,24 @@ const EDIT_FLAGS: FlagSpec[] = [
   PROFILE, YES,
 ]
 
+const EDIT_NOSIM_FLAGS: FlagSpec[] = [
+  { name: '--robot-id', kind: 'value' },
+  { name: '--knowledge-id', kind: 'value' },
+  { name: '--question', kind: 'value' },
+  { name: '--answer', kind: 'value' },
+  { name: '--category-id', kind: 'value' },
+  { name: '--validity-switch', kind: 'value' },
+  { name: '--effective-time', kind: 'value' },
+  { name: '--failure-time', kind: 'value' },
+  { name: '--answers-json', kind: 'value' },
+  { name: '--clear-answers', kind: 'bool' },
+  PROFILE, YES,
+]
+
 export const KB_WRITE_SPECS: CommandSpec[] = [
   { path: ['kb', 'add'], flags: [...GLOBAL_FLAGS, ...ADD_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
   { path: ['kb', 'edit'], flags: [...GLOBAL_FLAGS, ...EDIT_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
+  { path: ['kb', 'edit-nosim'], flags: [...GLOBAL_FLAGS, ...EDIT_NOSIM_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
 ]
 
 // ─────────────────────────── 校验工具（纯参数，零 HTTP） ───────────────────────────
@@ -138,6 +153,32 @@ function parseTimePair(parsed: ParsedValueFlags): { effectiveTime: number; failu
     )
   }
   return { effectiveTime, failureTime }
+}
+
+/** `--answers-json` / `--clear-answers` 二选一（spec §5.6，纯参数阶段：解析+计数+控制字符扫描）。 */
+function parseAnswersFlags(parsed: ParsedValueFlags): unknown[] | undefined {
+  const raw = parsed.values.get('--answers-json')
+  const clear = parsed.bools.has('--clear-answers')
+  if (raw !== undefined && clear) {
+    throw new ValueFlagError('--answers-json 与 --clear-answers 只能给一个（前者原样透传数组 / 后者发送空数组清空规则答案）')
+  }
+  if (raw === undefined && !clear) return undefined
+  if (clear) return []
+  let value: unknown
+  try {
+    value = JSON.parse(raw!)
+  } catch {
+    throw new ValueFlagError(`--answers-json 不是合法 JSON（收到 ${describeArgs([raw!])}）`)
+  }
+  if (!Array.isArray(value)) {
+    throw new ValueFlagError('--answers-json 必须是 JSON 数组（条目原样透传，本 CLI 不改写或逐字段校验）')
+  }
+  if (value.length > MAX_CHANNEL_ANSWERS) {
+    throw new ValueFlagError(`--answers-json 最多 ${MAX_CHANNEL_ANSWERS} 项（收到 ${value.length} 项，文档给出的限制）`)
+  }
+  // 控制字符扫描在纯参数阶段（先于 getDetail 读取）：键+值，含控制字符的键也要零 HTTP 拒掉。
+  assertNoControlChars({ channelAnswers: value }, SUBJECT)
+  return value
 }
 
 function profileLabelOf(profileInput: string | undefined): string {
@@ -315,9 +356,11 @@ function incompleteSourceFail(missing: string[]): number {
   })
 }
 
-function mergedMissing(name: unknown, answer: unknown, validity: unknown, categoryId: unknown): string[] {
+function mergedMissing(
+  name: unknown, answer: unknown, validity: unknown, categoryId: unknown, nameField = 'name',
+): string[] {
   const missing: string[] = []
-  if (name === undefined || name === null) missing.push('name（用 --question 显式指定）')
+  if (name === undefined || name === null) missing.push(`${nameField}（用 --question 显式指定）`)
   if (answer === undefined || answer === null) missing.push('answer（用 --answer 显式指定）')
   if (validity === undefined || validity === null) missing.push('validitySwitch（用 --validity-switch 显式指定）')
   if (categoryId === undefined || categoryId === null) missing.push('categoryId（用 --category-id 显式指定）')
@@ -365,6 +408,28 @@ export function kbEditFieldNotes(): Record<string, string> {
       + '值为 {from, to, changed, from_unknown?}。点了名但值与当前相同的字段也列（changed:false）。'
       + '时间字段 getDetail 读不回 → from 固定 null + from_unknown:true、changed 恒为 true。'
       + '⚠️ 省略时间字段时服务端对有效期窗口的处理方式未知（可能变为永久有效）——需要保留窗口请显式传入同一对时间',
+    preview: '（仅在 needs_confirmation 错误里）将要发送的完整请求体 —— 确认前先看它。'
+      + '确认期间未点名字段可能被他人修改，重跑时按最新读取回填（preview 里未点名部分的当前值只是当时参考）',
+    profile: '（仅在显式给了 --profile 的 needs_confirmation 错误里）本次写操作选中的凭证档位',
+  }
+}
+
+export function kbEditNosimFieldNotes(): Record<string, string> {
+  return {
+    data: 'editKnowledgeNoSimilars 宽松解包后的载荷（文档语义：true）。⚠️ 写端点响应信封从未实测：'
+      + 'ok:true 只代表 HTTP 200 且宽松解包成功，不代表知识库状态符合预期——务必用 qiyu kb detail / kb search 复核',
+    applied: '实际发送的请求体（鉴权参数除外）—— 与确认阶段 error.preview 同源。'
+      + '问题字段发送为 question（不是 name），ruleType 固定 1，channelAnswers 来自 --answers-json 或 --clear-answers',
+    endpoint: '本次调用的接口 id',
+    unverified_endpoint: '恒为 true：写端点的响应信封从未实测。成功/失败判定、data 语义、限流行为都只有文档依据',
+    snapshot: '写前读取的完整 getDetail 原样载荷。成功输出里这份已按错误信封同口径净化（控制字符显示为 ·），落盘文件保留原值。'
+      + '⚠️ getDetail 不返回 effectiveTime/failureTime，快照无法完整恢复有效期窗口',
+    snapshot_file: '写前落盘的快照文件路径（JSON：captured_at / endpoint / robot_id / profile / items 原值）——'
+      + '在任何写请求发出之前落盘，落盘失败则拒发',
+    changes: '（仅在 needs_confirmation 错误里）显式点名字段的旧→新：键为将要发送的 body 键名（question/answer/categoryId/'
+      + 'validitySwitch/effectiveTime/failureTime/channelAnswers），值为 {from, to, changed, from_unknown?}。'
+      + 'channelAnswers 在读侧是单数对象 channelAnswer、写侧是数组，形态不同不做值比较（from 仅供人工参考，changed 恒为 true）。'
+      + '时间字段 getDetail 读不回 → from 固定 null + from_unknown:true',
     preview: '（仅在 needs_confirmation 错误里）将要发送的完整请求体 —— 确认前先看它。'
       + '确认期间未点名字段可能被他人修改，重跑时按最新读取回填（preview 里未点名部分的当前值只是当时参考）',
     profile: '（仅在显式给了 --profile 的 needs_confirmation 错误里）本次写操作选中的凭证档位',
@@ -599,8 +664,163 @@ export async function kbEdit(argv: string[], usageText: string): Promise<number>
   })
 }
 
+// ─────────────────────────── kb edit-nosim ───────────────────────────
+
+const EDIT_NOSIM_CONFIRM_HINT =
+  '这是对知识库条目的修改写操作（edit-nosim，联合提交问题/答案/规则答案）。**必须由人类确认**后再执行 —— 不要自动追加 --yes。'
+  + CONFIRM_HINT_TAIL
+  + '⚠️ 确认后重跑时，未在命令行点名的字段总是按最新读取回填（期间他人对未点名字段的修改不会被回滚）；'
+  + 'error.preview 里未点名部分的当前值只是当时的参考，error.changes 只列点名字段。'
+  + '⚠️ 规则答案由 --answers-json / --clear-answers 显式给出：--clear-answers 会清空该条目的全部渠道规则答案（发送空数组）；'
+  + '读侧 channelAnswer 与写侧 channelAnswers 形态不同，快照里的规则答案仅供人工参考。'
+  + '⚠️ 有效期窗口：getDetail 不返回 effectiveTime/failureTime —— 若目标条目原本带有限有效期，'
+  + '省略这两个字段时服务端的处理方式未知（可能变为永久有效）；需要保留窗口请显式传入同一对时间。'
+
+export async function kbEditNosim(argv: string[], usageText: string): Promise<number> {
+  const flags = [...GLOBAL_FLAGS, ...EDIT_NOSIM_FLAGS]
+  const ph = parseAndHelp(argv, flags, 'kb edit-nosim', usageText)
+  if (ph.exit !== undefined) return ph.exit
+  const parsed = ph.parsed
+
+  const hasQuestion = parsed.values.has('--question')
+  const hasAnswer = parsed.values.has('--answer')
+  const hasCategory = parsed.values.has('--category-id')
+  const hasValidity = parsed.values.has('--validity-switch')
+  const rawQuestion = parsed.values.get('--question')
+  const rawAnswer = parsed.values.get('--answer')
+
+  let robotId: number
+  let knowledgeId: number
+  let answers: unknown[]
+  let times: { effectiveTime: number; failureTime: number } | undefined
+  let categoryIdFlag: number | undefined
+  let validityFlag: number | undefined
+  try {
+    requireFlags(parsed.values, ['--robot-id', '--knowledge-id'])
+    robotId = parsePositiveInt(parsed.values.get('--robot-id')!, '--robot-id')
+    knowledgeId = parsePositiveInt(parsed.values.get('--knowledge-id')!, '--knowledge-id')
+    const parsedAnswers = parseAnswersFlags(parsed)
+    if (parsedAnswers === undefined) {
+      throw new ValueFlagError(
+        '--answers-json 与 --clear-answers 必须给一个：规则答案必须显式声明'
+        + '（空数组清空、非空整体替换；读侧 channelAnswer 形态不可回传）。'
+        + '若不想动规则答案，请改用 qiyu kb edit（它不发送该字段）',
+      )
+    }
+    answers = parsedAnswers
+    times = parseTimePair(parsed)
+    if (hasCategory) categoryIdFlag = parsePositiveInt(parsed.values.get('--category-id')!, '--category-id')
+    if (hasValidity) validityFlag = parseValiditySwitch(parsed.values.get('--validity-switch')!)
+    if (hasAnswer) checkMaxChars(rawAnswer!, '--answer', MAX_ANSWER_LEN)
+    const hasTimeFlag = parsed.values.has('--effective-time') || parsed.values.has('--failure-time')
+    if (!(hasQuestion || hasAnswer || hasCategory || hasValidity || hasTimeFlag)) {
+      throw new ValueFlagError(
+        '除规则答案外，至少点名一个要修改的字段：--question / --answer / --category-id / '
+        + '--validity-switch / --effective-time+--failure-time（只改渠道规则答案请用 qiyu kb channel-answer）',
+      )
+    }
+    const flagScan: Record<string, unknown> = {}
+    if (hasQuestion) flagScan.question = rawQuestion
+    if (hasAnswer) flagScan.answer = rawAnswer
+    assertNoControlChars(flagScan, SUBJECT)
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+
+  const spec = byId('ai.knowledge.editKnowledgeNoSimilars')
+  const rc = resolveProfileAndCreds(parsed, spec)
+  if (rc.exit !== undefined) return rc.exit
+  const { profileInput, creds } = rc
+
+  const detail = await readDetailSnapshot(robotId, knowledgeId, creds)
+  if (!detail.ok) return detail.exit
+  const snap = detail.snapshot
+
+  const nextQuestion = hasQuestion ? rawQuestion : snap.name
+  const nextAnswer = hasAnswer ? rawAnswer : snap.answer
+  const nextValidity = hasValidity ? validityFlag : snap.validitySwitch
+  const nextCategory = hasCategory ? categoryIdFlag : snap.categoryId
+  const missing = mergedMissing(nextQuestion, nextAnswer, nextValidity, nextCategory, 'question')
+  if (missing.length > 0) return incompleteSourceFail(missing)
+
+  const body: Record<string, unknown> = {
+    id: knowledgeId, robotId, question: nextQuestion, answer: nextAnswer,
+    validitySwitch: nextValidity, categoryId: nextCategory,
+    ruleType: 1, channelAnswers: answers,
+  }
+  if (times !== undefined) { body.effectiveTime = times.effectiveTime; body.failureTime = times.failureTime }
+
+  try {
+    assertNoControlChars(body, SUBJECT)
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+
+  const changes: Record<string, unknown> = {}
+  if (hasQuestion) {
+    changes.question = { from: snap.name ?? null, to: nextQuestion, changed: !sameValue(snap.name ?? null, nextQuestion) }
+  }
+  if (hasAnswer) {
+    changes.answer = { from: snap.answer ?? null, to: nextAnswer, changed: !sameValue(snap.answer ?? null, nextAnswer) }
+  }
+  if (hasCategory) {
+    changes.categoryId = {
+      from: snap.categoryId ?? null, to: nextCategory, changed: !sameValue(snap.categoryId ?? null, nextCategory),
+    }
+  }
+  if (hasValidity) {
+    changes.validitySwitch = {
+      from: snap.validitySwitch ?? null, to: nextValidity,
+      changed: !sameValue(snap.validitySwitch ?? null, nextValidity),
+    }
+  }
+  if (times !== undefined) {
+    changes.effectiveTime = { from: null, to: times.effectiveTime, changed: true, from_unknown: true }
+    changes.failureTime = { from: null, to: times.failureTime, changed: true, from_unknown: true }
+  }
+  changes.channelAnswers = { from: snap.channelAnswer ?? null, to: answers, changed: true }
+
+  try {
+    assertConfirmed(spec, parsed.bools.has('--yes'))
+  } catch (e) {
+    return handleGateError(e, spec, {
+      preview: body,
+      snapshot: snap,
+      changes,
+      hint: EDIT_NOSIM_CONFIRM_HINT,
+      ...(profileInput !== undefined ? { profile: profileInput } : {}),
+    })
+  }
+
+  const profileLabel = profileLabelOf(profileInput)
+  const w = writeSnapshotOrFail({
+    spec, robotId, profileLabel, items: [snap],
+    hash8: snapshotContentHash8(spec.id, robotId, profileLabel, [snap]),
+    snapshotForError: snap,
+  })
+  if ('exit' in w) return w.exit
+
+  let r: CallResult
+  try {
+    r = await call(spec, body, { credentials: creds })
+  } catch (e) {
+    return failTagged(e, spec, undefined, { snapshot: snap, snapshotFile: w.path })
+  }
+  return ok({ data: r.payload ?? null }, {
+    field_notes: kbEditNosimFieldNotes(),
+    endpoint: spec.id,
+    applied: body,
+    unverified_endpoint: true,
+    snapshot: sanitizeDeepForOutput(snap),
+    snapshot_file: w.path,
+  })
+}
+
 // ─────────────────────────── 分派表（随任务逐步补全） ───────────────────────────
 export const KB_WRITE_HANDLERS: Record<string, (argv: string[], usageText: string) => Promise<number>> = {
   add: kbAdd,
   edit: kbEdit,
+  'edit-nosim': kbEditNosim,
 }

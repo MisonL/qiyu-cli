@@ -573,3 +573,102 @@ describe('kb edit', () => {
     expect(existsSync(String(e.snapshot_file))).toBe(true)
   })
 })
+
+const NOSIM_OK = { code: 200, data: true }
+const nosimBase = ['edit-nosim', '--robot-id', '1000001', '--knowledge-id', '9']
+const detailOrNosim = (path: string): unknown => (
+  path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : NOSIM_OK
+)
+
+describe('kb edit-nosim', () => {
+  it('缺 --answers-json/--clear-answers 二选一 → 2 零 HTTP，提示用 kb edit', async () => {
+    const spy = stubRoutes(detailOrNosim)
+    expect(await kbCommand([...nosimBase, '--question', 'x'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    expect(err).toContain('kb edit')
+  })
+
+  it('两个都给 → 2 零 HTTP；--answers-json 非法 JSON / 非数组 / 21 项 / 键含控制字符 → 2 零 HTTP（先于 getDetail）', async () => {
+    const spy = stubRoutes(detailOrNosim)
+    expect(await kbCommand([...nosimBase, '--question', 'x', '--answers-json', '[]', '--clear-answers'])).toBe(2)
+    expect(await kbCommand([...nosimBase, '--question', 'x', '--answers-json', '{坏'])).toBe(2)
+    expect(await kbCommand([...nosimBase, '--question', 'x', '--answers-json', '{"a":1}'])).toBe(2)
+    expect(await kbCommand([...nosimBase, '--question', 'x', '--answers-json', JSON.stringify(Array.from({ length: 21 }, () => ({})))]))
+      .toBe(2)
+    expect(await kbCommand([...nosimBase, '--question', 'x', '--answers-json', JSON.stringify([{ 'a\u0007b': 1 }])])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('除规则答案外没有点名任何字段 → 2 零 HTTP（提示 kb channel-answer）', async () => {
+    const spy = stubRoutes(detailOrNosim)
+    expect(await kbCommand([...nosimBase, '--clear-answers'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    expect(err).toContain('channel-answer')
+  })
+
+  it('--yes：body 用 question 键（不是 name）；--answers-json 原样透传；ruleType 固定 1；snapshot 落盘', async () => {
+    const answers = [{ type: 1, answer: '渠道答案', from: 2, userTagMatchType: 0 }]
+    const spy = stubRoutes(detailOrNosim)
+    expect(await kbCommand([...nosimBase, '--question', '新问题',
+      '--answers-json', JSON.stringify(answers), '--yes'])).toBe(0)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail, WRITE_PATHS.editNosim])
+    const sent = bodiesOf(spy)[1]!
+    expect(sent).toEqual({
+      id: 9, robotId: 1000001, question: '新问题', answer: '旧答案', validitySwitch: 1, categoryId: 7,
+      ruleType: 1, channelAnswers: answers,
+    })
+    expect(sent).not.toHaveProperty('name')
+    expect(meta().endpoint).toBe('ai.knowledge.editKnowledgeNoSimilars')
+    expect(meta().snapshot).toEqual(DETAIL)
+    expect(typeof meta().snapshot_file).toBe('string')
+    expect(existsSync(String(meta().snapshot_file))).toBe(true)
+  })
+
+  it('--clear-answers → channelAnswers:[]；changes.channelAnswers（from=getDetail.channelAnswer 或 null，changed:true）', async () => {
+    const withChannel = { ...DETAIL, channelAnswer: { type: 1, data: [{ answer: '旧渠道答案', from: 1, userTagMatchType: 0 }] } }
+    let spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: withChannel } : NOSIM_OK))
+    expect(await kbCommand([...nosimBase, '--question', '新问题', '--clear-answers'])).toBe(4)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
+    let e = errorOf()
+    expect(e.preview).toEqual({
+      id: 9, robotId: 1000001, question: '新问题', answer: '旧答案', validitySwitch: 1, categoryId: 7,
+      ruleType: 1, channelAnswers: [],
+    })
+    let ch = e.changes as Record<string, Record<string, unknown>>
+    expect(ch.question).toEqual({ from: '旧问题', to: '新问题', changed: true })
+    expect(ch.channelAnswers).toEqual({
+      from: withChannel.channelAnswer, to: [], changed: true,
+    })
+    expect(ch).not.toHaveProperty('name')
+
+    // 当前对象没有 channelAnswer 键 → from 为 null
+    out = ''; __resetBuckets()
+    spy = stubRoutes(detailOrNosim)
+    expect(await kbCommand([...nosimBase, '--answer', '新答案', '--clear-answers'])).toBe(4)
+    e = errorOf()
+    ch = e.changes as Record<string, Record<string, unknown>>
+    expect(ch.channelAnswers).toEqual({ from: null, to: [], changed: true })
+    expect(ch).not.toHaveProperty('question')
+    expect(spy).toHaveBeenCalledTimes(1)
+  })
+
+  it('--yes 下 --clear-answers → 恰一次写且 channelAnswers 为 []', async () => {
+    const spy = stubRoutes(detailOrNosim)
+    expect(await kbCommand([...nosimBase, '--validity-switch', '0', '--clear-answers', '--yes'])).toBe(0)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail, WRITE_PATHS.editNosim])
+    expect(bodiesOf(spy)[1]).toMatchObject({ validitySwitch: 0, ruleType: 1, channelAnswers: [] })
+  })
+
+  it('not_found → 1 零写；无 --yes 确认信封带 snapshot/changes；--yes 落盘快照', async () => {
+    let spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, message: 'success' } : NOSIM_OK))
+    expect(await kbCommand([...nosimBase, '--question', 'x', '--clear-answers', '--yes'])).toBe(1)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
+
+    out = ''; __resetBuckets()
+    spy = stubRoutes(detailOrNosim)
+    expect(await kbCommand([...nosimBase, '--question', 'x', '--clear-answers'])).toBe(4)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
+    expect(errorOf().snapshot).toEqual(DETAIL)
+    expect(errorOf().changes).toBeTruthy()
+  })
+})

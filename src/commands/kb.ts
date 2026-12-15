@@ -83,6 +83,11 @@ const KB_USAGE = `用法：qiyu kb <子命令> [参数]
                [--profile <档名>] [--yes]
                            读-改-写标准问题：先 getDetail 取当前对象，只改点名字段（至少点名一个）。
                            similars 三态：--similar 替换 / --clear-similars 清空 / 都不给不发送（不更新）
+  qiyu kb edit-nosim --robot-id <id> --knowledge-id <id> (--answers-json <JSON数组> | --clear-answers)
+               [--question <文本>] [--answer <文本>] [--category-id <id>] [--validity-switch 0|1]
+               [--effective-time <时刻> --failure-time <时刻>] [--profile <档名>] [--yes]
+                           读-改-写标准问题（联合提交规则答案，写侧字段名 question）：
+                           规则答案必须显式二选一（--answers-json 原样透传 ≤20 项 / --clear-answers 发送 [] 清空）
 
 --robot-id     机器人 id（三条命令都必填）。search/categories 实测按它隔离；
                detail 必填但服务端不校验 —— 用别的机器人的 robotId 查同一个
