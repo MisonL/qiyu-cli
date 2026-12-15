@@ -192,8 +192,12 @@ describe('session get：默认脱敏', () => {
     expect(await sessionCommand(['queue', '某组', '--profile', '哨兵档名XYZ'])).toBe(2)
     expect(out + err).not.toContain('哨兵档名XYZ')
     expect(String(errorOf().message)).toContain('配置取值不回显')
+    // 诊断 hint 只点名 flag 名、要求原样再传（新进程不会替你记住本次选择）
+    expect(String(errorOf().message)).toContain('把本次用到的 --db/--profile/--backend 一并带上')
 
-    // 组名路径的 no-match hint 同样不嵌 --db 取值（沿用本次选择即可复现）
+    // 组名路径的 no-match hint 同样不嵌 --db 取值；恢复命令是裸命令 + 「带上本次 flag」
+    // 的如实指令——不得再宣称「沿用本次选择」（那是错的：裸命令只按新进程的
+    // argv/环境/配置重解析，省略 flag 会落到默认库；2026-12-15 Codex 复审）。
     __resetBuckets()
     const db = join(home, 'db 哨兵目录', 'q.duckdb')
     await seedStaffGroupsDb(db, [{ id: 812, name: 'A/一线' }])
@@ -202,6 +206,9 @@ describe('session get：默认脱敏', () => {
     expect(out + err).not.toContain('不存在的组哨兵-Q')
     expect(out + err).not.toContain('db 哨兵目录')
     expect(err).toContain('不回显输入值')
+    // hint 在 stdout 的紧凑 JSON 信封里（stderr 只写 message 一行）
+    expect(out).toContain('把本次用到的 --db/--profile/--backend 一并带上')
+    expect(out + err).not.toContain('沿用本次')
   })
 
   it('组名解析的 resolved 图例恒含归属句（共享 store.path 也能读到不承诺同租户）', async () => {

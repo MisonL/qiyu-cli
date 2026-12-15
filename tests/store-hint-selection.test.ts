@@ -692,4 +692,32 @@ describe('恢复命令的漂移守卫（源码文本）', () => {
     ]
     for (const t of fixed) expect(BARE_HINT.test(t), t).toBe(false)
   })
+
+  it('会话族裸恢复 hint 不得宣称「沿用本次选择」——那是错的（新进程重解析，会落到默认库）', () => {
+    // 会话读族承诺零取值回显，hint 只能给裸命令（output.ts 的 *Unlocated 渲染器）。
+    // 但裸命令在新进程里只按它自己的 argv + 环境与配置重解析：选择来自环境/配置时天然
+    // 复现；来自本次 flag 时必须由调用方原样再传，否则同步/诊断作用在**默认库**上。
+    // 2026-12-15 Codex 复审：初版文案「（沿用本次的 --db/--profile/--backend 选择）」
+    // 会让 Agent 以为不必再传 flag——本守卫把这套不实说法钉死在源码层（行为层用例见
+    // tests/commands/session.test.ts「配置层错误」；staff 分支暂无会话族调用点，
+    // 行为用例够不着，只能靠这里扫）。
+    const CLAIM = /沿用本次|同一选择|同一次选择/
+    const offenders: string[] = []
+    for (const f of walk(SRC)) {
+      const code = stripCommentLines(readFileSync(f, 'utf8'))
+      if (CLAIM.test(code)) offenders.push(relative(SRC, f))
+    }
+    expect(offenders, '不得宣称裸命令自动沿用本次选择').toEqual([])
+    // 自检：2026-12-15 修复前的真实文案（渲染后文本）必须命中
+    for (const t of [
+      '先 `qiyu sync run` 同步（沿用本次的 --db/--profile/--backend 选择），',
+      '用 `qiyu sync status`（同一选择）看水位',
+      '生效配置用 `qiyu store status` 查看（同一次选择）',
+    ]) expect(CLAIM.test(t), t).toBe(true)
+    // 修复后的如实指令必须放过
+    for (const t of [
+      '先 `qiyu sync run` 同步（把本次用到的 --db/--profile/--backend 一并带上），',
+      '用 `qiyu sync status`（同样带上）看水位',
+    ]) expect(CLAIM.test(t), t).toBe(false)
+  })
 })

@@ -157,11 +157,12 @@ export async function resolveRef(
           ? '先 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 同步，'
             + '或用 `qiyu resolve --name` 查 id；也可直接传数字 id。'
             + '用 `' + syncStatusCommand(loc) + '` 看水位'
-          // inputEcho:false（会话读族）：hint 也不嵌取值——恢复命令沿用本次的
-          // --db/--profile/--backend 选择即可，重复执行不丢上下文（2026-12-15 评审）。
-          : '先 `' + syncRunCommandUnlocated() + '` 同步（沿用本次的 --db/--profile/--backend 选择），'
+          // inputEcho:false（会话读族）：hint 也不嵌取值——只给裸命令，并要求把本次
+          // 用到的 --db/--profile/--backend 原样再传（新进程只按自己的 argv/环境/配置
+          // 重解析，省略 flag 会落到默认库——2026-12-15 Codex 复审）。
+          : '先 `' + syncRunCommandUnlocated() + '` 同步（把本次用到的 --db/--profile/--backend 一并带上），'
             + '或用 `qiyu resolve --name` 查 id；也可直接传数字 id。'
-            + '用 `' + syncStatusCommandUnlocated() + '`（同一选择）看水位') }
+            + '用 `' + syncStatusCommandUnlocated() + '`（同样带上）看水位') }
     }
     if (hits.length > 1) {
       return { exit: fail({
@@ -189,7 +190,7 @@ export async function resolveRef(
         hint: echoInput
           ? '先用 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 重新同步该表，'
             + '或改用数字 id 直接传参'
-          : '先用 `' + syncRunCommandUnlocated() + '` 重新同步该表（沿用本次的 --db/--profile/--backend 选择），'
+          : '先用 `' + syncRunCommandUnlocated() + '` 重新同步该表（把本次用到的 --db/--profile/--backend 一并带上），'
             + '或改用数字 id 直接传参',
       }) }
     }
@@ -204,8 +205,8 @@ export async function resolveRef(
       echoInput
         ? '组名用完整 `/` 路径（如 上级/下级）；先 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 同步。'
           + '用 `' + syncStatusCommand(loc) + '` 看水位'
-        : '组名用完整 `/` 路径（如 上级/下级）；先 `' + syncRunCommandUnlocated() + '` 同步（沿用本次的 --db/--profile/--backend 选择）。'
-          + '用 `' + syncStatusCommandUnlocated() + '`（同一选择）看水位') }
+        : '组名用完整 `/` 路径（如 上级/下级）；先 `' + syncRunCommandUnlocated() + '` 同步（把本次用到的 --db/--profile/--backend 一并带上）。'
+          + '用 `' + syncStatusCommandUnlocated() + '`（同样带上）看水位') }
   }
   if (groups.length > 1) {
     return { exit: fail({
@@ -229,7 +230,7 @@ export async function resolveRef(
       hint: echoInput
         ? '先用 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 重新同步该表，'
           + '或改用数字 id 直接传参'
-        : '先用 `' + syncRunCommandUnlocated() + '` 重新同步该表（沿用本次的 --db/--profile/--backend 选择），'
+        : '先用 `' + syncRunCommandUnlocated() + '` 重新同步该表（把本次用到的 --db/--profile/--backend 一并带上），'
           + '或改用数字 id 直接传参',
     }) }
   }

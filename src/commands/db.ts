@@ -202,7 +202,8 @@ export async function openGuardedSession(  flags: StoreFlags,
     // 按固定文案重渲；具体哪条键坏了用它自带的诊断命令查（store status 不受此约束）。
     if (opts.redactConfigValues === true && (e as { kind?: unknown }).kind === undefined) {
       return { exit: usageFail('本地库配置不可用（配置取值不回显）：检查 --profile/--backend/--db '
-        + '的拼写与配置文件里的对应键；生效配置用 `qiyu store status` 查看（同一次选择）') }
+        + '的拼写与配置文件里的对应键；生效配置用 `qiyu store status` 查看（把本次用到的 '
+        + '--db/--profile/--backend 一并带上——新进程不会替你记住本次选择）') }
     }
     return { exit: failFromTagged(e) }
   }

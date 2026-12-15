@@ -200,10 +200,12 @@ export function syncRunCommand(path: string, profileFlag?: string, backendFlag?:
 
 /**
  * 不带定位的恢复命令（**仅会话读族**）：该族承诺错误文本零取值回显，hint 里不能出现
- * `--db` 路径、档名或后端取值，改写成「沿用本次选择」的通用命令，Agent 原样重跑同一组
- * flag 即可（2026-12-15 全面评审）。其余调用点必须继续用 `syncRunCommand`/
- * `syncStatusCommand`（复现本次选择；`tests/store-hint-selection.test.ts` 的源码漂移守卫
- * 钉的就是「裸命令 = 读错库」这类事故）。
+ * `--db` 路径、档名或后端取值，只能给裸命令、由调用方文案要求把本次用到的
+ * --db/--profile/--backend **原样再传**——裸命令在新进程里只按它自己的 argv + 环境与
+ * 配置重解析：选择来自环境/配置时天然复现，来自本次 flag 时省略会落到默认库、
+ * 同步/诊断错库（Codex 2026-12-15 复审；此前「沿用本次选择」的说法是错的）。其余调用点
+ * 必须继续用 `syncRunCommand`/`syncStatusCommand`（复现本次选择；
+ * `tests/store-hint-selection.test.ts` 的源码漂移守卫钉的就是「裸命令 = 读错库」这类事故）。
  */
 export function syncRunCommandUnlocated(): string { return 'qiyu sync run' }
 

@@ -30,6 +30,10 @@
   `resolveRef` 在会话族的 `inputEcho:false` 路径下也不再嵌 `--db`/档名取值。
 - **`session queue` 的 `resolved` 图例补归属恒含句**（2026-12-15 全面评审）：两个档可以显式
   配置同一个 `store.path`，触发式披露判不出来——图例恒含「不承诺与本次请求同租户」。
+- **会话族恢复 hint 的「沿用本次选择」说法修正**（2026-12-15 复审）：裸 `qiyu sync run` /
+  `qiyu sync status` / `qiyu store status` 在新进程里只按自己的 argv 与环境/配置重解析，
+  选择来自本次 flag 时照抄会落到默认库；hint 改为如实要求「把本次用到的
+  --db/--profile/--backend 一并带上」（仍零取值回显，只点名 flag 名）。
 
 - **`session queue` 静默吞掉配置权限告警**（2026-12-11 自查）：失败捕获区在组名解析**成功**时
   仍丢弃区内 stderr 诊断，导致 644 配置的「建议 chmod 600」告警丢失；现在区内缓冲、成功补发，
