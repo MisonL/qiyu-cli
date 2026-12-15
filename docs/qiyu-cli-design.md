@@ -518,7 +518,7 @@ Agent 拿到的是 405/404 或 302+HTML，这正是触发"漫长的自我调试"
 |---|---|
 | **`deleteKnowledges` 是批量删除** | 一次调用可移除多条问题，且这些 id 是标准问 id。返回的 `data` 是**失败**列表，因此空数组意味着全部成功 —— **与通常约定相反**，很容易被误读为"什么都没发生" |
 | **空数组 ≠ 无操作** | 在 `editChannelAnswer` 和 `editKnowledgeNoSimilars` 中，`channelAnswers: []` 会**清空**规则答案，非空数组则会**替换**它们（"历史内容被清除"）。不存在部分更新 |
-| **`editKnowledge` 需要完整对象，但仍有三个字段是三态的** | `id`/`robotId`/`name`/`answer`/`validitySwitch`/`categoryId` 都在文档的 `required` 列表中，因此它是**读-改-写**，而不是 patch。**但 `similars`、`effectiveTime` 和 `failureTime` 并非必填，且确确实实是三态的**：关于 `similars` 的原文是 `传[]清空相似问，不传该字段不更新` —— **省略 = 不变，`[]` = 清空，有值 = 替换**。"总是全量发送"和"省略即清空"都不对，而且这两种失败模式恰好相反：body 不完整会丢掉六个必填字段，而激进的 `[]` 则会无声地抹掉一条问题的相似问列表 |
+| **`editKnowledge` 需要完整对象，且 `similars` 是三态的（`effectiveTime`/`failureTime` 的省略语义未文档化）** | `id`/`robotId`/`name`/`answer`/`validitySwitch`/`categoryId` 都在文档的 `required` 列表中，因此它是**读-改-写**，而不是 patch。`similars` 非必填且**有字段表依据的三态**：官方页原文 `传[]清空相似问，不传该字段不更新` —— **省略 = 不变，`[]` = 清空，有值 = 替换**。"总是全量发送"和"省略即清空"都不对，而且这两种失败模式恰好相反：body 不完整会丢掉六个必填字段，而激进的 `[]` 则会无声地抹掉一条问题的相似问列表。⚠️ **2026-12-15 更正：三态的字段表依据只对 `similars` 成立。** 官方页（`api-10845536.md` 存档于 `private/evidence/2026-12-15-kb-probe/`）对 `effectiveTime`/`failureTime` 只写「Long 类型，精确到毫秒」，**没有**「不传不更新」的说明；`getDetail` 不返回这两个字段（`robot.data.knowledge` 仅稀疏返回 41/12778 行，且 1/180s 限流不适用为 edit 的读取路径），读-改-写无法回填有效期窗口。写入族的正确处理见《2026-12-15-知识库写命令族与语义读-design.md》§5.3：不承诺「省略=保留原有效期」，并显式警示 |
 
 > **⚠️ 这 5 个接口在实测中被刻意**未**调用。** 本文档中其他每个接口都有实测探针支撑；这些**仅有文档依据**，在注册表中必须标记为 `verified: false`。读侧（`robot.data.knowledge`、`ai.knowledge.getDetail`）已完全核实，因此存在一种安全的实现模式：**先读取当前对象，然后仅改动目标字段再写回**，并且每次写操作都要求 `--yes`。
 
