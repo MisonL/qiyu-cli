@@ -4,11 +4,12 @@
 // fetch 打桩 + spy stdout/stderr。全程不打真实七鱼服务：fetch 被 `vi.stubGlobal` 替换。
 import { describe, expect, vi, beforeEach, afterEach } from 'vitest'
 import { it, captureSinks } from '../helpers/capture.js'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { kbCommand } from '../../src/commands/kb.js'
 import { __resetBuckets } from '../../src/core/http.js'
+import { canonicalJson, computeSnapshotHash, snapshotFileName } from '../../src/commands/kb-snapshot.js'
 
 let home = ''
 let out = ''
@@ -742,5 +743,259 @@ describe('kb channel-answer', () => {
     const spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, message: 'success' } : CH_ANS_OK))
     expect(await kbCommand([...chAnsBase, '--clear-answers', '--yes'])).toBe(1)
     expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
+  })
+})
+
+const D12 = { ...DETAIL, id: 12, name: '问题12' }
+const HASH_2IDS = '958c20010771b88a0b6f3e9621a7db78d4be1cc584fdcf987f7657a786828889'
+const deleteBase = ['delete', '--robot-id', '1000001']
+const detailById = (body: Record<string, unknown>): unknown => (
+  body.knowledgeId === 12 ? { code: 200, data: D12 } : { code: 200, data: DETAIL }
+)
+const detailLookup = (path: string, body: Record<string, unknown>): unknown => (
+  path === WRITE_PATHS.detail ? detailById(body) : { code: 200, data: [] }
+)
+
+describe('kb delete', () => {
+  it('纯参数：缺/不匹配 confirm-delete、重复 id、超 10、无 id、--yes 缺 confirm-snapshot、数值非法 → 2 零 HTTP', async () => {
+    const spy = stubRoutes(detailLookup)
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9'])).toBe(2)
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '2'])).toBe(2)
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--knowledge-id', '9', '--confirm-delete', '2'])).toBe(2)
+    const eleven = Array.from({ length: 11 }, (_, i) => ['--knowledge-id', String(i + 1)]).flat()
+    expect(await kbCommand([...deleteBase, ...eleven, '--confirm-delete', '11'])).toBe(2)
+    expect(await kbCommand([...deleteBase, '--confirm-delete', '1'])).toBe(2)
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1', '--yes'])).toBe(2)
+    expect(await kbCommand(['delete', '--robot-id', 'abc', '--knowledge-id', '9', '--confirm-delete', '1'])).toBe(2)
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', 'x'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('preview（无 --yes）：N 次 getDetail + 0 写，退出 4；snapshot 数组按请求顺序、snapshot_hash 固定夹具；不需要 confirm-snapshot', async () => {
+    const spy = stubRoutes(detailLookup)
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '12', '--knowledge-id', '9', '--confirm-delete', '2'])).toBe(4)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail, WRITE_PATHS.detail])
+    const e = errorOf()
+    expect(e.kind).toBe('needs_confirmation')
+    expect(e.target).toBe('ai.knowledge.deleteKnowledges')
+    expect(e.preview).toEqual({ robotId: 1000001, knowledgeIds: [12, 9] })
+    expect(e.snapshot).toEqual([D12, DETAIL])
+    expect(e.snapshot_hash).toBe(HASH_2IDS)
+    expect(e).not.toHaveProperty('profile')
+    expect(existsSync(join(home, 'snapshots')), '确认阶段不落盘').toBe(false)
+    expect(String(e.hint)).toContain('snapshot_hash')
+
+    // 无 --yes 时给了 --confirm-snapshot 也不校验（仍按 preview 处理）
+    out = ''; __resetBuckets()
+    const spy2 = stubRoutes(detailLookup)
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '12', '--knowledge-id', '9',
+      '--confirm-delete', '2', '--confirm-snapshot', 'bogus'])).toBe(4)
+    expect(errorOf().snapshot_hash).toBe(HASH_2IDS)
+    expect(pathsOf(spy2)).toEqual([WRITE_PATHS.detail, WRITE_PATHS.detail])
+  })
+
+  it('--yes 匹配 hash → N 读 + 1 写；body 逐键；部分失败形状判定；快照落盘；成功 meta 净化', async () => {
+    const spy = stubRoutes((path, body) => {
+      if (path === WRITE_PATHS.detail) return detailById(body)
+      return { code: 200, data: [9] } // 失败列表只有 9 → 12 成功
+    })
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '12', '--knowledge-id', '9',
+      '--confirm-delete', '2', '--confirm-snapshot', HASH_2IDS, '--yes'])).toBe(0)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail, WRITE_PATHS.detail, WRITE_PATHS.delete])
+    expect(bodiesOf(spy)[2]).toEqual({ robotId: 1000001, knowledgeIds: [12, 9] })
+    expect(meta().endpoint).toBe('ai.knowledge.deleteKnowledges')
+    expect(meta().applied).toEqual({ robotId: 1000001, knowledgeIds: [12, 9] })
+    expect(meta().unverified_endpoint).toBe(true)
+    expect(meta().snapshot).toEqual([D12, DETAIL])
+    expect(meta().result).toEqual({ status: 'ok', requested: 2, deleted: 1, failed: [9] })
+    const file = String(meta().snapshot_file)
+    expect(existsSync(file)).toBe(true)
+    const content = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
+    expect(content.endpoint).toBe('ai.knowledge.deleteKnowledges')
+    expect(content.robot_id).toBe(1_000_001)
+    expect(content.profile).toBe('default')
+    expect(content.items).toEqual([D12, DETAIL])
+    if (process.platform !== 'win32') expect(statSync(file).mode & 0o777).toBe(0o600)
+  })
+
+  it('hash 不匹配（第二次读回内容变化）→ 退出 4 + 新 snapshot_hash + 0 写', async () => {
+    const seen = new Map<number, number>()
+    const spy = stubRoutes((path, body) => {
+      if (path === WRITE_PATHS.detail) {
+        const id = Number(body.knowledgeId)
+        const n = (seen.get(id) ?? 0) + 1
+        seen.set(id, n)
+        if (n === 1) return detailById(body)
+        return { code: 200, data: id === 12 ? D12 : { ...DETAIL, answer: '被他人改过' } }
+      }
+      return { code: 200, data: [] }
+    })
+    // 第一次无 --yes 拿旧 hash
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '12', '--knowledge-id', '9', '--confirm-delete', '2'])).toBe(4)
+    const oldHash = errorOf().snapshot_hash
+    expect(oldHash).toBe(HASH_2IDS)
+    out = ''; __resetBuckets()
+    // 第二次 --yes 用旧 hash，但读回内容变了
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '12', '--knowledge-id', '9',
+      '--confirm-delete', '2', '--confirm-snapshot', HASH_2IDS, '--yes'])).toBe(4)
+    expect(pathsOf(spy)).toEqual([
+      WRITE_PATHS.detail, WRITE_PATHS.detail,
+      WRITE_PATHS.detail, WRITE_PATHS.detail,
+    ])
+    const e = errorOf()
+    expect(e.kind).toBe('needs_confirmation')
+    expect(e.target).toBe('ai.knowledge.deleteKnowledges')
+    expect(e.snapshot).toEqual([D12, { ...DETAIL, answer: '被他人改过' }])
+    expect(typeof e.snapshot_hash).toBe('string')
+    expect(e.snapshot_hash).not.toBe('958c20010771b88a0b6f3e9621a7db78d4be1cc584fdcf987f7657a786828889')
+    expect(String(e.snapshot_hash)).toMatch(/^[0-9a-f]{64}$/)
+    expect(String(e.hint)).toContain('重新确认')
+  })
+
+  it('内容指纹确定性夹具与绑定：键序无关、绑定 robotId 与 profileLabel、snapshotFileName 格式', () => {
+    expect(canonicalJson({ b: 1, a: { d: 2, c: 3 } })).toBe('{"a":{"c":3,"d":2},"b":1}')
+    const entries = [{ id: 12, data: D12 }, { id: 9, data: DETAIL }]
+    expect(computeSnapshotHash(1000001, 'default', entries)).toBe(HASH_2IDS)
+    // 数组保持原序；input 条目顺序无关（按 id 升序）
+    expect(computeSnapshotHash(1000001, 'default', [...entries].reverse())).toBe(HASH_2IDS)
+    expect(computeSnapshotHash(1000002, 'default', entries)).not.toBe(HASH_2IDS)
+    expect(computeSnapshotHash(1000001, 'staging', entries)).not.toBe(HASH_2IDS)
+    // 键序不同、语义相同的 data 得到同一 hash
+    const reordered = { ...DETAIL, answer: DETAIL.answer }
+    expect(computeSnapshotHash(1000001, 'default', [{ id: 9, data: reordered }]))
+      .toBe(computeSnapshotHash(1000001, 'default', [{ id: 9, data: DETAIL }]))
+    const fixed = Date.UTC(2026, 11, 16, 2, 3, 4, 5)
+    expect(snapshotFileName(fixed, 'abcd1234')).toBe('kb-20261216T020304005Z-abcd1234.json')
+    expect(snapshotFileName(fixed, 'abcd1234', 2)).toBe('kb-20261216T020304005Z-abcd1234-2.json')
+  })
+
+  it('哈希绑定 QIYU_PROFILE 档位标签：profile=staging 的 hash 与 default 不同，落盘 profile 记录 staging', async () => {
+    vi.stubEnv('QIYU_PROFILE', 'staging')
+    const expected = computeSnapshotHash(1000001, 'staging', [{ id: 9, data: DETAIL }])
+    const spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] }))
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1'])).toBe(4)
+    expect(errorOf().snapshot_hash).toBe(expected)
+    out = ''; __resetBuckets()
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1',
+      '--confirm-snapshot', expected, '--yes'])).toBe(0)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail, WRITE_PATHS.detail, WRITE_PATHS.delete])
+    const content = JSON.parse(readFileSync(String(meta().snapshot_file), 'utf8')) as Record<string, unknown>
+    expect(content.profile).toBe('staging')
+  })
+
+  it('响应形状矩阵：[] 全成功；false/null/缺 data/字符串数组/请求外 id → unknown + warning，绝不报全部成功', async () => {
+    const hash1 = computeSnapshotHash(1000001, 'default', [{ id: 9, data: DETAIL }])
+    const okHandler = (path: string): unknown => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] })
+    let spy = stubRoutes(okHandler)
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1',
+      '--confirm-snapshot', hash1, '--yes'])).toBe(0)
+    expect(meta().result).toEqual({ status: 'ok', requested: 1, deleted: 1, failed: [] })
+    expect(meta()).not.toHaveProperty('warning')
+
+    const unknownResponses: unknown[] = [
+      { code: 200, data: false },
+      { code: 200, data: null },
+      { code: 200, message: 'success' },
+      { code: 200, data: ['9'] },
+      { code: 200, data: [99] },
+    ]
+    for (const raw of unknownResponses) {
+      out = ''; __resetBuckets()
+      spy = stubRoutes((path, body) => (path === WRITE_PATHS.detail ? detailById(body) : raw))
+      expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1',
+        '--confirm-snapshot', hash1, '--yes']), JSON.stringify(raw)).toBe(0)
+      expect(pathsOf(spy), JSON.stringify(raw)).toEqual([WRITE_PATHS.detail, WRITE_PATHS.delete])
+      const r = meta().result as Record<string, unknown>
+      expect(r, JSON.stringify(raw)).toEqual({ status: 'unknown' })
+      expect(r).not.toHaveProperty('deleted')
+      expect(String(meta().warning)).toContain('无法判定')
+    }
+  })
+
+  it('快照文件独占创建：同名已存在 → 追加 -2 后缀，绝不覆盖既有恢复记录', async () => {
+    const fixed = Date.UTC(2026, 11, 16, 2, 3, 4, 5)
+    const hash = computeSnapshotHash(1000001, 'default', [{ id: 9, data: DETAIL }])
+    const dir = join(home, 'snapshots')
+    mkdirSync(dir, { recursive: true })
+    const existing = join(dir, snapshotFileName(fixed, hash.slice(0, 8)))
+    writeFileSync(existing, 'OLD')
+    vi.spyOn(Date, 'now').mockReturnValue(fixed)
+    stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] }))
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1',
+      '--confirm-snapshot', hash, '--yes'])).toBe(0)
+    const file = String(meta().snapshot_file)
+    expect(file).not.toBe(existing)
+    expect(file.endsWith('-2.json')).toBe(true)
+    expect(readFileSync(existing, 'utf8')).toBe('OLD')
+    const content = JSON.parse(readFileSync(file, 'utf8')) as { items: unknown[] }
+    expect(content.items).toEqual([DETAIL])
+  })
+
+  it('落盘失败 → 退出 1、零写、错误信封带 snapshot', async () => {
+    const blocker = join(home, 'blocker')
+    writeFileSync(blocker, 'not a dir')
+    vi.stubEnv('QIYU_SNAPSHOT_DIR', join(blocker, 'sub'))
+    const hash = computeSnapshotHash(1000001, 'default', [{ id: 9, data: DETAIL }])
+    const spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] }))
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1',
+      '--confirm-snapshot', hash, '--yes'])).toBe(1)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
+    const e = errorOf()
+    expect(e.code).toBe('snapshot_write_failed')
+    expect(e.snapshot).toEqual([DETAIL])
+    expect(e).not.toHaveProperty('snapshot_file')
+    expect(String(e.message)).toContain('落盘失败')
+  })
+
+  it('发送后网络错误 → 退出 3，错误信封带 snapshot 数组 + snapshot_file', async () => {
+    const hash = computeSnapshotHash(1000001, 'default', [{ id: 9, data: DETAIL }])
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname
+      if (path === WRITE_PATHS.detail) {
+        return Promise.resolve(new Response(JSON.stringify({ code: 200, data: DETAIL }),
+          { status: 200, headers: { 'content-type': 'application/json' } }))
+      }
+      return Promise.reject(new Error('fetch failed'))
+    }))
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1',
+      '--confirm-snapshot', hash, '--yes'])).toBe(3)
+    const e = errorOf()
+    expect(e.kind).toBe('network')
+    expect(e.snapshot).toEqual([DETAIL])
+    expect(existsSync(String(e.snapshot_file))).toBe(true)
+  })
+
+  it('读取失败（第 k 个 not_found / 网络错误）→ 整单拒发并点名失败 id，零写', async () => {
+    let spy = stubRoutes((path, body) => {
+      if (path !== WRITE_PATHS.detail) return { code: 200, data: [] }
+      if (body.knowledgeId === 9) return { code: 200, message: 'success' }
+      return { code: 200, data: D12 }
+    })
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '12', '--knowledge-id', '9', '--confirm-delete', '2'])).toBe(1)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail, WRITE_PATHS.detail])
+    expect(String(errorOf().message)).toContain('id=9')
+
+    out = ''; __resetBuckets()
+    // 12 先读成功；9 的网络失败用自定义 fetch 注入
+    const detail9Calls = { n: 0 }
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (path === WRITE_PATHS.detail && body.knowledgeId === 12) {
+        return Promise.resolve(new Response(JSON.stringify({ code: 200, data: D12 }),
+          { status: 200, headers: { 'content-type': 'application/json' } }))
+      }
+      if (path === WRITE_PATHS.detail && body.knowledgeId === 9) {
+        detail9Calls.n++
+        return Promise.reject(new Error('fetch failed'))
+      }
+      return Promise.resolve(new Response(JSON.stringify({ code: 200, data: [] }),
+        { status: 200, headers: { 'content-type': 'application/json' } }))
+    }))
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '12', '--knowledge-id', '9', '--confirm-delete', '2'])).toBe(3)
+    // 只读调用遇网络错误自动重试 2 次（spec §4.3 计数口径）：1 次逻辑读 = 3 次出站请求
+    expect(detail9Calls.n).toBe(3)
+    expect(String(errorOf().message)).toContain('id=9')
+    expect(errorOf().kind).toBe('network')
   })
 })

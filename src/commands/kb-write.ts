@@ -91,11 +91,20 @@ const CHANNEL_ANSWER_FLAGS: FlagSpec[] = [
   PROFILE, YES,
 ]
 
+const DELETE_FLAGS: FlagSpec[] = [
+  { name: '--robot-id', kind: 'value' },
+  { name: '--knowledge-id', kind: 'repeatable' },
+  { name: '--confirm-delete', kind: 'value' },
+  { name: '--confirm-snapshot', kind: 'value' },
+  PROFILE, YES,
+]
+
 export const KB_WRITE_SPECS: CommandSpec[] = [
   { path: ['kb', 'add'], flags: [...GLOBAL_FLAGS, ...ADD_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
   { path: ['kb', 'edit'], flags: [...GLOBAL_FLAGS, ...EDIT_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
   { path: ['kb', 'edit-nosim'], flags: [...GLOBAL_FLAGS, ...EDIT_NOSIM_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
   { path: ['kb', 'channel-answer'], flags: [...GLOBAL_FLAGS, ...CHANNEL_ANSWER_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
+  { path: ['kb', 'delete'], flags: [...GLOBAL_FLAGS, ...DELETE_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
 ]
 
 // ─────────────────────────── 校验工具（纯参数，零 HTTP） ───────────────────────────
@@ -458,6 +467,35 @@ export function kbChannelAnswerFieldNotes(): Record<string, string> {
       + '⚠️ 读侧 channelAnswer 是单数对象、写侧 channelAnswers 是数组，item 结构未文档化 —— 快照里的规则答案仅供人工参考，不是可直接回传的载荷',
     snapshot_file: '写前落盘的快照文件路径（JSON：captured_at / endpoint / robot_id / profile / items 原值）——'
       + '在任何写请求发出之前落盘，落盘失败则拒发',
+    preview: '（仅在 needs_confirmation 错误里）将要发送的完整请求体 —— 确认前先看它',
+    profile: '（仅在显式给了 --profile 的 needs_confirmation 错误里）本次写操作选中的凭证档位',
+  }
+}
+
+export function kbDeleteFieldNotes(): Record<string, string> {
+  return {
+    data: 'deleteKnowledges 宽松解包后的载荷：服务端文档语义是「失败的 id 列表」（反约定：空数组 = 全部成功）。'
+      + '⚠️ 写端点响应信封从未实测：ok:true 只代表 HTTP 200 且宽松解包成功，不代表删除已生效——务必用 qiyu kb search / kb detail 复核，'
+      + '并看 meta.result 的形状判定结论',
+    applied: '实际发送的请求体（鉴权参数除外）—— 与确认阶段 error.preview 同源',
+    endpoint: '本次调用的接口 id',
+    unverified_endpoint: '恒为 true：写端点的响应信封从未实测。成功/失败判定、data 语义、限流行为都只有文档依据',
+    snapshot: '写前读取的完整 getDetail 原样载荷数组（按请求 id 顺序）。成功输出里这份已按错误信封同口径净化'
+      + '（控制字符显示为 ·），落盘文件保留原值。⚠️ getDetail 不返回 effectiveTime/failureTime，快照无法完整恢复有效期窗口',
+    snapshot_file: '写前落盘的快照文件路径（JSON：captured_at / endpoint / robot_id / profile / items 原值）——'
+      + '在任何写请求发出之前落盘，落盘失败则拒发',
+    snapshot_hash: '（仅在 needs_confirmation 错误里）删除内容指纹：64 位小写 sha256 十六进制，绑定 robotId、凭证档位标签'
+      + '（--profile 或 QIYU_PROFILE 或 default）与每个 id 的规范 JSON 内容。--yes 重跑必须原样回传为 --confirm-snapshot，'
+      + '内容变了会重新确认。覆盖边界：只覆盖 getDetail 可见字段（含 updateTime），连 updateTime 都不变的不可见变更'
+      + '（例如只改有效期窗口）检测不到',
+    result: '按响应形状判定重组的删除结果。仅当载荷是整数数组且元素全部在请求 id 集合内才给 status:ok，'
+      + '其余形状一律 status:unknown 并附 warning —— 绝不把未知结果报告成全部成功',
+    'result.status': 'ok = 响应形状可判定（failed 是失败 id 列表，空数组 = 全部成功）。'
+      + 'unknown = 形状不符合预期或载荷缺失，无法判定哪些删除成功',
+    'result.requested': '本次请求删除的 id 个数',
+    'result.deleted': '判定成功删除的个数（requested 减去失败 id 数）',
+    'result.failed': '服务端报告的失败 id 数组（来自响应 data，空数组 = 全部成功）',
+    warning: '与未知删除结果配套的人读说明（写响应未实测，无法判定哪些删除成功时出现）',
     preview: '（仅在 needs_confirmation 错误里）将要发送的完整请求体 —— 确认前先看它',
     profile: '（仅在显式给了 --profile 的 needs_confirmation 错误里）本次写操作选中的凭证档位',
   }
@@ -933,10 +971,172 @@ export async function kbChannelAnswer(argv: string[], usageText: string): Promis
   })
 }
 
-// ─────────────────────────── 分派表（随任务逐步补全） ───────────────────────────
+// ─────────────────────────── kb delete ───────────────────────────
+
+const DELETE_CONFIRM_HINT =
+  '这是对知识库条目的批量删除写操作（不可逆）。**必须由人类确认**后再执行 —— 不要自动追加 --yes。'
+  + CONFIRM_HINT_TAIL
+  + '⚠️ 首次（无 --yes）已读取每个 id 的当前内容并给出 error.snapshot_hash：确认后重跑必须带 --yes 与 '
+  + '--confirm-snapshot <hash>（取 error.snapshot_hash）。'
+  + '⚠️ 若目标内容在确认后被修改，重跑会退出 4 并给出新的 snapshot_hash，需要人类重新确认当前内容。'
+  + '⚠️ 指纹覆盖 getDetail 可见字段（含 updateTime）——若服务端存在连 updateTime 都不变的不可见变更'
+  + '（例如只改有效期窗口），指纹检测不到。'
+
+export async function kbDelete(argv: string[], usageText: string): Promise<number> {
+  const flags = [...GLOBAL_FLAGS, ...DELETE_FLAGS]
+  const ph = parseAndHelp(argv, flags, 'kb delete', usageText)
+  if (ph.exit !== undefined) return ph.exit
+  const parsed = ph.parsed
+  const yes = parsed.bools.has('--yes')
+
+  let robotId: number
+  let ids: number[]
+  let confirmSnapshot: string | undefined
+  try {
+    requireFlags(parsed.values, ['--robot-id', '--confirm-delete'])
+    const rawIds = parsed.multi.get('--knowledge-id')
+    if (rawIds === undefined || rawIds.length === 0) {
+      throw new ValueFlagError('缺少必填参数：--knowledge-id（可重复，1..10 个）')
+    }
+    robotId = parsePositiveInt(parsed.values.get('--robot-id')!, '--robot-id')
+    ids = rawIds.map((r) => parsePositiveInt(r, '--knowledge-id'))
+    if (ids.length > MAX_DELETE_IDS) {
+      throw new ValueFlagError(`--knowledge-id 一次最多 ${MAX_DELETE_IDS} 个（收到 ${ids.length} 个）—— 请分批调用`)
+    }
+    const seen = new Set<number>()
+    const dup: number[] = []
+    for (const id of ids) {
+      if (seen.has(id)) { if (!dup.includes(id)) dup.push(id) } else seen.add(id)
+    }
+    if (dup.length > 0) {
+      throw new ValueFlagError(
+        `--knowledge-id 含重复 id（${dup.join('、')}）—— 不去重：确认的 id 数必须与实际删除的一致，请去掉重复项`,
+      )
+    }
+    const confirmDelete = parsePositiveInt(parsed.values.get('--confirm-delete')!, '--confirm-delete')
+    if (confirmDelete !== ids.length) {
+      throw new ValueFlagError(
+        `--confirm-delete ${confirmDelete} 与 --knowledge-id 的个数（${ids.length}）不一致 —— 它必须等于本次要删除的 id 个数`,
+      )
+    }
+    confirmSnapshot = parsed.values.get('--confirm-snapshot')
+    if (yes && confirmSnapshot === undefined) {
+      throw new ValueFlagError(
+        '--yes 重跑时必须同时给 --confirm-snapshot <hash>（取上一轮 preview 的 error.snapshot_hash）'
+        + '—— 无 --yes 的确认阶段不需要它',
+      )
+    }
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+
+  const spec = byId('ai.knowledge.deleteKnowledges')
+  const rc = resolveProfileAndCreds(parsed, spec)
+  if (rc.exit !== undefined) return rc.exit
+  const { profileInput, creds } = rc
+
+  const detailSpec = byId('ai.knowledge.getDetail')
+  const entries: Array<{ id: number; data: Record<string, unknown> }> = []
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i]!
+    let d: CallResult
+    try {
+      d = await call(detailSpec, { robotId, knowledgeId: id }, { credentials: creds })
+    } catch (e) {
+      return failTagged(e, detailSpec,
+        `delete 快照读取 id=${id} 失败（第 ${i + 1}/${ids.length} 个），整单拒发（未发出任何写请求）`)
+    }
+    if (d.notFound) {
+      return fail({
+        code: 'not_found', kind: 'param', retryable: false,
+        message: `delete 的第 ${i + 1}/${ids.length} 个目标 id=${id} 读不到详情（getDetail 返回空）`
+          + '—— 最常见成因是相似问 id（服务端只接受标准问 id）或不存在。整单拒发，未发出任何写请求',
+        hint: 'knowledgeId 必须是存在的标准问 id。用 qiyu kb search 核对后重试',
+      })
+    }
+    if (d.payload === null || typeof d.payload !== 'object' || Array.isArray(d.payload)) {
+      return fail({
+        code: 'unexpected_shape', kind: 'unknown', retryable: false,
+        message: `delete 快照读取 id=${id} 的 data 不是对象 —— 整单拒发，未发出任何写请求`,
+        hint: '服务端响应形状与文档不符 —— 先用 qiyu kb detail 复核该 id 的返回',
+      })
+    }
+    entries.push({ id, data: d.payload as Record<string, unknown> })
+  }
+  const snapshots = entries.map((en) => en.data)
+  const profileLabel = profileLabelOf(profileInput)
+  const snapshotHash = computeSnapshotHash(robotId, profileLabel, entries)
+  const body: Record<string, unknown> = { robotId, knowledgeIds: ids }
+
+  try {
+    assertConfirmed(spec, yes)
+  } catch (e) {
+    return handleGateError(e, spec, {
+      preview: body,
+      snapshot: snapshots,
+      snapshotHash,
+      hint: DELETE_CONFIRM_HINT,
+      ...(profileInput !== undefined ? { profile: profileInput } : {}),
+    })
+  }
+
+  if (yes && confirmSnapshot !== snapshotHash) {
+    return fail({
+      code: 'confirm_required', kind: 'needs_confirmation', retryable: false,
+      message: `--confirm-snapshot 与重新读取的内容指纹不符（收到 ${confirmSnapshot}，新鲜计算 ${snapshotHash}）`
+        + '—— 目标内容在确认后被修改过，或 hash 属于别的目标/档位。未发出任何写请求，需要重新确认',
+      hint: '把新的 error.preview / error.snapshot / error.snapshot_hash 交给人类重新确认；不要自动改用新 hash 重试',
+      confirmRequired: true, target: spec.id,
+      preview: body, snapshot: snapshots, snapshotHash,
+      ...(profileInput !== undefined ? { profile: profileInput } : {}),
+    })
+  }
+
+  const w = writeSnapshotOrFail({
+    spec, robotId, profileLabel, items: snapshots,
+    hash8: snapshotHash.slice(0, 8), snapshotForError: snapshots,
+  })
+  if ('exit' in w) return w.exit
+
+  let r: CallResult
+  try {
+    r = await call(spec, body, { credentials: creds })
+  } catch (e) {
+    return failTagged(e, spec, undefined, { snapshot: snapshots, snapshotFile: w.path })
+  }
+
+  const payload = r.payload
+  const requestedSet = new Set(ids)
+  let result: Record<string, unknown>
+  let warning: string | undefined
+  if (Array.isArray(payload) && payload.every((x) =>
+    typeof x === 'number' && Number.isInteger(x) && requestedSet.has(x))) {
+    const failed = payload as number[]
+    result = { status: 'ok', requested: ids.length, deleted: ids.length - failed.length, failed }
+  } else {
+    result = { status: 'unknown' }
+    warning = '写响应未实测，无法判定哪些删除成功——用 kb search/detail 复核'
+      + '（响应形状不符合「失败 id 的整数数组且全部在请求集合内」的预期）'
+  }
+
+  return ok({ data: r.payload ?? null }, {
+    field_notes: kbDeleteFieldNotes(),
+    endpoint: spec.id,
+    applied: body,
+    unverified_endpoint: true,
+    snapshot: sanitizeDeepForOutput(snapshots),
+    snapshot_file: w.path,
+    result,
+    ...(warning !== undefined ? { warning } : {}),
+  })
+}
+
+// ─────────────────────────── 分派表 ───────────────────────────
 export const KB_WRITE_HANDLERS: Record<string, (argv: string[], usageText: string) => Promise<number>> = {
   add: kbAdd,
   edit: kbEdit,
   'edit-nosim': kbEditNosim,
   'channel-answer': kbChannelAnswer,
+  delete: kbDelete,
 }

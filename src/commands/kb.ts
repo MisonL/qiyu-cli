@@ -92,6 +92,11 @@ const KB_USAGE = `用法：qiyu kb <子命令> [参数]
                [--profile <档名>] [--yes]
                            只改渠道规则答案（ruleType 固定 1）：--answers-json 原样透传 ≤20 项 /
                            --clear-answers 发送 [] 清空；发送前 getDetail 取快照
+  qiyu kb delete --robot-id <id> --knowledge-id <id>... --confirm-delete <n>
+               [--confirm-snapshot <hash>] [--profile <档名>] [--yes]
+                           批量删除标准问题（一次 1..10 个且不可重复；--confirm-delete 必须等于 id 个数）。
+                           首次无 --yes 只读取并给 preview/snapshot/snapshot_hash；
+                           --yes 重跑必须带 --confirm-snapshot <hash>（取 preview 的 snapshot_hash），内容变了会重新确认
 
 --robot-id     机器人 id（三条命令都必填）。search/categories 实测按它隔离；
                detail 必填但服务端不校验 —— 用别的机器人的 robotId 查同一个
