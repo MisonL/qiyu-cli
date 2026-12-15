@@ -352,9 +352,19 @@ function driftError(message: string): QiyuError {
 /** 合法 JSON 整数词法（无前导零/小数点/指数/符号）—— `total` 原始数词的唯一判据。 */
 const INT_LEXICAL = /^(0|[1-9]\d*)$/
 
-/** 原始词回显截断（字符串值可能是整段载荷，别把 100KB 塞进错误消息）。 */
-function shortToken(token: string): string {
-  return token.length > 40 ? `${token.slice(0, 40)}…` : token
+/**
+ * 原始词的安全描述（**不回显内容**）：`total`/`count` 的值位漂移时该 token 可能是
+ * 任意文本（含客户 PII），错误文本只写形态类别与长度，不复制外部字节；需要原文时
+ * 用 `api call` 诊断（与会话族的「上游正文不回显」同一条防线，2026-12-15 评审）。
+ */
+function tokenShape(token: string): string {
+  const quoted = token.length >= 2 && token.startsWith('"') && token.endsWith('"')
+  const body = quoted ? token.slice(1, -1) : token
+  const kind = /^-?\d+\.\d+([eE][+-]?\d+)?$/.test(body)
+    ? '小数'
+    : /^-?\d+[eE][+-]?\d+$/.test(body) ? '指数'
+      : /^-?\d+$/.test(body) ? '整数' : '非数字'
+  return `${quoted ? '被引号包裹的' : ''}${kind}形态，长度 ${token.length}`
 }
 
 interface TicketsPage { total: number; tickets: unknown[] }
@@ -385,14 +395,14 @@ function ticketsPageOf(r: CallResult, endpointId: string): TicketsPage {
   }
   if (!INT_LEXICAL.test(scanned.token)) {
     throw driftError(
-      `响应形态漂移：total 的原始数词不是非负整数（${endpointId}，原始词 ${shortToken(scanned.token)}）—— `
+      `响应形态漂移：total 的原始数词不是非负整数（${endpointId}；${tokenShape(scanned.token)}；原文不回显，诊断用 \`api call\`）—— `
       + 'JSON.parse 会把小数/指数形态静默舍入，本命令按原文拒绝',
     )
   }
   const total = Number(scanned.token)
   if (!Number.isSafeInteger(total)) {
     throw driftError(
-      `响应形态漂移：total 超出安全整数范围（${endpointId}，原始词 ${shortToken(scanned.token)}）`,
+      `响应形态漂移：total 超出安全整数范围（${endpointId}；${tokenShape(scanned.token)}）`,
     )
   }
   const payload = r.payload
@@ -470,7 +480,7 @@ export const ATTRIBUTION_WARNING = ATTRIBUTION_SENTENCE
   + 'store.path、落多档共享的内置默认路径 —— 本地库只承诺当前快照的内容，不承诺与本次请求同租户）'
 
 /** 三个图例 `resolved` 的恒含句（§3：不承诺与本次请求同租户）。 */
-const ATTRIBUTION_LEGEND = '⚠️ 本地库只承诺「当前快照的内容」、不承诺与本次请求同租户。'
+export const ATTRIBUTION_LEGEND = '⚠️ 本地库只承诺「当前快照的内容」、不承诺与本次请求同租户。'
   + ATTRIBUTION_SENTENCE
 
 /** `filters` 空数组的说明（§4.6：措辞限定在实测范围内）。 */
@@ -737,7 +747,7 @@ function countOf(r: CallResult): CountResult {
     const n = Number(digits)
     if (!Number.isSafeInteger(n) || n < 0) {
       throw driftError(
-        `响应形态漂移：计数字段超出安全整数范围（原始词 ${shortToken(digits)}）—— `
+        `响应形态漂移：计数字段超出安全整数范围（${tokenShape(digits)}）—— `
         + '不允许把越界或舍入后的数悄悄输出成近似值',
       )
     }
@@ -746,7 +756,7 @@ function countOf(r: CallResult): CountResult {
       : { count: n }
   }
   throw driftError(
-    `响应形态漂移：计数字段不是非负整数（原始词 ${shortToken(raw)}）—— `
+    `响应形态漂移：计数字段不是非负整数（${tokenShape(raw)}）—— `
     + 'JSON.parse 会把小数/指数形态静默舍入，本命令按原文拒绝',
   )
 }

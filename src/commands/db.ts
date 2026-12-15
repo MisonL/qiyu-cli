@@ -178,6 +178,7 @@ function dirtyTimeWarning(
 export async function openGuardedSession(  flags: StoreFlags,
   purpose: ReadPathPurpose,
   probeTimeoutHint?: (loc: StoreLocation) => string,
+  opts: { redactConfigValues?: boolean } = {},
 ): Promise<{ session: SandboxSession; dbPath: string; profileFlag?: string; backendFlag?: string; pathSource: PathSource } | { exit: number }> {
   let config: StoreConfig
   let profileFlag: string | undefined
@@ -196,6 +197,13 @@ export async function openGuardedSession(  flags: StoreFlags,
     // ⚠️ failFromTagged（不是 usageFail）：配置层会抛带 `kind: config_insecure` 的错误
     // （含凭证且权限过宽 —— 退出码 1、只能由人 chmod）。包成 usageFail 会把它降级成
     // 「改参数重来」退出码 2 并丢掉 hint，与 auth/api 那条路径的说法相反。
+    // 会话读族（2026-12-15 全面评审）：配置层的未标记错误（未知 profile/后端、空白路径）
+    // 经 failFromTagged 会原样点名 --profile/--backend 的取值——该族承诺错误零取值回显，
+    // 按固定文案重渲；具体哪条键坏了用它自带的诊断命令查（store status 不受此约束）。
+    if (opts.redactConfigValues === true && (e as { kind?: unknown }).kind === undefined) {
+      return { exit: usageFail('本地库配置不可用（配置取值不回显）：检查 --profile/--backend/--db '
+        + '的拼写与配置文件里的对应键；生效配置用 `qiyu store status` 查看（同一次选择）') }
+    }
     return { exit: failFromTagged(e) }
   }
 

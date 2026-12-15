@@ -22,7 +22,7 @@ import { type Ctx, nameCtx, resolveRef } from './name-resolve-ctx.js'
 import { maskValue, maskPhoneLike, FULL, NO_MASK_WARNING } from '../query/mask.js'
 import { captureFailures, replayCapturedFailure } from '../output.js'
 // 归属披露句子单一来源（ticket-read.ts 导出）：复制第二份必然漂移（2026-12-10 评审）。
-import { ATTRIBUTION_WARNING } from './ticket-read.js'
+import { ATTRIBUTION_LEGEND, ATTRIBUTION_WARNING } from './ticket-read.js'
 
 /** 用法错误（退出码 2）：文案自构，**任何未知 token 都不回显**（v4 §4.2）。 */
 class SessionArgError extends Error {}
@@ -272,8 +272,11 @@ export function sessionErrorText(err: QiyuError): { message: string; hint?: stri
  * 名单与文案的**唯一实现点**：重渲不再经过 sessionErrorText（那是上游口径），
  * 也不再维护第二份 allow-list（scoped 复评 N3：同一名单两处写必然漏一处）。
  * `code` 是本地代码常量（非厂商字段），重渲时原样保留，不走上游码白名单。
+ *
+ * `platform` 可注入仅为**可测性**：win32 分支若只靠平台守卫，非 Windows 环境下永远
+ * 执行不到（2026-12-15 评审）；生产调用点一律走缺省。
  */
-function storeChainErrorText(kind: string): { message: string; hint?: string } {
+export function storeChainErrorText(kind: string, platform: string = process.platform): { message: string; hint?: string } {
   switch (kind) {
     case 'store_not_initialized':
       return {
@@ -294,7 +297,7 @@ function storeChainErrorText(kind: string): { message: string; hint?: string } {
       // 的 insecureConfigError 是带路径的完整版，这里只能给路径无关的执行口径）。
       return {
         message: '配置文件权限配置不安全（位置与底层正文不回显），重试无用',
-        hint: process.platform === 'win32'
+        hint: platform === 'win32'
           ? '这是配置文件或其目录的权限/ACL 问题：用 icacls 查看并收紧到仅当前用户可读写，'
             + '或对读取被拒的情形恢复继承 ACL 后重试'
           : '这是配置文件或其目录的权限问题：把配置文件收紧到仅本人可读（chmod 600，目录建议 700）；'
@@ -397,7 +400,13 @@ function sessionExit(r: CallResult, spec: SessionEndpointSpec, noMask: boolean, 
         const rowKnown = Object.prototype.hasOwnProperty.call(spec.nestedRowKnown, k)
           ? spec.nestedRowKnown[k]! : new Set<string>()
         out[k] = v.map((item) => {
-          if (item === null || typeof item !== 'object') return item
+          // 声明的行容器是对象；标量/null/数组行无法按键脱敏，也不能静默透出
+          // （与未登记键同口径：说出来，而不是假装脱敏过）。
+          if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+            const warn = `响应出现未登记的 ${k}[] 行形态（未脱敏，可能含 PII）`
+            if (!maskWarnings.includes(warn)) maskWarnings.push(warn)
+            return item
+          }
           const row = item as Record<string, unknown>
           for (const rk of Object.keys(row)) {
             if (!rowKnown.has(rk) && !maskWarnings.some((w) => w.includes(` ${rk}（`))) {
@@ -435,7 +444,10 @@ const MSG_KNOWN = new Set([
   'mType', 'matchKnowledgeId', 'matchType', 'msg', 'sessionId', 'staffId', 'staffName',
   'status', 'time', 'userId', 'userName',
 ])
-const MSG_MASK: Record<string, SessionRule> = { sessionId: 'id', userName: 'full' }
+// ⚠️ userId 与 get 的 GET_MASK 同口径（2026-12-15 评审）：同名字段两种策略是隐性
+// 旁路——get 打码的号码形态 userId，在 messages 上原样透出。msg 正文不脱敏是本命令
+// 的声明语义，不构成对 userId 的豁免。
+const MSG_MASK: Record<string, SessionRule> = { sessionId: 'id', userId: 'id', userName: 'full' }
 const MESSAGES_APPLIED = (body: Record<string, unknown>, { noMask }: { noMask: boolean }): Record<string, unknown> => ({
   session_id: noMask ? String(body.sessionId) : maskPhoneLike(String(body.sessionId)),
   mtypes: body.mTypes,
@@ -444,6 +456,7 @@ const MESSAGES_ENDPOINT: SessionEndpointSpec = {
   endpoint: 'export.session.one.message', flags: MESSAGES_SPEC.flags, positionals: 1,
   container: 'array', fieldNotes: () => ({
     sessionId: '会话 id（数值）；号码形态打码、否则原样（非常规载体整值遮盖）',
+    userId: '客户内部 id，号码形态打码、否则原样（非常规载体整值遮盖），与 get 同口径',
     userName: '客户姓名，整值脱敏（--no-mask 时原样）',
     msg: '消息正文，默认不脱敏（本命令的存在意义），可能携带客户 PII',
     mType: '消息类型（枚举语义未文档化，原样透传）',
@@ -654,8 +667,9 @@ async function sessionTemplate(argv: string[]): Promise<number> {
   }
 }
 
-/** live 已知键集（key-sets.md 的 28 键；值合成）。 */
-const LIVE_KNOWN = new Set([
+/** live 已知键集（key-sets.md 的 28 键；值合成）。导出供测试构造「全键在场」夹具——
+ *  只有部分键在样本里时，删掉任何一个已登记键都不会让「零告警」判红（2026-12-15 评审）。 */
+export const LIVE_KNOWN = new Set([
   'averageFirstResponseTime', 'averageResponseTime', 'averageServiceTime', 'averageWaitingTime',
   'callBackCount', 'currentRobotHostingSessionCount', 'evaluateCount', 'evaluatePercent',
   'firstResponseTime', 'intelligentRelativeSatisfactionPercent', 'inviteEvaluationCount',
@@ -778,7 +792,11 @@ const QUEUE_ENDPOINT: SessionEndpointSpec = {
     masked_columns: '本端点无已裁决的客户 PII 字段，恒为空数组',
     mask_warnings: '行键集已按 2026-12-10 live 样本登记（id/realname/servingCount/maxServeCount）；出现表外键时在此告警（该键未脱敏）',
     applied: '已发请求参数回显（group_id 为解析后的数字 id）',
-    resolved: '组名解析结果（entity/input/id/matched_by 与同步水位）；数字 id 路径 source=id',
+    // 恒含归属句（与工单读族同一份导出）：pathSource==='config' 只证明本档指向该路径，
+    // **不证明独占**——两个档可配同一路径，快照可能由另一租户同步（2026-12-15 评审核实）。
+    // 触发式披露（ATTRIBUTION_WARNING）只覆盖三个可判定的成因，这句兜住判不了的情形。
+    resolved: '组名解析结果（entity/input/id/matched_by 与同步水位）；数字 id 路径 source=id。'
+      + ATTRIBUTION_LEGEND,
     warning: '归属披露：环境凭证在效或库路径被覆盖时，本地库快照与本次请求可能不同租户',
   }),
   mask: {}, nested: {}, nestedRowKnown: {}, knownKeys: QUEUE_KNOWN,
@@ -809,11 +827,15 @@ async function sessionQueue(argv: string[]): Promise<number> {
   const input = parsed.positionals[0]!
   const ctx = nameCtx({
     db: parsed.values.get('--db'), profile, backend: parsed.values.get('--backend'),
-  })
+  }, { redactConfigValues: true })
   try {
     // resolveRef → openGuardedSession 链上的失败在底层各自 fail() 直写（含 --db 路径
     // 与驱动原文）。在捕获区里跑：存储类按本族固定文案重渲（§4.2 规则 2 v4），
-    // 其余（找不到组/重名/凭证）原样重放它自己的固定模板（取值早已按 inputEcho:false 处理）。
+    // 其余原样重放它自己的模板。⚠️ 重放的 usage 并非都是 inputEcho:false 生成的：
+    // resolveRef 自己的「找不到组/数字越界」模板不回显组名，但配置层未标记错误
+    // （未知 profile/后端等）经 failFromTagged 落成 usage 时会点名配置键的取值
+    // ——那是改对配置的唯一线索、不含客户数据，边界见设计稿 §4.2 规则 2 的边界段
+    // （2026-12-15 全面评审核实，此前本注释声称「文案早已按 inputEcho:false 处理」）。
     const captured = await captureFailures(
       () => resolveRef(ctx, input, 'group', '组名', { inputEcho: false }))
     const ref = captured.value

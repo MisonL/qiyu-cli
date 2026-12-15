@@ -32,43 +32,67 @@ describe('stderr-notice：捕获区诊断的缓冲、补发与丢弃', () => {
   it('捕获区内不写；end(flush=true) 按原顺序补发', () => {
     const sink = captureStderr(); restore = sink.restore
     beginDiagnosticCapture()
-    stderrDiagnostic('第一条')
-    stderrDiagnostic('第二条\n')
-    expect(sink.text()).toBe('') // 区内不写任何输出
-    endDiagnosticCapture(true)
+    try {
+      stderrDiagnostic('第一条')
+      stderrDiagnostic('第二条\n')
+      expect(sink.text()).toBe('') // 区内不写任何输出
+    } finally {
+      // 断言失败也要收口：捕获区是模块级状态，遗留会污染同文件后续用例
+      endDiagnosticCapture(true)
+    }
     expect(sink.text()).toBe('第一条\n第二条\n')
   })
 
   it('捕获区内不写；end(flush=false) 丢弃，且下一次捕获从空缓冲开始', () => {
     const sink = captureStderr(); restore = sink.restore
     beginDiagnosticCapture()
-    stderrDiagnostic('应被丢弃')
-    endDiagnosticCapture(false)
+    try {
+      stderrDiagnostic('应被丢弃')
+    } finally {
+      endDiagnosticCapture(false)
+    }
     expect(sink.text()).toBe('')
     beginDiagnosticCapture()
-    endDiagnosticCapture(true)
-    expect(sink.text()).toBe('') // 上一区缓冲未泄漏到本次
+    try {
+      // 只为验证上一区缓冲未泄漏到本次
+      expect(sink.text()).toBe('')
+    } finally {
+      endDiagnosticCapture(true)
+    }
+    expect(sink.text()).toBe('')
   })
 
   it('嵌套：内层结束不补发，由最外层按自己的结局决定（flush 只看最外层）', () => {
     const sink = captureStderr(); restore = sink.restore
     beginDiagnosticCapture()
-    stderrDiagnostic('外层')
-    beginDiagnosticCapture()
-    stderrDiagnostic('内层')
-    endDiagnosticCapture(true) // 深度 2→1：不补发
-    expect(sink.text()).toBe('')
-    endDiagnosticCapture(false) // 最外层丢弃
+    try {
+      stderrDiagnostic('外层')
+      beginDiagnosticCapture()
+      try {
+        stderrDiagnostic('内层')
+      } finally {
+        endDiagnosticCapture(true) // 深度 2→1：不补发
+      }
+      expect(sink.text()).toBe('')
+    } finally {
+      endDiagnosticCapture(false) // 最外层丢弃
+    }
     expect(sink.text()).toBe('')
   })
 
   it('嵌套且最外层 flush=false、内层 flush=true：仍按最外层丢弃', () => {
     const sink = captureStderr(); restore = sink.restore
     beginDiagnosticCapture()
-    beginDiagnosticCapture()
-    stderrDiagnostic('x')
-    endDiagnosticCapture(true)
-    endDiagnosticCapture(false)
+    try {
+      beginDiagnosticCapture()
+      try {
+        stderrDiagnostic('x')
+      } finally {
+        endDiagnosticCapture(true)
+      }
+    } finally {
+      endDiagnosticCapture(false)
+    }
     expect(sink.text()).toBe('')
   })
 
@@ -78,12 +102,18 @@ describe('stderr-notice：捕获区诊断的缓冲、补发与丢弃', () => {
     // 只测「外层丢弃」的用例挡不住它（丢弃路径下看不出内容被清过）。
     const sink = captureStderr(); restore = sink.restore
     beginDiagnosticCapture()
-    stderrDiagnostic('外层')
-    beginDiagnosticCapture()
-    stderrDiagnostic('内层')
-    endDiagnosticCapture(true) // 深度 2→1：不写
-    expect(sink.text()).toBe('')
-    endDiagnosticCapture(true) // 最外层：按缓冲顺序一次补发
+    try {
+      stderrDiagnostic('外层')
+      beginDiagnosticCapture()
+      try {
+        stderrDiagnostic('内层')
+      } finally {
+        endDiagnosticCapture(true) // 深度 2→1：不写
+      }
+      expect(sink.text()).toBe('')
+    } finally {
+      endDiagnosticCapture(true) // 最外层：按缓冲顺序一次补发
+    }
     expect(sink.text()).toBe('外层\n内层\n')
   })
 })

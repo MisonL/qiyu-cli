@@ -13,6 +13,19 @@ import { __resetBuckets } from '../../src/core/http.js'
 
 vi.setConfig({ testTimeout: 20_000 })
 
+// 开库计数的实际边界（openSandbox）：用于钉「某些错误必须发生在开库之前」的顺序承诺。
+const openCount = vi.hoisted(() => ({ n: 0 }))
+vi.mock('../../src/query/sandbox.js', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('../../src/query/sandbox.js')>()
+  return {
+    ...mod,
+    openSandbox: async (...args: Parameters<typeof mod.openSandbox>) => {
+      openCount.n++
+      return mod.openSandbox(...args)
+    },
+  }
+})
+
 let home = ''
 let out = ''
 let err = ''
@@ -24,6 +37,7 @@ beforeEach(() => {
   vi.stubEnv('HOME', home); vi.stubEnv('USERPROFILE', home); vi.stubEnv('QIYU_PROFILE', '')
   vi.stubEnv('QIYU_APP_KEY', 'k-test'); vi.stubEnv('QIYU_APP_SECRET', 's-test')
   __resetBuckets()
+  openCount.n = 0
   captureSinks((s) => { out += s }, (s) => { err += s })
 })
 afterEach(() => {
@@ -332,8 +346,9 @@ describe('ticket 组级：读写两族合并声明', () => {
     expect(out).toContain('--ticket-id')
   })
 
-  it('读族子命令经 ticketCommand 分派：叶级 --help 写明 --profile 的凭证作用', async () => {
-    for (const sub of ['search', 'get', 'logs']) {
+  it('读族六个叶子都经 ticketCommand 分派：叶级 --help 写明 --profile 的凭证作用', async () => {
+    // 六条全跑：只查 search/get/logs 时，分派器丢掉 count 也能全绿（组帮助里它仍在）。
+    for (const sub of READ_SUBS) {
       out = ''; err = ''
       expect(await ticketCommand([sub, '--help']), sub).toBe(0)
       expect(out, sub).toContain('--profile')
@@ -533,5 +548,8 @@ describe('ticket 写族：--profile 选档（凭证与本地库同档）', () =>
       '--db', dbPath(), '--profile', 'beta'])).toBe(2)
     expect(err).toContain('环境凭证')
     expect(spy).not.toHaveBeenCalled()
+    // 顺序承诺的行为判据：profile 冲突时**一次开库都不许发生**（只看错误文案的话，
+    // 「先开库、吞掉 store 失败、再报冲突」的实现同样绿——2026-12-15 评审）。
+    expect(openCount.n).toBe(0)
   })
 })

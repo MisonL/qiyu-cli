@@ -13,6 +13,7 @@ import type { PathSource } from '../store/config.js'
 import {
   fail, usageFail, sanitizeControlChars, describeArgs,
   storeLocationOf, metadataTimeoutHint, syncStatusCommand, syncRunCommand,
+  syncRunCommandUnlocated, syncStatusCommandUnlocated,
 } from '../output.js'
 import { mapThrownToExit } from './api.js'
 import { profileFlagProblem } from './credentials-source.js'
@@ -54,7 +55,10 @@ export interface Ctx {
  * 构造名字解析上下文（写族与读族共用，**不要**在调用方各自内联一份）。
  * `store` 是解析后的 `--db`/`--profile`/`--backend` 取值（缺省 = 按环境/配置解析）。
  */
-export function nameCtx(store: { db?: string; profile?: string; backend?: string }): Ctx {
+export function nameCtx(
+  store: { db?: string; profile?: string; backend?: string },
+  opts: { redactConfigValues?: boolean } = {},
+): Ctx {
   const ctx: Ctx = {
     session: undefined,
     profileFlagInput: store.profile,
@@ -64,7 +68,8 @@ export function nameCtx(store: { db?: string; profile?: string; backend?: string
       try {
         opened = await openGuardedSession({
           db: store.db, profile: store.profile, backend: store.backend,
-        }, 'ticket-name-resolution', metadataTimeoutHint)
+        }, 'ticket-name-resolution', metadataTimeoutHint,
+        { redactConfigValues: opts.redactConfigValues })
       } catch (e) {
         return mapThrownToExit(e)
       }
@@ -146,9 +151,17 @@ export async function resolveRef(
   if (kind === 'staff') {
     const hits = await resolveStaff(session, input)
     if (hits.length === 0) {
-      return { exit: usageFail(`${flag}：${describeArgs([input])} 在本地库里找不到对应客服`,
-        '先 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 同步，或用 `qiyu resolve --name` 查 id；也可直接传数字 id。'
-        + '用 `' + syncStatusCommand(loc) + '` 看水位') }
+      return { exit: usageFail(
+        `${flag}：${echoInput ? describeArgs([input]) : '（不回显输入值）'} 在本地库里找不到对应客服`,
+        echoInput
+          ? '先 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 同步，'
+            + '或用 `qiyu resolve --name` 查 id；也可直接传数字 id。'
+            + '用 `' + syncStatusCommand(loc) + '` 看水位'
+          // inputEcho:false（会话读族）：hint 也不嵌取值——恢复命令沿用本次的
+          // --db/--profile/--backend 选择即可，重复执行不丢上下文（2026-12-15 评审）。
+          : '先 `' + syncRunCommandUnlocated() + '` 同步（沿用本次的 --db/--profile/--backend 选择），'
+            + '或用 `qiyu resolve --name` 查 id；也可直接传数字 id。'
+            + '用 `' + syncStatusCommandUnlocated() + '`（同一选择）看水位') }
     }
     if (hits.length > 1) {
       return { exit: fail({
@@ -173,8 +186,11 @@ export async function resolveRef(
         message: `本地库 staff.id 形态异常：${describeArgs([rawId])} 不是正安全整数。`
           + '直接 Number() 会把小数尾数静默舍入（如 7.0000000000000001 → 7），'
           + '本命令拒绝用舍入后的 id 发请求',
-        hint: '先用 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 重新同步该表，'
-          + '或改用数字 id 直接传参',
+        hint: echoInput
+          ? '先用 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 重新同步该表，'
+            + '或改用数字 id 直接传参'
+          : '先用 `' + syncRunCommandUnlocated() + '` 重新同步该表（沿用本次的 --db/--profile/--backend 选择），'
+            + '或改用数字 id 直接传参',
       }) }
     }
     return { id: staffId, resolved: { entity: 'staff', input, id: h.row.id,
@@ -185,8 +201,11 @@ export async function resolveRef(
   if (groups.length === 0) {
     const where = echoInput ? describeArgs([input]) : '（不回显输入值）'
     return { exit: usageFail(`${flag}：${where} 在本地库里找不到对应组`,
-      '组名用完整 `/` 路径（如 上级/下级）；先 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 同步。'
-      + '用 `' + syncStatusCommand(loc) + '` 看水位') }
+      echoInput
+        ? '组名用完整 `/` 路径（如 上级/下级）；先 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 同步。'
+          + '用 `' + syncStatusCommand(loc) + '` 看水位'
+        : '组名用完整 `/` 路径（如 上级/下级）；先 `' + syncRunCommandUnlocated() + '` 同步（沿用本次的 --db/--profile/--backend 选择）。'
+          + '用 `' + syncStatusCommandUnlocated() + '`（同一选择）看水位') }
   }
   if (groups.length > 1) {
     return { exit: fail({
@@ -207,8 +226,11 @@ export async function resolveRef(
       code: 'internal', kind: 'internal', retryable: false,
       message: `本地库 staff_groups.id 形态异常：${describeArgs([rawGroupId])} 不是正安全整数。`
         + '直接 Number() 会静默舍入，本命令拒绝用舍入后的 id 发请求',
-      hint: '先用 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 重新同步该表，'
-        + '或改用数字 id 直接传参',
+      hint: echoInput
+        ? '先用 `' + syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag) + '` 重新同步该表，'
+          + '或改用数字 id 直接传参'
+        : '先用 `' + syncRunCommandUnlocated() + '` 重新同步该表（沿用本次的 --db/--profile/--backend 选择），'
+          + '或改用数字 id 直接传参',
     }) }
   }
   return { id: groupId, resolved: { entity: 'group', input, id: g.ref.id,

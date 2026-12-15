@@ -17,9 +17,19 @@
 - **会话实时读命令族**（2026-12-10）：`qiyu session get|messages|live|queue|categories|template|evaluation`
   七条只读命令。默认 PII 脱敏（`--no-mask` 关闭并在信封里声明）；错误文本零回显（参数错误只点名
   flag、上游正文不回显）；`queue` 按组名解析时与凭证同一 `--profile` 档并做归属披露；数字 id
-  路径零开库。Skill 正文契约升到 11。
+  路径零开库。Skill 正文契约升到 11。⚠️ `session messages` 的 `msg` 消息正文默认**不**脱敏
+  （命令的存在意义；`meta.warnings` 恒含正文警告）——它是本族脱敏的明确例外。
 
 ### 修复
+
+- **`session messages` 的 `userId` 与 `get` 同口径**（2026-12-15 全面评审）：号码形态打码、
+  非号码原样——同名字段两条命令两种策略会让 `get` 打码的值经 `messages` 原样读回；
+  `customFiled` 的行形态漂移（标量/null/数组行）改为进 `mask_warnings`，不再静默透出。
+- **`session queue` 的配置层错误与恢复 hint 不再回显取值**（2026-12-15 全面评审）：未知
+  profile/后端、空白路径等配置错误按固定文案重渲（`qiyu store status` 自查具体坏键）；
+  `resolveRef` 在会话族的 `inputEcho:false` 路径下也不再嵌 `--db`/档名取值。
+- **`session queue` 的 `resolved` 图例补归属恒含句**（2026-12-15 全面评审）：两个档可以显式
+  配置同一个 `store.path`，触发式披露判不出来——图例恒含「不承诺与本次请求同租户」。
 
 - **`session queue` 静默吞掉配置权限告警**（2026-12-11 自查）：失败捕获区在组名解析**成功**时
   仍丢弃区内 stderr 诊断，导致 644 配置的「建议 chmod 600」告警丢失；现在区内缓冲、成功补发，

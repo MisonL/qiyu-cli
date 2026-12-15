@@ -553,6 +553,7 @@ describe('纯空白凭证（A12，2026-11-06）', () => {
       const w = JSON.parse(out).error as Record<string, unknown>
       expect(String(w.hint)).toContain('Remove-Item Env:QIYU_APP_KEY')
       expect(String(w.hint)).toContain('（PowerShell）')
+      expect(String(w.hint)).toContain('unset QIYU_APP_KEY') // Git Bash 侧命令也必须真在场
       expect(String(w.hint)).toContain('（Git Bash）')
     } finally {
       Object.defineProperty(process, 'platform', orig)

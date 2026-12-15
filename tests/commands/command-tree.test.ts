@@ -110,6 +110,11 @@ describe('COMMAND_TREE', () => {
       'session categories', 'session evaluation', 'session get', 'session live',
       'session messages', 'session template',
     ])
+    // 两个 flag 都必须逐个拒：只拒 --db 的叶子也会出现在 rejecters 里（2026-12-15 评审）。
+    for (const path of rejecters) {
+      const leaf = COMMAND_TREE.find((s) => s.path.join(' ') === path)!
+      expect([...(leaf.rejected ?? [])].sort(), path).toEqual(['--backend', '--db'])
+    }
   })
   it('api call 接受 --body/--yes/--no-validate/--strict，api list 只接受 --all', () => {
     const call = COMMAND_TREE.find((s) => s.path.join(' ') === 'api call')!

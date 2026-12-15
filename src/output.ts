@@ -199,6 +199,18 @@ export function syncRunCommand(path: string, profileFlag?: string, backendFlag?:
 }
 
 /**
+ * 不带定位的恢复命令（**仅会话读族**）：该族承诺错误文本零取值回显，hint 里不能出现
+ * `--db` 路径、档名或后端取值，改写成「沿用本次选择」的通用命令，Agent 原样重跑同一组
+ * flag 即可（2026-12-15 全面评审）。其余调用点必须继续用 `syncRunCommand`/
+ * `syncStatusCommand`（复现本次选择；`tests/store-hint-selection.test.ts` 的源码漂移守卫
+ * 钉的就是「裸命令 = 读错库」这类事故）。
+ */
+export function syncRunCommandUnlocated(): string { return 'qiyu sync run' }
+
+/** 见 `syncRunCommandUnlocated`：不带定位的 sync status。 */
+export function syncStatusCommandUnlocated(): string { return 'qiyu sync status' }
+
+/**
  * 存储定位（与 `StoreFlags` 同键名，命令层可直接透传）。
  *
  * ⚠️ 为什么所有只读诊断 hint 都要带上它（#45 边界 ②，2026-10-30）：hint 里写

@@ -18,8 +18,24 @@ import { isNumericRef, resolveRef } from '../../src/commands/name-resolve-ctx.js
 import { createDuckDbStore } from '../../src/store/duckdb.js'
 import { __resetBuckets } from '../../src/core/http.js'
 
-// 名字解析用临时 DuckDB 夹具：冷启动可达 19–21s（本机实测），与写族测试同一预算。
-vi.setConfig({ testTimeout: 20_000 })
+// 零开库的行为主判据：在**实际开库边界**（openSandbox）计数。只靠「文件不存在」不够——
+// 对缺失文件的只读 open 会失败而不创建文件，继续执行也能通过 existsSync 断言
+// （2026-12-15 评审）。
+const openCount = vi.hoisted(() => ({ n: 0 }))
+vi.mock('../../src/query/sandbox.js', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('../../src/query/sandbox.js')>()
+  return {
+    ...mod,
+    openSandbox: async (...args: Parameters<typeof mod.openSandbox>) => {
+      openCount.n++
+      return mod.openSandbox(...args)
+    },
+  }
+})
+
+// 名字解析用临时 DuckDB 夹具：冷启动可达 19–21s（本机实测），再加建库/收紧夹具
+// 的时间；与 session 族同一预算（30s）——20s 不足以覆盖「首开 + 建库」的整条用例。
+vi.setConfig({ testTimeout: 30_000 })
 
 const DAY = 86_400_000
 /** 冻结时钟：上海 2026-12-10 12:00。 */
@@ -42,6 +58,7 @@ beforeEach(() => {
   clockNow = T
   vi.spyOn(Date, 'now').mockImplementation(() => clockNow)
   __resetBuckets()
+  openCount.n = 0
   captureSinks((s) => { out += s }, (s) => { err += s })
 })
 afterEach(() => {
@@ -303,9 +320,13 @@ describe('ticket search：时间边界（冻结时钟）', () => {
 describe('ticket search：手动翻页固定窗（resolved_range 回传）', () => {
   it('创建轴：次屏用首屏 resolved_range 作 --since/--until，端点逐毫秒相等（跨时钟推进）', async () => {
     const spy1 = stubSearch(EMPTY)
-    expect(await ticketReadCommand(['search'])).toBe(0)
+    // 端点带毫秒：formatter 丢毫秒时次屏端点就不再相等（whole-second 输入挡不住该变异）
+    expect(await ticketReadCommand(['search',
+      '--since', iso(T - DAY + 123), '--until', iso(T + 456)])).toBe(0)
     const first = bodyOf(spy1)
     const rr = meta().resolved_range as Record<string, string>
+    expect(rr.start).toContain('.123')
+    expect(rr.end).toContain('.456')
 
     clockNow = T + 5 * DAY  // 两次调用之间时钟推进
     const spy2 = stubSearch(EMPTY)
@@ -317,9 +338,13 @@ describe('ticket search：手动翻页固定窗（resolved_range 回传）', () 
 
   it('op 轴：次屏用首屏 op 端点回传，端点不随当前时钟重算', async () => {
     const spy1 = stubSearch(EMPTY)
-    expect(await ticketReadCommand(['search', '--op-since', '1d', '--op-until', '0d'])).toBe(0)
+    // 同创建轴：带毫秒的端点才钉得住 resolved_range 的毫秒保真
+    expect(await ticketReadCommand(['search',
+      '--op-since', iso(T - DAY + 321), '--op-until', iso(T + 654)])).toBe(0)
     const first = bodyOf(spy1)
     const rr = meta().resolved_range as Record<string, string>
+    expect(rr.op_start).toContain('.321')
+    expect(rr.op_end).toContain('.654')
 
     clockNow = T + 3 * DAY
     const spy2 = stubSearch(EMPTY)
@@ -375,6 +400,14 @@ describe('ticket search：容器校验（原始数词与重复键）', () => {
     })
   }
 
+  it('total 值位是任意文本 → 错误只给形态与长度，不回显原词（stdout/stderr 都不含）', async () => {
+    stubSearch('{"total":"total-payload-哨兵-XYZ","tickets":[]}')
+    expect(await ticketReadCommand(['search'])).toBe(1)
+    expect(String(errorOf().message)).toContain('被引号包裹的')
+    expect(String(errorOf().message)).toContain('长度')
+    expect(out + err).not.toContain('total-payload-哨兵-XYZ')
+  })
+
   it('两组数词都合法的重复键（total=5, to\\u0074al=7, tickets 合法）必须拒（判重守卫本身）', async () => {
     stubSearch('{"total":5,"to\\u0074al":7,"tickets":[]}')
     expect(await ticketReadCommand(['search'])).toBe(1)
@@ -420,6 +453,7 @@ describe('ticket search：凭证上下文（--profile 仅凭证选档）', () =>
     expect(await ticketReadCommand(['search', '--profile', 'beta'])).toBe(0)
     expect(urlOf(spy)).toContain('appKey=beta-key')
     expect(existsSync(dbPath), '凭证选档不得打开本地库').toBe(false)
+    expect(openCount.n, '凭证选档不得打开本地库').toBe(0)
   })
 
   it('未带 --profile → 凭证按 QIYU_PROFILE 选档（alpha）', async () => {
@@ -666,6 +700,7 @@ describe('ticket get/logs：凭证选档（--profile 仅凭证、零开库）', 
     expect(await ticketReadCommand(['get', '--ticket-id', '123', '--profile', 'beta'])).toBe(0)
     expect(urlOf(spy)).toContain('appKey=beta-key')
     expect(existsSync(dbPath), '凭证选档不得打开本地库').toBe(false)
+    expect(openCount.n, '凭证选档不得打开本地库').toBe(0)
   })
 
   it('logs --profile beta → 请求用 beta 档且零开库', async () => {
@@ -676,6 +711,7 @@ describe('ticket get/logs：凭证选档（--profile 仅凭证、零开库）', 
     expect(await ticketReadCommand(['logs', '--ticket-id', '123', '--profile', 'beta'])).toBe(0)
     expect(urlOf(spy)).toContain('appKey=beta-key')
     expect(existsSync(dbPath)).toBe(false)
+    expect(openCount.n).toBe(0)
   })
 
   it('get 未带 --profile → 回落 QIYU_PROFILE 选档（alpha）', async () => {
@@ -693,6 +729,7 @@ describe('ticket get/logs：凭证选档（--profile 仅凭证、零开库）', 
       expect(await ticketReadCommand([sub, '--ticket-id', '123', '--profile', 'beta']), sub).toBe(2)
       expect(spy, sub).not.toHaveBeenCalled()
       expect(existsSync(dbPath), sub).toBe(false)
+      expect(openCount.n, sub).toBe(0)
     }
   })
 
@@ -835,6 +872,7 @@ describe('ticket list：参数、容器与分页', () => {
       expect(await ticketReadCommand(['list', ...argv, '--db', db]), String(argv)).toBe(2)
       expect(spy, String(argv)).not.toHaveBeenCalled()
       expect(existsSync(db), String(argv)).toBe(false)
+      expect(openCount.n, String(argv)).toBe(0)
     }
   })
 
@@ -920,6 +958,7 @@ describe('ticket filters：视角、状态闭集与空数组', () => {
     expect(bodyOf(spy)).toEqual({ staffId: 1001 })
     expect((meta().resolved as { staff: { source: string } }).staff.source).toBe('id')
     expect(existsSync(db)).toBe(false)
+    expect(openCount.n).toBe(0)
   })
 
   it('空数组 → not_found:true + warning（命令层判据，不依赖信封 notFound 位）', async () => {
@@ -1051,6 +1090,7 @@ describe('名字解析：共享实现（零命中/重名/数字分支/id 形态�
     expect(await ticketReadCommand(['list', '--staff', '+1', '--filter-id', '9', '--db', db])).toBe(2)
     expect(spy).not.toHaveBeenCalled()
     expect(existsSync(db)).toBe(false)
+    expect(openCount.n).toBe(0)
   })
 
   it('名字命中的 id 用原始字符串过 parsePositiveInt：7.0000000000000001 → kind:internal', async () => {
@@ -1094,6 +1134,7 @@ describe('名字解析：共享实现（零命中/重名/数字分支/id 形态�
         '--profile', '', '--db', db]), staff).toBe(2)
       expect(spy, staff).not.toHaveBeenCalled()
       expect(existsSync(db), staff).toBe(false)
+      expect(openCount.n, staff).toBe(0)
     }
   })
 
@@ -1105,6 +1146,7 @@ describe('名字解析：共享实现（零命中/重名/数字分支/id 形态�
         '--profile', 'beta', '--db', db]), staff).toBe(2)
       expect(spy, staff).not.toHaveBeenCalled()
       expect(existsSync(db), staff).toBe(false)
+      expect(openCount.n, staff).toBe(0)
     }
   })
 })
@@ -1116,6 +1158,8 @@ describe('名字披露：三个触发条件与正控（设计稿 §3）', () => 
     const spy = stubSearch({ total: 0, tickets: [] })
     expect(await ticketReadCommand(['list', '--staff', '李四', '--filter-id', '9', '--db', db])).toBe(0)
     expect(spy).toHaveBeenCalledTimes(1)
+    // 正控：名字解析确实在 openSandbox 边界开了库（零开库断言的反向对照）
+    expect(openCount.n).toBeGreaterThanOrEqual(1)
     const w = String(meta().warning)
     expect(w).toContain('快照归属无法确认')
     expect(w).toContain('sync run')
@@ -1172,6 +1216,7 @@ describe('名字披露：三个触发条件与正控（设计稿 §3）', () => 
     expect(await ticketReadCommand(['list', '--staff', '1001', '--filter-id', '9', '--db', db])).toBe(0)
     expect(spy).toHaveBeenCalledTimes(1)
     expect(existsSync(db), '数字 id 不得打开/创建本地库').toBe(false)
+    expect(openCount.n, '数字 id 不得打开/创建本地库').toBe(0)
     expect(meta().warning).toBeUndefined()
   })
 })
@@ -1270,13 +1315,15 @@ describe('search 图例：翻页纪律两句逐字在场（守卫锚点）', () 
 
 describe('ticket 六命令帮助', () => {
   it('无子命令与组 --help 都列出六条子命令', async () => {
+    const subs = ['search', 'get', 'logs', 'list', 'filters', 'count']
     expect(await ticketReadCommand([])).toBe(2)
-    for (const sub of ['search', 'get', 'logs', 'list', 'filters', 'count']) {
+    for (const sub of subs) {
       expect(err, sub).toContain(sub)
     }
     out = ''; err = ''
     expect(await ticketReadCommand(['--help'])).toBe(0)
-    for (const sub of ['list', 'filters', 'count']) expect(out, sub).toContain(sub)
+    // 与上行同一份清单：只查后三条时，logs 从组帮助里掉了也不会红（2026-12-15 评审）。
+    for (const sub of subs) expect(out, sub).toContain(sub)
   })
 
   it('list/filters/count 叶级 --help 退出 0 并写明 --staff', async () => {

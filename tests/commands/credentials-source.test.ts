@@ -222,6 +222,7 @@ describe('profileFlagProblem：--profile 前置校验（读族与写族 10 条�
       const blank = resolveCredentialsUsingFile({ appKey: '   ' }, { configPath: cfgPath() })
       const hint = (blank as { error: { hint: string } }).error.hint
       expect(hint).toContain('Remove-Item Env:QIYU_APP_KEY')
+      expect(hint).toContain('unset QIYU_APP_KEY') // 只断言标签会漏掉 Git Bash 命令缺失
       expect(hint).toContain('（Git Bash）')
     } finally {
       Object.defineProperty(process, 'platform', orig)

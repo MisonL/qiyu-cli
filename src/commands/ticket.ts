@@ -173,7 +173,8 @@ const TICKET_USAGE = `用法：qiyu ticket <子命令> [参数]（写命令另�
   ${SUBSPECS.map((s) => 'ticket ' + s.usage).join('\n  ')}
 
 确认门禁：不给 --yes 时不发请求，返回 kind: "needs_confirmation"（退出码 4）+ preview
-（将要发送的完整请求体）；显式给了 --profile 时另带 profile（本次选中的凭证档位）。这是
+（将要发送的完整请求体）；显式给了 --profile 时另带 profile（本次选中的凭证档位）——
+未出现时档位由 QIYU_PROFILE/默认档或环境凭证决定，确认前先核对当前环境。这是
 不可逆操作 —— 把 preview、目标与档位一并复述给人类、得到许可后才加 --yes。
 ⚠️ 写端点的响应信封从未实测：ok:true 只代表 HTTP 200 且按宽松规则解包成功，不代表工单状态
 符合预期；服务端把限流/错误塞进纯文本 message 时本 CLI 可能显示成功。务必用只读接口复核。
@@ -592,9 +593,11 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
           hint: '这是不可逆的写操作。**必须由人类确认**后再执行 —— 不要自动追加 --yes。'
             + '请把 error.preview 里的操作内容、目标与凭证档位（error.profile，若出现）'
             + '复述给人类，得到许可后才可重试。'
+            + '⚠️ error.profile 只在显式给了 --profile 时出现；未出现时档位由 QIYU_PROFILE/'
+            + '默认档或环境凭证决定 —— 确认前先核对当前环境，避免把一处环境的操作发到另一租户。'
             + '⚠️ 确认后重跑同一命令时，名字参数会**重新解析**（本地库可能已同步变化，'
-            + '解析出的 id 未必与 preview 相同）—— 最稳的做法是确认后把名字换成 '
-            + 'preview 里的数字 id 再重跑。',
+            + '解析出的 id 未必与 preview 相同）—— 必须先把名字换成 preview 里的数字 id '
+            + '再重跑，确保发出的目标就是人类确认的那个。',
           confirmRequired: true, target: err.target ?? s.endpoint,
           preview: built.body,
           ...(profileInput !== undefined ? { profile: profileInput } : {}),

@@ -8,12 +8,12 @@ import { it, captureSinks } from '../helpers/capture.js'
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { sessionCommand, sessionGetFieldNotes } from '../../src/commands/session.js'
+import { sessionCommand, sessionGetFieldNotes, LIVE_KNOWN, storeChainErrorText } from '../../src/commands/session.js'
 import { __resetBuckets } from '../../src/core/http.js'
 import { seedStaffGroupsDb } from '../helpers/store-fixtures.js'
 
 // queue 的组名路径要建真库（开库正控），冷启动在重载机器上远超默认 5s；
-// 与 ticket-read.test.ts:22 同一处置（30s 预算，不是放宽判据——2026-12-10 实测
+// 与 ticket-read.test.ts 同一处置（30s 预算，不是放宽判据——2026-12-10 实测
 // loadavg 90 时 20s 仍不够：首开 19–21s + 建库/收紧夹具的时间会超）。
 vi.setConfig({ testTimeout: 30_000 })
 
@@ -170,6 +170,48 @@ describe('session get：默认脱敏', () => {
     expect(bodyOf(spy2)).toEqual({ sessionId: 'ocr-2026-12-10-01' })
   })
 
+  it('customFiled 行不是对象（标量/数组）→ 形态漂移告警，不静默透出', async () => {
+    stubJson(getPayload({ customFiled: ['行形态哨兵', null, ['数组行']] }))
+    expect(await sessionCommand(['get', '13800138000'])).toBe(0)
+    expect(meta().mask_warnings).toEqual([
+      '响应出现未登记的 customFiled[] 行形态（未脱敏，可能含 PII）',
+    ])
+  })
+
+  it('配置层错误（未知 profile）不回显取值；恢复 hint 也不嵌 --db 路径', async () => {
+    // 只有不带环境凭证时 --profile 才会进入配置解析（env 在效时 profileFlagProblem 先拒发）。
+    vi.stubEnv('QIYU_APP_KEY', '')
+    vi.stubEnv('QIYU_APP_SECRET', '')
+    const cfgDir = join(home, '.config', 'qiyu')
+    mkdirSync(cfgDir, { recursive: true, mode: 0o700 })
+    chmodSync(cfgDir, 0o700)
+    writeFileSync(join(cfgDir, 'config.json'),
+      JSON.stringify({ profiles: { alpha: { store: { path: join(home, 'x.duckdb') } } } }),
+      { mode: 0o600 })
+    out = ''; err = ''
+    expect(await sessionCommand(['queue', '某组', '--profile', '哨兵档名XYZ'])).toBe(2)
+    expect(out + err).not.toContain('哨兵档名XYZ')
+    expect(String(errorOf().message)).toContain('配置取值不回显')
+
+    // 组名路径的 no-match hint 同样不嵌 --db 取值（沿用本次选择即可复现）
+    __resetBuckets()
+    const db = join(home, 'db 哨兵目录', 'q.duckdb')
+    await seedStaffGroupsDb(db, [{ id: 812, name: 'A/一线' }])
+    out = ''; err = ''
+    expect(await sessionCommand(['queue', '不存在的组哨兵-Q', '--db', db])).toBe(2)
+    expect(out + err).not.toContain('不存在的组哨兵-Q')
+    expect(out + err).not.toContain('db 哨兵目录')
+    expect(err).toContain('不回显输入值')
+  })
+
+  it('组名解析的 resolved 图例恒含归属句（共享 store.path 也能读到不承诺同租户）', async () => {
+    await seedGroupsDb(defaultStorePath(), [{ id: 813, name: '售后/一线' }])
+    stubJson(QUEUE_EMPTY_OK())
+    expect(await sessionCommand(['queue', '售后/一线'])).toBe(0)
+    const notes = meta().field_notes as Record<string, string>
+    expect(String(notes.resolved)).toContain('不承诺与本次请求同租户')
+  })
+
   it('未登记键 → mask_warnings 每条一条（不脱敏但说出来）', async () => {
     stubJson(getPayload({ newVendorPiiField: '未登记' }))
     expect(await sessionCommand(['get', '13800138000'])).toBe(0)
@@ -246,6 +288,7 @@ describe('session get：错误零回显', () => {
     expect(errorOf().kind).toBe('internal')
     expect(String(errorOf().message)).not.toContain('INTERNAL-BOOM-MARKER')
     expect(out.includes('INTERNAL-BOOM-MARKER')).toBe(false)
+    expect(err.includes('INTERNAL-BOOM-MARKER')).toBe(false)
   })
 
   it('限频 14009：rate_limit + retry_after{seconds,source} 保留', async () => {
@@ -258,10 +301,12 @@ describe('session get：错误零回显', () => {
     expect(['observed', 'doc', 'local', 'header', 'fallback']).toContain(ra.source)
   })
 
-  it('code 非数字（含控制字节）→ 输出 unknown；控制字节不回显', async () => {
-    stubJson({ code: 'x' + String.fromCharCode(27) + '[31m', message: 'm' })
+  it('code 非数字（含控制字节与可打印标记）→ 输出 unknown；两流都不回显', async () => {
+    stubJson({ code: 'x-CODE-MARKER-' + String.fromCharCode(27) + '[31m', message: 'm' })
     await sessionCommand(['get', 'x5'])
     expect(errorOf().code).toBe('unknown')
+    expect(out.includes('CODE-MARKER')).toBe(false)
+    expect(err.includes('CODE-MARKER')).toBe(false)
   })
 })
 
@@ -348,6 +393,19 @@ describe('session messages：请求体、行级脱敏与正文警告', () => {
     expect(meta().warnings).toEqual(['响应含会话正文（未脱敏），可能携带客户 PII'])
   })
 
+  it('行内 userId 与 get 同口径：号码形态打码，非号码原样（同名字段不许两种策略）', async () => {
+    stubJson({ code: 200, data: [{ ...MSG_ROW, userId: 13800138000 }] })
+    expect(await sessionCommand(['messages', '13900139000'])).toBe(0)
+    const rows = data() as Array<Record<string, unknown>>
+    expect(rows[0]!.userId).toBe('138****8000')
+    expect(meta().masked_columns).toContain('[].userId')
+
+    out = ''; __resetBuckets()
+    stubJson({ code: 200, data: [{ ...MSG_ROW, userId: 987654 }] })
+    await sessionCommand(['messages', '13900139000'])
+    expect((data() as Array<Record<string, unknown>>)[0]!.userId).toBe(987654)
+  })
+
   it('--mtypes 自定义值透传；空数组（A 型 notFound）→ data:null', async () => {
     const spy = stubJson({ code: 200, data: [MSG_ROW] })
     await sessionCommand(['messages', 'x1', '--mtypes', '1,2'])
@@ -428,20 +486,23 @@ describe('session template', () => {
 
     out = ''
     stubJson({ code: 200 })
-    await sessionCommand(['template', 'x2'])
-    expect(errorOf().kind).toBeTruthy()
-    expect(out.includes('上游') || out.includes('message')).toBe(true)
+    expect(await sessionCommand(['template', 'x2'])).toBe(1)
+    expect(errorOf().kind).toBe('unknown') // C 型缺 message 由信封层归为 unknown（实测）
+    // 钉稳定诊断正文，而不是 out.includes('message')——后者连 error.message 的键名都算命中
+    expect(String(errorOf().message)).toContain('原始正文不回显')
   })
 })
 
 describe('session live', () => {
-  it('请求体恒为 toGroup/toStaff/assignStaff=[-1]；-1 哨兵原样透传；28 键不告警', async () => {
+  it('请求体恒为 toGroup/toStaff/assignStaff=[-1]；-1 哨兵原样透传；28 键全在场零告警', async () => {
+    // 全部 28 个已登记键都在场：少任何一个键时「零告警」判据仍成立，
+    // 只有全键夹具才能让「已知键集漏登记」的变异变红（2026-12-15 评审）。
     const live = {
-      sessionCount: 5, queueCount: -1, averageWaitingTime: -1, evaluateCount: 0,
-      type: 1, todayRobotHostingSessionCount: -1, smileCountIgnored: undefined,
+      ...Object.fromEntries([...LIVE_KNOWN].map((k, i) => [k, i % 2 === 0 ? -1 : i])),
+      sessionCount: 5, queueCount: -1, averageWaitingTime: -1, type: 1,
     }
-    // 去掉 undefined 模拟真实 JSON
     const clean = JSON.parse(JSON.stringify(live)) as Record<string, unknown>
+    expect(Object.keys(clean)).toHaveLength(LIVE_KNOWN.size)
     const spy = stubJson({ code: 200, message: JSON.stringify(clean) })
     expect(await sessionCommand(['live'])).toBe(0)
     expect(bodyOf(spy)).toEqual({ toGroup: [-1], toStaff: [-1], assignStaff: [-1] })
@@ -660,6 +721,7 @@ describe('session evaluation：--from-type 与 A 型空载荷', () => {
     const w = meta().mask_warnings as string[]
     expect(w.length).toBe(1)
     expect(String(w[0])).toContain('newContactField')
+    expect(String(w[0])).not.toContain('13800008000') // 告警只点名键，不回显值
     expect(JSON.stringify(data()).includes('13800008000')).toBe(true) // 未登记键不脱敏，只告警
   })
 
@@ -853,6 +915,9 @@ describe('评审第二轮：脱敏载具对称与守卫补齐', () => {
 // scoped 复评（N1/N2/N4/N5）新增回归面。
 describe('评审第三轮：本地存储链重渲的完整性与诊断口径', () => {
   it('644 无凭证配置的权限告警在捕获区内静默（否则 stderr 与「路径不回显」互相打脸）', async () => {
+    // POSIX 权限位夹具：Windows 上 chmod 不设 owner/group/other，配置权限走 NTFS ACL
+    // 三态（core/config.ts 的 win32 分支），这条端到端接线只在 POSIX 成立。
+    if (process.platform === 'win32') return
     const cfgDir = join(home, '.config', 'qiyu')
     mkdirSync(cfgDir, { recursive: true })
     const cfgPath = join(cfgDir, 'config.json')
@@ -871,6 +936,8 @@ describe('评审第三轮：本地存储链重渲的完整性与诊断口径', (
   })
 
   it('config_insecure（含凭证 644）：归因到权限而非「库里不可用」，hint 给 chmod', async () => {
+    // 同上：644 夹具只在 POSIX 成立；Windows 的 icacls 分支由 storeChainErrorText 单测覆盖。
+    if (process.platform === 'win32') return
     const cfgDir = join(home, '.config', 'qiyu')
     mkdirSync(cfgDir, { recursive: true })
     const cfgPath = join(cfgDir, 'config.json')
@@ -881,16 +948,19 @@ describe('评审第三轮：本地存储链重渲的完整性与诊断口径', (
     expect(errorOf().kind).toBe('config_insecure')
     expect(String(errorOf().message)).toContain('配置文件权限配置不安全')
     expect(String(errorOf().message)).not.toContain('过宽')
-    // hint 必须平台化（Windows 是 ACL/icacls，POSIX 才是 chmod）——钉平台口径而不是钉 POSIX 字符串
     const hint = String(errorOf().hint)
-    if (process.platform === 'win32') {
-      expect(hint).toContain('icacls')
-      expect(hint).not.toContain('chmod')
-    } else {
-      expect(hint).toContain('chmod 600')
-      expect(hint).toContain('无读取权限') // unreadable 方向相反的情形也要有出路
-    }
+    expect(hint).toContain('chmod 600')
+    expect(hint).toContain('无读取权限') // unreadable 方向相反的情形也要有出路
     expect(err.includes(cfgPath)).toBe(false)
+  })
+
+  it('storeChainErrorText 的平台分支：win32 给 icacls、POSIX 给 chmod（非 Windows 也能测到）', () => {
+    const win = storeChainErrorText('config_insecure', 'win32')
+    expect(String(win.hint)).toContain('icacls')
+    expect(String(win.hint)).not.toContain('chmod')
+    const posix = storeChainErrorText('config_insecure', 'linux')
+    expect(String(posix.hint)).toContain('chmod 600')
+    expect(String(posix.hint)).toContain('无读取权限')
   })
 
   it('customFiled[].value 为空数组：嵌套判据同样按值相等，不计入 masked_columns', async () => {

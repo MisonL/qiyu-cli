@@ -111,9 +111,9 @@ describe('session get：图例与载荷双向对齐', () => {
 
 describe('session messages / template / live / categories / evaluation：图例与载荷双向对齐', () => {
   const rows = [
-    { sessionId: 13800008000, userName: '张三', msg: '正文甲', mType: 200, time: 1796800000000,
+    { sessionId: 13800008000, userName: '张三', userId: 999999, msg: '正文甲', mType: 200, time: 1796800000000,
       staffName: '客服甲', matchKnowledgeId: 0, isRichMedia: 0 },
-    { sessionId: 13800008000, userName: '李四', msg: '正文乙', mType: 2, time: 1796800001000,
+    { sessionId: 13800008000, userName: '李四', userId: 999999, msg: '正文乙', mType: 2, time: 1796800001000,
       staffName: '客服乙', matchKnowledgeId: 0, isRichMedia: 0 },
   ]
   it('messages 多元素夹具逐行判；time/msg 的形态承诺在场', async () => {
