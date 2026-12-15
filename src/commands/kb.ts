@@ -77,6 +77,12 @@ const KB_USAGE = `用法：qiyu kb <子命令> [参数]
               [--profile <档名>] [--yes]
                            新增标准问题（--validity-switch 默认 1；--similar 可重复，≤200 条且每条 ≤50 字符；
                            --answer ≤3500 字符；时间只收 YYYY-MM-DD 或完整 ISO 8601 且必须成对）
+  qiyu kb edit --robot-id <id> --knowledge-id <id>
+               [--question <文本>] [--answer <文本>] [--similar <文本>... | --clear-similars]
+               [--category-id <id>] [--validity-switch 0|1] [--effective-time <时刻> --failure-time <时刻>]
+               [--profile <档名>] [--yes]
+                           读-改-写标准问题：先 getDetail 取当前对象，只改点名字段（至少点名一个）。
+                           similars 三态：--similar 替换 / --clear-similars 清空 / 都不给不发送（不更新）
 
 --robot-id     机器人 id（三条命令都必填）。search/categories 实测按它隔离；
                detail 必填但服务端不校验 —— 用别的机器人的 robotId 查同一个

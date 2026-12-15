@@ -55,8 +55,23 @@ const ADD_FLAGS: FlagSpec[] = [
   PROFILE, YES,
 ]
 
+const EDIT_FLAGS: FlagSpec[] = [
+  { name: '--robot-id', kind: 'value' },
+  { name: '--knowledge-id', kind: 'value' },
+  { name: '--question', kind: 'value' },
+  { name: '--answer', kind: 'value' },
+  { name: '--similar', kind: 'repeatable' },
+  { name: '--clear-similars', kind: 'bool' },
+  { name: '--category-id', kind: 'value' },
+  { name: '--validity-switch', kind: 'value' },
+  { name: '--effective-time', kind: 'value' },
+  { name: '--failure-time', kind: 'value' },
+  PROFILE, YES,
+]
+
 export const KB_WRITE_SPECS: CommandSpec[] = [
   { path: ['kb', 'add'], flags: [...GLOBAL_FLAGS, ...ADD_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
+  { path: ['kb', 'edit'], flags: [...GLOBAL_FLAGS, ...EDIT_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
 ]
 
 // ─────────────────────────── 校验工具（纯参数，零 HTTP） ───────────────────────────
@@ -225,6 +240,99 @@ function parseAndHelp(
   return { parsed }
 }
 
+// ─────────────────────────── 读-改-写共用件 ───────────────────────────
+
+function sameValue(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+}
+
+/** `getDetail` 写前快照读取（spec §4.4）：not_found / 形状异常 / 调用失败都整单拒发（零写）。 */
+async function readDetailSnapshot(
+  robotId: number, knowledgeId: number, creds: Credentials,
+): Promise<{ ok: true; snapshot: Record<string, unknown> } | { ok: false; exit: number }> {
+  const detailSpec = byId('ai.knowledge.getDetail')
+  let d: CallResult
+  try {
+    d = await call(detailSpec, { robotId, knowledgeId }, { credentials: creds })
+  } catch (e) {
+    return { ok: false, exit: mapThrownToExit(e, detailSpec) }
+  }
+  if (d.notFound) {
+    return {
+      ok: false,
+      exit: fail({
+        code: 'not_found', kind: 'param', retryable: false,
+        message: `getDetail 没有返回 knowledgeId=${knowledgeId} 的数据（robotId=${robotId}）`
+          + '—— 最常见成因是它是相似问 id（服务端只接受标准问 id，会静默空返回）或该 id 不存在。'
+          + '整单拒发，未发出任何写请求',
+        hint: '用 qiyu kb search 查标准问 id 后重试',
+      }),
+    }
+  }
+  if (d.payload === null || typeof d.payload !== 'object' || Array.isArray(d.payload)) {
+    const actual = d.payload === null ? 'null' : Array.isArray(d.payload) ? '数组' : typeof d.payload
+    return {
+      ok: false,
+      exit: fail({
+        code: 'unexpected_shape', kind: 'unknown', retryable: false,
+        message: `getDetail 返回的 data 不是对象（收到 ${actual}），无法读-改-写 —— 整单拒发，未发出任何写请求`,
+        hint: '服务端响应形状与文档不符 —— 先用 qiyu kb detail 复核该 id 的返回',
+      }),
+    }
+  }
+  return { ok: true, snapshot: d.payload as Record<string, unknown> }
+}
+
+/** 写前快照落盘；失败 → 退出 1 拒发（零写）。`snapshotForError` 是错误信封里回显的形态。 */
+function writeSnapshotOrFail(opts: {
+  spec: EndpointSpec; robotId: number; profileLabel: string;
+  items: unknown[]; hash8: string; snapshotForError: unknown;
+}): { path: string } | { exit: number } {
+  try {
+    const path = writeSnapshotFile({
+      endpoint: opts.spec.id, robotId: opts.robotId, profileLabel: opts.profileLabel,
+      items: opts.items, hash8: opts.hash8,
+    })
+    return { path }
+  } catch (e) {
+    return {
+      exit: fail({
+        code: 'snapshot_write_failed', kind: 'unknown', retryable: false,
+        message: `写前快照落盘失败，已拒绝发送（未发出任何写请求）：${e instanceof Error ? e.message : String(e)}`,
+        hint: '检查 QIYU_SNAPSHOT_DIR（或 ~/.qiyu/snapshots）的目录权限与磁盘空间后重试',
+        snapshot: opts.snapshotForError,
+      }),
+    }
+  }
+}
+
+/** 合并后的必填字段校验（spec §5.1 第 4 步）：只有「flag 没给且当前值缺失/null」才拒发。 */
+function incompleteSourceFail(missing: string[]): number {
+  return fail({
+    code: 'incomplete_source', kind: 'param', retryable: false,
+    message: `当前知识条目缺少合并后必填字段：${missing.join('、')} —— 整单拒发，未发出任何写请求`,
+    hint: '读-改-写需要完整对象：请用对应 flag 显式指定缺失字段后重试',
+  })
+}
+
+function mergedMissing(name: unknown, answer: unknown, validity: unknown, categoryId: unknown): string[] {
+  const missing: string[] = []
+  if (name === undefined || name === null) missing.push('name（用 --question 显式指定）')
+  if (answer === undefined || answer === null) missing.push('answer（用 --answer 显式指定）')
+  if (validity === undefined || validity === null) missing.push('validitySwitch（用 --validity-switch 显式指定）')
+  if (categoryId === undefined || categoryId === null) missing.push('categoryId（用 --category-id 显式指定）')
+  return missing
+}
+
+/** `similarityList`（{id,name}[]）→ 文本列表（spec §5.4 的 changes.from 映射）。 */
+function similarNamesOf(snapshot: Record<string, unknown>): unknown[] {
+  const list = snapshot.similarityList
+  if (!Array.isArray(list)) return []
+  return list.map((x) => (
+    x !== null && typeof x === 'object' ? (x as { name?: unknown }).name ?? null : x
+  ))
+}
+
 // ─────────────────────────── 图例（新族从严：无 ** / 换行 / 全角分号） ───────────────────────────
 
 export function kbAddFieldNotes(): Record<string, string> {
@@ -236,6 +344,29 @@ export function kbAddFieldNotes(): Record<string, string> {
     endpoint: '本次调用的接口 id',
     unverified_endpoint: '恒为 true：写端点的响应信封从未实测。成功/失败判定、data 语义、限流行为都只有文档依据',
     preview: '（仅在 needs_confirmation 错误里）将要发送的完整请求体 —— 确认前先看它',
+    profile: '（仅在显式给了 --profile 的 needs_confirmation 错误里）本次写操作选中的凭证档位',
+  }
+}
+
+export function kbEditFieldNotes(): Record<string, string> {
+  return {
+    data: 'editKnowledge 宽松解包后的载荷（文档语义：true）。⚠️ 写端点响应信封从未实测：'
+      + 'ok:true 只代表 HTTP 200 且宽松解包成功，不代表知识库状态符合预期——务必用 qiyu kb detail / kb search 复核',
+    applied: '实际发送的请求体（鉴权参数除外）—— 与确认阶段 error.preview 同源。'
+      + '未点名的字段按发送那次 getDetail 的最新读取回填，点名字段按 flag 覆盖',
+    endpoint: '本次调用的接口 id',
+    unverified_endpoint: '恒为 true：写端点的响应信封从未实测。成功/失败判定、data 语义、限流行为都只有文档依据',
+    snapshot: '写前读取的完整 getDetail 原样载荷（含 relatives、条件性 channelAnswer、similarityList）。'
+      + '成功输出里这份已按错误信封同口径净化（控制字符显示为 ·），落盘文件保留原值。'
+      + '⚠️ getDetail 不返回 effectiveTime/failureTime，快照无法完整恢复有效期窗口',
+    snapshot_file: '写前落盘的快照文件路径（JSON：captured_at / endpoint / robot_id / profile / items 原值）——'
+      + '在任何写请求发出之前落盘，落盘失败则拒发',
+    changes: '（仅在 needs_confirmation 错误里）显式点名字段的旧→新：键为将要发送的 body 键名，'
+      + '值为 {from, to, changed, from_unknown?}。点了名但值与当前相同的字段也列（changed:false）。'
+      + '时间字段 getDetail 读不回 → from 固定 null + from_unknown:true、changed 恒为 true。'
+      + '⚠️ 省略时间字段时服务端对有效期窗口的处理方式未知（可能变为永久有效）——需要保留窗口请显式传入同一对时间',
+    preview: '（仅在 needs_confirmation 错误里）将要发送的完整请求体 —— 确认前先看它。'
+      + '确认期间未点名字段可能被他人修改，重跑时按最新读取回填（preview 里未点名部分的当前值只是当时参考）',
     profile: '（仅在显式给了 --profile 的 needs_confirmation 错误里）本次写操作选中的凭证档位',
   }
 }
@@ -311,7 +442,165 @@ export async function kbAdd(argv: string[], usageText: string): Promise<number> 
   })
 }
 
-// 占位：供 kb.ts 分派（后续任务逐步补全）
+// ─────────────────────────── kb edit ───────────────────────────
+
+const EDIT_CONFIRM_HINT =
+  '这是对知识库条目的修改写操作（读-改-写）。**必须由人类确认**后再执行 —— 不要自动追加 --yes。'
+  + CONFIRM_HINT_TAIL
+  + '⚠️ 确认后重跑时，未在命令行点名的字段总是按最新读取回填（期间他人对未点名字段的修改不会被回滚）；'
+  + 'error.preview 里未点名部分的当前值只是当时的参考，error.changes 只列点名字段。'
+  + '⚠️ 有效期窗口：getDetail 不返回 effectiveTime/failureTime —— 若目标条目原本带有限有效期，'
+  + '省略这两个字段时服务端的处理方式未知（可能变为永久有效）；需要保留窗口请显式传入同一对时间。'
+
+export async function kbEdit(argv: string[], usageText: string): Promise<number> {
+  const flags = [...GLOBAL_FLAGS, ...EDIT_FLAGS]
+  const ph = parseAndHelp(argv, flags, 'kb edit', usageText)
+  if (ph.exit !== undefined) return ph.exit
+  const parsed = ph.parsed
+
+  const hasQuestion = parsed.values.has('--question')
+  const hasAnswer = parsed.values.has('--answer')
+  const clearSimilars = parsed.bools.has('--clear-similars')
+  const hasCategory = parsed.values.has('--category-id')
+  const hasValidity = parsed.values.has('--validity-switch')
+  const rawQuestion = parsed.values.get('--question')
+  const rawAnswer = parsed.values.get('--answer')
+
+  let robotId: number
+  let knowledgeId: number
+  let similar: { has: boolean; list: string[] }
+  let times: { effectiveTime: number; failureTime: number } | undefined
+  let categoryIdFlag: number | undefined
+  let validityFlag: number | undefined
+  try {
+    requireFlags(parsed.values, ['--robot-id', '--knowledge-id'])
+    robotId = parsePositiveInt(parsed.values.get('--robot-id')!, '--robot-id')
+    knowledgeId = parsePositiveInt(parsed.values.get('--knowledge-id')!, '--knowledge-id')
+    similar = parseSimilars(parsed)
+    if (similar.has && clearSimilars) {
+      throw new ValueFlagError(
+        '--similar 与 --clear-similars 只能给一个（--similar 替换 / --clear-similars 清空 / 都不给 = 不更新该字段）',
+      )
+    }
+    times = parseTimePair(parsed)
+    if (hasCategory) categoryIdFlag = parsePositiveInt(parsed.values.get('--category-id')!, '--category-id')
+    if (hasValidity) validityFlag = parseValiditySwitch(parsed.values.get('--validity-switch')!)
+    if (hasAnswer) checkMaxChars(rawAnswer!, '--answer', MAX_ANSWER_LEN)
+    const hasTimeFlag = parsed.values.has('--effective-time') || parsed.values.has('--failure-time')
+    if (!(hasQuestion || hasAnswer || similar.has || clearSimilars || hasCategory || hasValidity || hasTimeFlag)) {
+      throw new ValueFlagError(
+        '至少点名一个要修改的字段：--question / --answer / --similar / --clear-similars / '
+        + '--category-id / --validity-switch / --effective-time+--failure-time',
+      )
+    }
+    // 纯参数阶段先扫点名 flag 的控制字符：含控制字符的输入必须零 HTTP 拒掉。
+    const flagScan: Record<string, unknown> = {}
+    if (hasQuestion) flagScan.name = rawQuestion
+    if (hasAnswer) flagScan.answer = rawAnswer
+    if (similar.has) flagScan.similars = similar.list
+    assertNoControlChars(flagScan, SUBJECT)
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+
+  const spec = byId('ai.knowledge.editKnowledge')
+  const rc = resolveProfileAndCreds(parsed, spec)
+  if (rc.exit !== undefined) return rc.exit
+  const { profileInput, creds } = rc
+
+  const detail = await readDetailSnapshot(robotId, knowledgeId, creds)
+  if (!detail.ok) return detail.exit
+  const snap = detail.snapshot
+
+  const nextName = hasQuestion ? rawQuestion : snap.name
+  const nextAnswer = hasAnswer ? rawAnswer : snap.answer
+  const nextValidity = hasValidity ? validityFlag : snap.validitySwitch
+  const nextCategory = hasCategory ? categoryIdFlag : snap.categoryId
+  const missing = mergedMissing(nextName, nextAnswer, nextValidity, nextCategory)
+  if (missing.length > 0) return incompleteSourceFail(missing)
+
+  const body: Record<string, unknown> = {
+    id: knowledgeId, robotId, name: nextName, answer: nextAnswer,
+    validitySwitch: nextValidity, categoryId: nextCategory,
+  }
+  if (similar.has) body.similars = similar.list
+  else if (clearSimilars) body.similars = []
+  if (times !== undefined) { body.effectiveTime = times.effectiveTime; body.failureTime = times.failureTime }
+
+  try {
+    assertNoControlChars(body, SUBJECT)
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+
+  const changes: Record<string, unknown> = {}
+  if (hasQuestion) {
+    changes.name = { from: snap.name ?? null, to: nextName, changed: !sameValue(snap.name ?? null, nextName) }
+  }
+  if (hasAnswer) {
+    changes.answer = { from: snap.answer ?? null, to: nextAnswer, changed: !sameValue(snap.answer ?? null, nextAnswer) }
+  }
+  if (similar.has || clearSimilars) {
+    const fromNames = similarNamesOf(snap)
+    const to = similar.has ? similar.list : []
+    changes.similars = { from: fromNames, to, changed: !sameValue(fromNames, to) }
+  }
+  if (hasCategory) {
+    changes.categoryId = {
+      from: snap.categoryId ?? null, to: nextCategory, changed: !sameValue(snap.categoryId ?? null, nextCategory),
+    }
+  }
+  if (hasValidity) {
+    changes.validitySwitch = {
+      from: snap.validitySwitch ?? null, to: nextValidity,
+      changed: !sameValue(snap.validitySwitch ?? null, nextValidity),
+    }
+  }
+  if (times !== undefined) {
+    changes.effectiveTime = { from: null, to: times.effectiveTime, changed: true, from_unknown: true }
+    changes.failureTime = { from: null, to: times.failureTime, changed: true, from_unknown: true }
+  }
+
+  try {
+    assertConfirmed(spec, parsed.bools.has('--yes'))
+  } catch (e) {
+    return handleGateError(e, spec, {
+      preview: body,
+      snapshot: snap,
+      changes,
+      hint: EDIT_CONFIRM_HINT,
+      ...(profileInput !== undefined ? { profile: profileInput } : {}),
+    })
+  }
+
+  const profileLabel = profileLabelOf(profileInput)
+  const w = writeSnapshotOrFail({
+    spec, robotId, profileLabel, items: [snap],
+    hash8: snapshotContentHash8(spec.id, robotId, profileLabel, [snap]),
+    snapshotForError: snap,
+  })
+  if ('exit' in w) return w.exit
+
+  let r: CallResult
+  try {
+    r = await call(spec, body, { credentials: creds })
+  } catch (e) {
+    return failTagged(e, spec, undefined, { snapshot: snap, snapshotFile: w.path })
+  }
+  return ok({ data: r.payload ?? null }, {
+    field_notes: kbEditFieldNotes(),
+    endpoint: spec.id,
+    applied: body,
+    unverified_endpoint: true,
+    snapshot: sanitizeDeepForOutput(snap),
+    snapshot_file: w.path,
+  })
+}
+
+// ─────────────────────────── 分派表（随任务逐步补全） ───────────────────────────
 export const KB_WRITE_HANDLERS: Record<string, (argv: string[], usageText: string) => Promise<number>> = {
   add: kbAdd,
+  edit: kbEdit,
 }

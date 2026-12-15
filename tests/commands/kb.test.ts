@@ -4,7 +4,7 @@
 // fetch 打桩 + spy stdout/stderr。全程不打真实七鱼服务：fetch 被 `vi.stubGlobal` 替换。
 import { describe, expect, vi, beforeEach, afterEach } from 'vitest'
 import { it, captureSinks } from '../helpers/capture.js'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { kbCommand } from '../../src/commands/kb.js'
@@ -353,5 +353,223 @@ describe('kb add', () => {
     expect(await kbCommand([...base, '--profile', 'beta', '--yes'])).toBe(2)
     expect(spy).not.toHaveBeenCalled()
     expect(err).toContain('--profile')
+  })
+})
+
+const DETAIL = {
+  id: 9, name: '旧问题', answer: '旧答案', categoryId: 7, validitySwitch: 1,
+  similarityList: [{ id: 11, name: '相似一' }, { id: 12, name: '相似二' }],
+  questionStatus: 1, updateTime: 1760000000000, category: [], relatives: [],
+}
+const EDIT_OK = { code: 200, data: true }
+const editBase = ['edit', '--robot-id', '1000001', '--knowledge-id', '9']
+const detailOrEdit = (path: string): unknown => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : EDIT_OK)
+
+describe('kb edit', () => {
+  it('无改动项 → 2 零 HTTP', async () => {
+    const spy = stubRoutes(detailOrEdit)
+    expect(await kbCommand([...editBase])).toBe(2)
+    expect(await kbCommand([...editBase, '--yes'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    expect(err).toContain('至少点名一个')
+  })
+
+  it('无 --yes → 恰 1 次 getDetail + 0 写，退出 4，preview/snapshot/changes 完整；不落盘', async () => {
+    const spy = stubRoutes(detailOrEdit)
+    expect(await kbCommand([...editBase, '--question', '新问题'])).toBe(4)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
+    expect(bodiesOf(spy)[0]).toEqual({ robotId: 1000001, knowledgeId: 9 })
+    const e = errorOf()
+    expect(e.kind).toBe('needs_confirmation')
+    expect(e.confirm_required).toBe(true)
+    expect(e.target).toBe('ai.knowledge.editKnowledge')
+    expect(e.preview).toEqual({
+      id: 9, robotId: 1000001, name: '新问题', answer: '旧答案', validitySwitch: 1, categoryId: 7,
+    })
+    expect(e.snapshot).toEqual(DETAIL)
+    expect(e.changes).toEqual({ name: { from: '旧问题', to: '新问题', changed: true } })
+    expect(e).not.toHaveProperty('profile')
+    expect(existsSync(join(home, 'snapshots')), '未给 --yes 的确认阶段不落盘').toBe(false)
+    expect(String(e.hint)).toContain('未点名')
+  })
+
+  it('--yes → detail + edit 各 1 次；body 逐键；meta.snapshot 净化后回显 + snapshot_file 落盘（0600/目录 0700）', async () => {
+    const spy = stubRoutes(detailOrEdit)
+    expect(await kbCommand([...editBase, '--question', '新问题', '--yes'])).toBe(0)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail, WRITE_PATHS.edit])
+    expect(bodiesOf(spy)[1]).toEqual({
+      id: 9, robotId: 1000001, name: '新问题', answer: '旧答案', validitySwitch: 1, categoryId: 7,
+    })
+    expect(meta().endpoint).toBe('ai.knowledge.editKnowledge')
+    expect(meta().applied).toEqual(bodiesOf(spy)[1])
+    expect(meta().unverified_endpoint).toBe(true)
+    expect(meta().snapshot).toEqual(DETAIL)
+    const file = String(meta().snapshot_file)
+    expect(existsSync(file)).toBe(true)
+    const content = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
+    expect(content.endpoint).toBe('ai.knowledge.editKnowledge')
+    expect(content.robot_id).toBe(1_000_001)
+    expect(content.profile).toBe('default')
+    expect(content.items).toEqual([DETAIL])
+    expect(typeof content.captured_at).toBe('string')
+    if (process.platform !== 'win32') {
+      expect(statSync(file).mode & 0o777).toBe(0o600)
+      expect(statSync(join(home, 'snapshots')).mode & 0o777).toBe(0o700)
+    }
+  })
+
+  it('同状态两阶段：preview 与发送体逐键相等', async () => {
+    const spy1 = stubRoutes(detailOrEdit)
+    expect(await kbCommand([...editBase, '--question', '新问题'])).toBe(4)
+    const preview = errorOf().preview
+    expect(pathsOf(spy1)).toEqual([WRITE_PATHS.detail])
+    out = ''; __resetBuckets()
+    const spy2 = stubRoutes(detailOrEdit)
+    expect(await kbCommand([...editBase, '--question', '新问题', '--yes'])).toBe(0)
+    expect(bodiesOf(spy2)[1]).toEqual(preview)
+  })
+
+  it('not_found（getDetail 无 data）→ 退出 1，零写', async () => {
+    const spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, message: 'success' } : EDIT_OK))
+    expect(await kbCommand([...editBase, '--question', 'x', '--yes'])).toBe(1)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
+    expect(String(errorOf().message)).toContain('相似问')
+  })
+
+  it('三态 similars：都不给不发该字段 / --similar 替换 / --clear-similars 清空', async () => {
+    let spy = stubRoutes(detailOrEdit)
+    expect(await kbCommand([...editBase, '--question', '新问题', '--yes'])).toBe(0)
+    expect(bodiesOf(spy)[1]).not.toHaveProperty('similars')
+
+    out = ''; __resetBuckets(); spy = stubRoutes(detailOrEdit)
+    expect(await kbCommand([...editBase, '--similar', '甲', '--similar', '乙', '--yes'])).toBe(0)
+    expect(bodiesOf(spy)[1]).toMatchObject({ similars: ['甲', '乙'] })
+
+    out = ''; __resetBuckets(); spy = stubRoutes(detailOrEdit)
+    expect(await kbCommand([...editBase, '--clear-similars', '--yes'])).toBe(0)
+    expect(bodiesOf(spy)[1]).toMatchObject({ similars: [] })
+  })
+
+  it('changes 的 similars 映射（similarityList → name[]）与清空', async () => {
+    const spy = stubRoutes(detailOrEdit)
+    expect(await kbCommand([...editBase, '--clear-similars'])).toBe(4)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
+    expect((errorOf().changes as Record<string, unknown>).similars).toEqual({
+      from: ['相似一', '相似二'], to: [], changed: true,
+    })
+  })
+
+  it('互斥与纯参数校验：--similar+--clear-similars、控制字符、成对/先后时间 → 2 零 HTTP', async () => {
+    const spy = stubRoutes(detailOrEdit)
+    expect(await kbCommand([...editBase, '--similar', '甲', '--clear-similars'])).toBe(2)
+    expect(await kbCommand([...editBase, '--question', '坏\u0007问题', '--yes'])).toBe(2)
+    expect(await kbCommand([...editBase, '--answer', '坏\u009b字节', '--yes'])).toBe(2)
+    expect(await kbCommand([...editBase, '--similar', 'x'.repeat(51), '--yes'])).toBe(2)
+    expect(await kbCommand([...editBase, '--effective-time', '2026-12-20', '--yes'])).toBe(2)
+    expect(await kbCommand([...editBase, '--effective-time', '2026-12-31', '--failure-time', '2026-12-20'])).toBe(2)
+    expect(await kbCommand([...editBase, '--effective-time', '1d', '--failure-time', '2026-12-31'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('时间字段：成对进入 body；changes 里 from=null/from_unknown/changed=true；点名未变字段 changed:false', async () => {
+    const spy = stubRoutes(detailOrEdit)
+    expect(await kbCommand([...editBase, '--question', '旧问题',
+      '--effective-time', '2026-12-20', '--failure-time', '2026-12-31'])).toBe(4)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
+    const e = errorOf()
+    expect(e.preview).toEqual({
+      id: 9, robotId: 1000001, name: '旧问题', answer: '旧答案', validitySwitch: 1, categoryId: 7,
+      effectiveTime: Date.UTC(2026, 11, 19, 16, 0, 0),
+      failureTime: Date.UTC(2026, 11, 30, 16, 0, 0),
+    })
+    const ch = e.changes as Record<string, Record<string, unknown>>
+    expect(ch.name).toEqual({ from: '旧问题', to: '旧问题', changed: false })
+    expect(ch.effectiveTime).toEqual({
+      from: null, to: Date.UTC(2026, 11, 19, 16, 0, 0), changed: true, from_unknown: true,
+    })
+    expect(ch.failureTime).toEqual({
+      from: null, to: Date.UTC(2026, 11, 30, 16, 0, 0), changed: true, from_unknown: true,
+    })
+  })
+
+  it('合并后必填校验：当前 categoryId:null 时未给 --category-id → 退出 1 零写；给了 → 放行', async () => {
+    const detailNull = { ...DETAIL, categoryId: null }
+    const handler = (path: string): unknown => (path === WRITE_PATHS.detail ? { code: 200, data: detailNull } : EDIT_OK)
+    let spy = stubRoutes(handler)
+    expect(await kbCommand([...editBase, '--question', 'x', '--yes'])).toBe(1)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
+    expect(String(errorOf().message)).toContain('categoryId')
+
+    out = ''; __resetBuckets(); spy = stubRoutes(handler)
+    expect(await kbCommand([...editBase, '--question', 'x', '--category-id', '7'])).toBe(4)
+    expect((errorOf().preview as Record<string, unknown>).categoryId).toBe(7)
+    expect(spy).toHaveBeenCalledTimes(1)
+  })
+
+  it('当前对象缺 answer 且未点名 → 退出 1 零写（不构造含 null 的写）', async () => {
+    const detailNoAnswer = { id: 9, name: '旧问题', validitySwitch: 1, categoryId: 7 }
+    const spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: detailNoAnswer } : EDIT_OK))
+    expect(await kbCommand([...editBase, '--question', 'x', '--yes'])).toBe(1)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
+    expect(String(errorOf().message)).toContain('answer')
+  })
+
+  it('--answer "" 是显式改动项（空串允许）；changed 与 from 比较', async () => {
+    stubRoutes(detailOrEdit)
+    expect(await kbCommand([...editBase, '--answer', ''])).toBe(4)
+    expect((errorOf().preview as Record<string, unknown>).answer).toBe('')
+    expect((errorOf().changes as Record<string, Record<string, unknown>>).answer)
+      .toEqual({ from: '旧答案', to: '', changed: true })
+  })
+
+  it('未点名字段在确认期间被他人修改：发送体取最新读取，changes 只列点名字段', async () => {
+    let n = 0
+    const spy = stubRoutes((path) => {
+      if (path === WRITE_PATHS.detail) {
+        n++
+        return { code: 200, data: n === 1 ? DETAIL : { ...DETAIL, answer: '他人改的答案' } }
+      }
+      return EDIT_OK
+    })
+    expect(await kbCommand([...editBase, '--question', '改过的问题'])).toBe(4)
+    expect((errorOf().preview as Record<string, unknown>).answer).toBe('旧答案')
+    expect(Object.keys(errorOf().changes as object)).toEqual(['name'])
+    out = ''; __resetBuckets()
+    expect(await kbCommand([...editBase, '--question', '改过的问题', '--yes'])).toBe(0)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail, WRITE_PATHS.detail, WRITE_PATHS.edit])
+    const sent = bodiesOf(spy)[2]!
+    expect(sent.answer).toBe('他人改的答案')
+    expect(sent.name).toBe('改过的问题')
+    expect((meta().snapshot as Record<string, unknown>).answer).toBe('他人改的答案')
+  })
+
+  it('发送后业务错误 → 错误信封带 snapshot + snapshot_file', async () => {
+    const spy = stubRoutes((path) => {
+      if (path === WRITE_PATHS.detail) return { code: 200, data: DETAIL }
+      return { code: 14004, message: 'Not found param' }
+    })
+    expect(await kbCommand([...editBase, '--question', 'x', '--yes'])).toBe(1)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail, WRITE_PATHS.edit])
+    const e = errorOf()
+    expect(e.kind).toBe('param')
+    expect(e.snapshot).toEqual(DETAIL)
+    expect(typeof e.snapshot_file).toBe('string')
+    expect(existsSync(String(e.snapshot_file))).toBe(true)
+  })
+
+  it('发送后网络错误 → 退出 3，错误信封带 snapshot + snapshot_file', async () => {
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname
+      if (path === WRITE_PATHS.detail) {
+        return Promise.resolve(new Response(JSON.stringify({ code: 200, data: DETAIL }),
+          { status: 200, headers: { 'content-type': 'application/json' } }))
+      }
+      return Promise.reject(new Error('fetch failed'))
+    }))
+    expect(await kbCommand([...editBase, '--question', 'x', '--yes'])).toBe(3)
+    const e = errorOf()
+    expect(e.kind).toBe('network')
+    expect(e.snapshot).toEqual(DETAIL)
+    expect(existsSync(String(e.snapshot_file))).toBe(true)
   })
 })
