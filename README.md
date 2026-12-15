@@ -1033,6 +1033,14 @@ body 分级校验：`api call` 的 `--body` 与注册表参数表比对——缺
 翻页无 `total`/`isEnd`、pageSize 实测上限 200、相似问 id 静默空返回转显式 `not_found`、
 `robotId` 在 getDetail 不校验的图例说明）与 `resolve`（名字 → id：username 优先、
 展示名/组名歧义时返回 `kind: ambiguous` + `candidates`，**绝不静默取第一个**；本地库零外呼）。
+实时命令族——工单读族 6 条（`ticket search` / `get` / `logs` / `list` / `filters` / `count`，
+实时只读、无 `--yes`；`search` 带双时间轴语义校验）与写族 10 条（`create` / `reply` /
+`finish` / `reopen` / `transfer` / `apply` / `modify` / `reminder` / `followers` /
+`batch-modify`，不可逆、`--yes` 门禁，未确认时返回 `needs_confirmation` + `preview`）；
+会话读族 7 条（`session get` / `messages` / `live` / `queue` / `categories` / `template` /
+`evaluation`，只读、默认 PII 脱敏——`session messages` 的 msg 正文是明确例外，默认不脱敏；
+除 `queue` 按组名解析外不打开本地库）。
+工单写族随 0.7.3 发布；工单读族与会话读族在 main 上已交付、**尚未发布**。
 Skill 化——`skill install`（复制正文 + 建 Agent 链接，幂等，`--dry-run` 只算计划）/
 `skill check`（校验正文引用的命令、flag、错误 `kind` 与位置参数取值是否与 CLI 契约一致，
 并拒绝正文里硬编码表名或完整 SQL 关键字序列；`--installed`/`--compare` 改基准；
@@ -1050,14 +1058,14 @@ Skill 化——`skill install`（复制正文 + 建 Agent 链接，幂等，`--d
 ```bash
 npm install
 npm run typecheck         # 类型检查（含测试）
-npm test                  # 运行测试（默认 4 分片并行，≈50s）
+npm test                  # 运行测试（默认 4 分片并行，本机实测约 6 分半；CI 单片串行，整个 job 约 5 分钟）
 
 # ⚠️ 每个分片内部仍是**单进程单 worker**。vitest.config.ts 写死 maxWorkers: 1 +
 #    fileParallelism: false，分片 runner 也照传这两个参数——不要去掉。
 #    分片数是固定值（默认 4，上限 8），不随 CPU 数放大：2026-10-05 的内存耗尽事故
 #    根因是「无界循环 × 无界增长」，不是并发本身。
 
-QIYU_TEST_SHARDS=1 npm test   # 单片串行（≈110s，排查时序问题或复现 CI 时用）
+QIYU_TEST_SHARDS=1 npm test   # 单片串行（全部用例在一个进程里排队跑；排查时序问题用）
 npm run test:single           # 等价写法
 QIYU_TEST_SHARDS=8 npm test   # 更多分片（16 核机器上收益递减）
 QIYU_TEST_HEAP_MB=1024 npm test   # 收紧每片 Node 堆上限（默认 2048）
@@ -1066,9 +1074,17 @@ QIYU_TEST_HEAP_MB=1024 npm test   # 收紧每片 Node 堆上限（默认 2048）
 测试覆盖了响应信封归一化、错误分类、签名、脱敏、限频、注册表校验、CLI 契约等。
 所有对外部 API 的调用都用 mock，**测试不联网**。
 
+> **本机负载高时会有假红**：4 分片并行下，个别跑完只要几十毫秒的源码扫描用例（`tests/cli.test.ts`
+> 的分层约束、`tests/store-hint-selection.test.ts` 的漂移守卫）可能被外部占满的 CPU/磁盘拖过自己的
+> 超时（2026-12-15 实测：同一棵树上 4 片跑出两条 `Test timed out`，隔离单跑这两条分别是 12ms / 80ms）。
+> 这类失败先看是不是超时、再用 `QIYU_TEST_SHARDS=2 npm test` 或等负载降下来复跑；**不要靠抬高
+> 超时把它盖过去**。负载高时 2 片可能比 4 片更快也更稳（2026-12-15 同一棵树实测：4 片 382s
+> 且两处超时，2 片 282s 全绿）。CI 用 `QIYU_TEST_SHARDS=1` 单片串行（见下）——本机结果有疑问时以 CI 为准。
+
 CI（`.github/workflows/ci.yml`）在 push/PR 到 `main` 时对 Node 20.12（engines 下限）、
 22（维护期 LTS）与 24（当前 LTS）跑 `npm ci` → `npm run typecheck` → `npm test`；测试并发
-限制来自 `package.json` 的 test 脚本，CI 不另传并发参数。
+限制来自 `package.json` 的 test 脚本，CI 另设 `QIYU_TEST_SHARDS=1`（GitHub runner 只有 2 核，
+分片反而更慢——每片都要重新起 Node、重建转换缓存）。
 
 除上述三步外，CI 还会在**最低版本矩阵项**跑一次**发布产物门禁**（`npm run check:pack`）：
 用 `npm pack --dry-run --json` 取真实包内容，断言 skill 正文逐篇在包内、`dist/postinstall.js`
