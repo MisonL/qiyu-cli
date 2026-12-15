@@ -22,6 +22,7 @@ beforeEach(() => {
   vi.stubEnv('QIYU_PROFILE', '')
   vi.stubEnv('QIYU_APP_KEY', 'k-test')
   vi.stubEnv('QIYU_APP_SECRET', 's-test')
+  vi.stubEnv('QIYU_SNAPSHOT_DIR', join(home, 'snapshots'))
   __resetBuckets()
   captureSinks((s) => { out += s }, (s) => { err += s })
 })
@@ -48,6 +49,42 @@ function bodyOf(spy: ReturnType<typeof vi.fn>): Record<string, unknown> {
   const init = (spy.mock.calls[0] as unknown[])[1] as RequestInit
   return JSON.parse(String(init.body)) as Record<string, unknown>
 }
+
+/** 按 URL 路径分派的 fetch 桩（写族需要区分 getDetail 读与写端点）。 */
+function stubRoutes(handler: (path: string, body: Record<string, unknown>) => unknown): ReturnType<typeof vi.fn> {
+  const spy = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
+    return Promise.resolve(new Response(JSON.stringify(handler(path, body)),
+      { status: 200, headers: { 'content-type': 'application/json' } }))
+  })
+  vi.stubGlobal('fetch', spy)
+  return spy
+}
+
+/** 每个 fetch 调用的 URL 路径（用于断言读/写调用次数）。 */
+function pathsOf(spy: ReturnType<typeof vi.fn>): string[] {
+  return spy.mock.calls.map((c) => new URL(String((c as unknown[])[0])).pathname)
+}
+
+function bodiesOf(spy: ReturnType<typeof vi.fn>): Array<Record<string, unknown>> {
+  return spy.mock.calls.map((c) => {
+    const init = (c as unknown[])[1] as RequestInit
+    return JSON.parse(String(init.body)) as Record<string, unknown>
+  })
+}
+
+const WRITE_PATHS = {
+  add: '/openapi/ai/knowledge/addKnowledge',
+  edit: '/openapi/ai/knowledge/editKnowledge',
+  editNosim: '/openapi/ai/knowledge/editKnowledgeNoSimilars',
+  channelAnswer: '/openapi/ai/knowledge/editChannelAnswer',
+  delete: '/openapi/ai/knowledge/deleteKnowledges',
+  detail: '/openapi/ai/knowledge/getDetail',
+} as const
+
+const errorOf = (): Record<string, unknown> => parsed().error as Record<string, unknown>
+const payloadOf = (): unknown => (data() as { data: unknown } | null)?.data
 
 describe('kb search', () => {
   it('参数映射：--page-size/--page → pageSize/curPage，关键词/分类按需带上', async () => {
@@ -198,5 +235,123 @@ describe('kb 通用行为', () => {
     expect(code).toBe(1)
     expect(e.kind).toBe('rate_limit')
     expect(e.retry_after ?? meta().retry_after).toBeDefined()
+  })
+})
+
+describe('kb add', () => {
+  const ADD_OK = { code: 200, data: 88001 }
+  const base = ['add', '--robot-id', '1000001', '--question', '怎么退款', '--answer', '<p>请到订单页申请</p>', '--category-id', '7']
+
+  it('body 映射：无 --similar 显式发 similars:[]；validity-switch 默认 1；成对时间转毫秒整数', async () => {
+    const spy = stubRoutes(() => ADD_OK)
+    expect(await kbCommand([...base, '--yes'])).toBe(0)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.add])
+    expect(bodiesOf(spy)[0]).toEqual({
+      robotId: 1000001, name: '怎么退款', answer: '<p>请到订单页申请</p>',
+      similars: [], validitySwitch: 1, categoryId: 7,
+    })
+    expect(meta().endpoint).toBe('ai.knowledge.addKnowledge')
+    expect(meta().applied).toEqual(bodiesOf(spy)[0])
+    expect(meta().unverified_endpoint).toBe(true)
+    expect(payloadOf()).toBe(88001)
+    // add 没有写前读取，成功输出不得出现 snapshot/snapshot_file
+    expect(meta()).not.toHaveProperty('snapshot')
+    expect(meta()).not.toHaveProperty('snapshot_file')
+
+    out = ''
+    __resetBuckets()
+    const spy2 = stubRoutes(() => ADD_OK)
+    expect(await kbCommand([...base, '--similar', '退款多久到账', '--similar', '怎么退运费',
+      '--validity-switch', '0', '--effective-time', '2026-12-20', '--failure-time', '2026-12-31T23:59:59+08:00', '--yes'])).toBe(0)
+    expect(bodiesOf(spy2)[0]).toEqual({
+      robotId: 1000001, name: '怎么退款', answer: '<p>请到订单页申请</p>',
+      similars: ['退款多久到账', '怎么退运费'], validitySwitch: 0, categoryId: 7,
+      effectiveTime: Date.UTC(2026, 11, 19, 16, 0, 0),
+      failureTime: Date.UTC(2026, 11, 31, 15, 59, 59),
+    })
+  })
+
+  it('缺必填 → 2 零 HTTP；数值形态非法 → 2 零 HTTP', async () => {
+    const spy = stubRoutes(() => ADD_OK)
+    for (const omit of ['--robot-id', '--question', '--answer', '--category-id']) {
+      out = ''; err = ''
+      const i = base.indexOf(omit)
+      expect(await kbCommand([...base.slice(0, i), ...base.slice(i + 2), '--yes']), omit).toBe(2)
+    }
+    expect(await kbCommand(['add', '--robot-id', 'abc', '--question', 'q', '--answer', 'a', '--category-id', '7', '--yes'])).toBe(2)
+    expect(await kbCommand(['add', '--robot-id', '1', '--question', 'q', '--answer', 'a', '--category-id', '0', '--yes'])).toBe(2)
+    expect(await kbCommand([...base, '--validity-switch', '2', '--yes'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('时间只收绝对形态：1d / yesterday → 2 零 HTTP；不成对 / failure<=effective → 2 零 HTTP', async () => {
+    const spy = stubRoutes(() => ADD_OK)
+    for (const [eff, fail] of [
+      ['1d', '2026-12-31'], ['yesterday', '2026-12-31'],
+      ['2026-12-20', 'yesterday'], ['1d', 'yesterday'],
+    ]) {
+      expect(await kbCommand([...base, '--effective-time', eff, '--failure-time', fail, '--yes']), `${eff}/${fail}`).toBe(2)
+    }
+    expect(await kbCommand([...base, '--effective-time', '2026-12-20', '--yes'])).toBe(2)
+    expect(await kbCommand([...base, '--failure-time', '2026-12-20', '--yes'])).toBe(2)
+    expect(await kbCommand([...base, '--effective-time', '2026-12-31', '--failure-time', '2026-12-20', '--yes'])).toBe(2)
+    expect(await kbCommand([...base, '--effective-time', '2026-12-20', '--failure-time', '2026-12-20', '--yes'])).toBe(2)
+    expect(await kbCommand([...base, '--effective-time', '2026-02-30', '--failure-time', '2026-03-01', '--yes'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('长度/条数上限：answer>3500、similar>200 条、similars 条目>50 字符 → 2 零 HTTP', async () => {
+    const spy = stubRoutes(() => ADD_OK)
+    expect(await kbCommand(['add', '--robot-id', '1', '--question', 'q', '--answer', 'a'.repeat(3501),
+      '--category-id', '7', '--yes'])).toBe(2)
+    expect(await kbCommand([...base, '--similar', 'x'.repeat(51), '--yes'])).toBe(2)
+    const many = Array.from({ length: 201 }, (_, i) => ['--similar', `相似${i}`]).flat()
+    expect(await kbCommand([...base, ...many, '--yes'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('无 --yes → 退出 4 + 确认字段 + preview（0 HTTP）；preview 与发送体逐键相等', async () => {
+    const spy = stubRoutes(() => ADD_OK)
+    expect(await kbCommand(base)).toBe(4)
+    expect(spy).not.toHaveBeenCalled()
+    const e = errorOf()
+    expect(e.kind).toBe('needs_confirmation')
+    expect(e.confirm_required).toBe(true)
+    expect(e.confirm_arg).toBe('--yes')
+    expect(e.risk).toBe('irreversible')
+    expect(e.target).toBe('ai.knowledge.addKnowledge')
+    expect(e.preview).toEqual({
+      robotId: 1000001, name: '怎么退款', answer: '<p>请到订单页申请</p>',
+      similars: [], validitySwitch: 1, categoryId: 7,
+    })
+    expect(e).not.toHaveProperty('profile')
+    expect(e).not.toHaveProperty('snapshot')
+    expect(String(e.hint)).toContain('人类')
+
+    out = ''
+    const spy2 = stubRoutes(() => ADD_OK)
+    expect(await kbCommand([...base, '--yes'])).toBe(0)
+    expect(bodiesOf(spy2)[0]).toEqual(e.preview)
+  })
+
+  it('控制字符（含嵌套于对象值时）→ 2 零 HTTP', async () => {
+    const spy = stubRoutes(() => ADD_OK)
+    expect(await kbCommand(['add', '--robot-id', '1', '--question', '坏\u0007问题',
+      '--answer', 'a', '--category-id', '7', '--yes'])).toBe(2)
+    expect(err).toContain('控制字符')
+    err = ''
+    expect(await kbCommand(['add', '--robot-id', '1', '--question', 'q',
+      '--answer', '坏\u009b字节', '--category-id', '7', '--yes'])).toBe(2)
+    expect(err).toContain('控制字符')
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('--profile 空 / 与环境凭证冲突 → 2 零 HTTP（profileFlagProblem 唯一实现点）', async () => {
+    const spy = stubRoutes(() => ADD_OK)
+    expect(await kbCommand([...base, '--profile', '', '--yes'])).toBe(2)
+    expect(await kbCommand([...base, '--profile', '   ', '--yes'])).toBe(2)
+    expect(await kbCommand([...base, '--profile', 'beta', '--yes'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    expect(err).toContain('--profile')
   })
 })

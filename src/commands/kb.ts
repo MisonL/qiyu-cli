@@ -28,6 +28,7 @@ import {
 } from './spec-types.js'
 import type { CommandSpec, FlagSpec } from './spec-types.js'
 import { parseValueFlags, parsePositiveInt, requireFlags, ValueFlagError } from './value-flags.js'
+import { KB_WRITE_SPECS, KB_WRITE_HANDLERS } from './kb-write.js'
 
 /** `kb search` 的业务 flag。 */
 const SEARCH_FLAGS: FlagSpec[] = [
@@ -54,16 +55,28 @@ export const KB_SPECS: CommandSpec[] = [
   { path: ['kb', 'search'], flags: [...GLOBAL_FLAGS, ...SEARCH_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
   { path: ['kb', 'detail'], flags: [...GLOBAL_FLAGS, ...DETAIL_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
   { path: ['kb', 'categories'], flags: [...GLOBAL_FLAGS, ...CATEGORIES_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
+  ...KB_WRITE_SPECS,
 ]
 
-const KB_USAGE = `用法：qiyu kb <search|detail|categories> [参数]
+/** 组级可用子命令清单（从 KB_SPECS 派生，不手写第二份）。 */
+const ALL_KB_SUBS = KB_SPECS.map((sp) => sp.path[1]!)
 
+const KB_USAGE = `用法：qiyu kb <子命令> [参数]
+
+读命令（实时通道）：
   qiyu kb search --robot-id <id> [--keyword <词>] [--category-id <id>] [--page-size <n>] [--page <n>]
                            检索标准问题（实时通道；返回没有 total/isEnd）
   qiyu kb detail --robot-id <id> --knowledge-id <id>
                            取单个标准问题的详情（knowledgeId 只接受标准问 id）
   qiyu kb categories --robot-id <id>
                            取某个机器人（robotId）的知识分类树
+
+写命令（不可逆；不给 --yes 时输出 preview 并以退出码 4 结束、不发请求）：
+  qiyu kb add --robot-id <id> --question <文本> --answer <文本> --category-id <id>
+              [--similar <文本>...] [--validity-switch 0|1] [--effective-time <时刻>] [--failure-time <时刻>]
+              [--profile <档名>] [--yes]
+                           新增标准问题（--validity-switch 默认 1；--similar 可重复，≤200 条且每条 ≤50 字符；
+                           --answer ≤3500 字符；时间只收 YYYY-MM-DD 或完整 ISO 8601 且必须成对）
 
 --robot-id     机器人 id（三条命令都必填）。search/categories 实测按它隔离；
                detail 必填但服务端不校验 —— 用别的机器人的 robotId 查同一个
@@ -317,8 +330,8 @@ export async function kbCommand(argv: string[]): Promise<number> {
   setPretty(false) // G1：每条命令入口重置输出格式（同进程多次 run 不残留）。
   const [sub, ...rest] = argv
   if (sub === undefined) {
-    return usageFail('用法：qiyu kb <search|detail|categories> [参数]（`qiyu kb --help` 查看全部）',
-      '可用子命令：search、detail、categories')
+    return usageFail('用法：qiyu kb <子命令> [参数]（`qiyu kb --help` 查看全部）',
+      `可用子命令：${ALL_KB_SUBS.join('、')}`)
   }
   if (sub === '--help' || sub === '-h') {
     const problem = helpArgsError(rest, KB_SPECS.flatMap((sp) => sp.flags), '。--help 不接受额外参数')
@@ -340,6 +353,8 @@ export async function kbCommand(argv: string[]): Promise<number> {
   if (sub === 'search') return kbSearch(rest)
   if (sub === 'detail') return kbDetail(rest)
   if (sub === 'categories') return kbCategories(rest)
-  return usageFail(`未知子命令：${describeArgs([sub])}\n可用子命令：search、detail、categories`,
+  const writeHandler = KB_WRITE_HANDLERS[sub]
+  if (writeHandler !== undefined) return writeHandler(rest, KB_USAGE)
+  return usageFail(`未知子命令：${describeArgs([sub])}\n可用子命令：${ALL_KB_SUBS.join('、')}`,
     '`qiyu kb --help` 查看完整用法')
 }
