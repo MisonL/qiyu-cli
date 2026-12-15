@@ -88,6 +88,10 @@ const KB_USAGE = `用法：qiyu kb <子命令> [参数]
                [--effective-time <时刻> --failure-time <时刻>] [--profile <档名>] [--yes]
                            读-改-写标准问题（联合提交规则答案，写侧字段名 question）：
                            规则答案必须显式二选一（--answers-json 原样透传 ≤20 项 / --clear-answers 发送 [] 清空）
+  qiyu kb channel-answer --robot-id <id> --knowledge-id <id> (--answers-json <JSON数组> | --clear-answers)
+               [--profile <档名>] [--yes]
+                           只改渠道规则答案（ruleType 固定 1）：--answers-json 原样透传 ≤20 项 /
+                           --clear-answers 发送 [] 清空；发送前 getDetail 取快照
 
 --robot-id     机器人 id（三条命令都必填）。search/categories 实测按它隔离；
                detail 必填但服务端不校验 —— 用别的机器人的 robotId 查同一个

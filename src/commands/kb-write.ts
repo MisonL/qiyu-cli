@@ -83,10 +83,19 @@ const EDIT_NOSIM_FLAGS: FlagSpec[] = [
   PROFILE, YES,
 ]
 
+const CHANNEL_ANSWER_FLAGS: FlagSpec[] = [
+  { name: '--robot-id', kind: 'value' },
+  { name: '--knowledge-id', kind: 'value' },
+  { name: '--answers-json', kind: 'value' },
+  { name: '--clear-answers', kind: 'bool' },
+  PROFILE, YES,
+]
+
 export const KB_WRITE_SPECS: CommandSpec[] = [
   { path: ['kb', 'add'], flags: [...GLOBAL_FLAGS, ...ADD_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
   { path: ['kb', 'edit'], flags: [...GLOBAL_FLAGS, ...EDIT_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
   { path: ['kb', 'edit-nosim'], flags: [...GLOBAL_FLAGS, ...EDIT_NOSIM_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
+  { path: ['kb', 'channel-answer'], flags: [...GLOBAL_FLAGS, ...CHANNEL_ANSWER_FLAGS], positionals: [], rejected: REJECTED_FLAGS },
 ]
 
 // ─────────────────────────── 校验工具（纯参数，零 HTTP） ───────────────────────────
@@ -432,6 +441,24 @@ export function kbEditNosimFieldNotes(): Record<string, string> {
       + '时间字段 getDetail 读不回 → from 固定 null + from_unknown:true',
     preview: '（仅在 needs_confirmation 错误里）将要发送的完整请求体 —— 确认前先看它。'
       + '确认期间未点名字段可能被他人修改，重跑时按最新读取回填（preview 里未点名部分的当前值只是当时参考）',
+    profile: '（仅在显式给了 --profile 的 needs_confirmation 错误里）本次写操作选中的凭证档位',
+  }
+}
+
+export function kbChannelAnswerFieldNotes(): Record<string, string> {
+  return {
+    data: 'editChannelAnswer 宽松解包后的载荷（文档语义：true）。⚠️ 写端点响应信封从未实测：'
+      + 'ok:true 只代表 HTTP 200 且宽松解包成功，不代表知识库状态符合预期——务必用 qiyu kb detail / kb search 复核',
+    applied: '实际发送的请求体（鉴权参数除外）—— 与确认阶段 error.preview 同源。'
+      + 'ruleType 固定 1，channelAnswers 来自 --answers-json（条目原样透传）或 --clear-answers（空数组清空）',
+    endpoint: '本次调用的接口 id',
+    unverified_endpoint: '恒为 true：写端点的响应信封从未实测。成功/失败判定、data 语义、限流行为都只有文档依据',
+    snapshot: '写前读取的完整 getDetail 原样载荷（含条件性 channelAnswer 对象）。'
+      + '成功输出里这份已按错误信封同口径净化（控制字符显示为 ·），落盘文件保留原值。'
+      + '⚠️ 读侧 channelAnswer 是单数对象、写侧 channelAnswers 是数组，item 结构未文档化 —— 快照里的规则答案仅供人工参考，不是可直接回传的载荷',
+    snapshot_file: '写前落盘的快照文件路径（JSON：captured_at / endpoint / robot_id / profile / items 原值）——'
+      + '在任何写请求发出之前落盘，落盘失败则拒发',
+    preview: '（仅在 needs_confirmation 错误里）将要发送的完整请求体 —— 确认前先看它',
     profile: '（仅在显式给了 --profile 的 needs_confirmation 错误里）本次写操作选中的凭证档位',
   }
 }
@@ -818,9 +845,98 @@ export async function kbEditNosim(argv: string[], usageText: string): Promise<nu
   })
 }
 
+// ─────────────────────────── kb channel-answer ───────────────────────────
+
+const CHANNEL_ANSWER_CONFIRM_HINT =
+  '这是对知识库条目渠道规则答案的写操作。**必须由人类确认**后再执行 —— 不要自动追加 --yes。'
+  + CONFIRM_HINT_TAIL
+  + '⚠️ --clear-answers 会清空该条目的全部渠道规则答案（发送空数组）；'
+  + '读侧 channelAnswer 与写侧 channelAnswers 形态不同，快照里的规则答案仅供人工参考。'
+
+export async function kbChannelAnswer(argv: string[], usageText: string): Promise<number> {
+  const flags = [...GLOBAL_FLAGS, ...CHANNEL_ANSWER_FLAGS]
+  const ph = parseAndHelp(argv, flags, 'kb channel-answer', usageText)
+  if (ph.exit !== undefined) return ph.exit
+  const parsed = ph.parsed
+
+  let robotId: number
+  let knowledgeId: number
+  let answers: unknown[]
+  try {
+    requireFlags(parsed.values, ['--robot-id', '--knowledge-id'])
+    robotId = parsePositiveInt(parsed.values.get('--robot-id')!, '--robot-id')
+    knowledgeId = parsePositiveInt(parsed.values.get('--knowledge-id')!, '--knowledge-id')
+    const parsedAnswers = parseAnswersFlags(parsed)
+    if (parsedAnswers === undefined) {
+      throw new ValueFlagError(
+        '--answers-json 与 --clear-answers 必须给一个（本命令只改渠道规则答案：'
+        + '--answers-json <JSON数组> 原样透传，或 --clear-answers 发送空数组清空）',
+      )
+    }
+    answers = parsedAnswers
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+
+  const spec = byId('ai.knowledge.editChannelAnswer')
+  const rc = resolveProfileAndCreds(parsed, spec)
+  if (rc.exit !== undefined) return rc.exit
+  const { profileInput, creds } = rc
+
+  const detail = await readDetailSnapshot(robotId, knowledgeId, creds)
+  if (!detail.ok) return detail.exit
+  const snap = detail.snapshot
+
+  const body: Record<string, unknown> = {
+    robotId, knowledgeId, ruleType: 1, channelAnswers: answers,
+  }
+  try {
+    assertNoControlChars(body, SUBJECT)
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
+
+  try {
+    assertConfirmed(spec, parsed.bools.has('--yes'))
+  } catch (e) {
+    return handleGateError(e, spec, {
+      preview: body,
+      snapshot: snap,
+      hint: CHANNEL_ANSWER_CONFIRM_HINT,
+      ...(profileInput !== undefined ? { profile: profileInput } : {}),
+    })
+  }
+
+  const profileLabel = profileLabelOf(profileInput)
+  const w = writeSnapshotOrFail({
+    spec, robotId, profileLabel, items: [snap],
+    hash8: snapshotContentHash8(spec.id, robotId, profileLabel, [snap]),
+    snapshotForError: snap,
+  })
+  if ('exit' in w) return w.exit
+
+  let r: CallResult
+  try {
+    r = await call(spec, body, { credentials: creds })
+  } catch (e) {
+    return failTagged(e, spec, undefined, { snapshot: snap, snapshotFile: w.path })
+  }
+  return ok({ data: r.payload ?? null }, {
+    field_notes: kbChannelAnswerFieldNotes(),
+    endpoint: spec.id,
+    applied: body,
+    unverified_endpoint: true,
+    snapshot: sanitizeDeepForOutput(snap),
+    snapshot_file: w.path,
+  })
+}
+
 // ─────────────────────────── 分派表（随任务逐步补全） ───────────────────────────
 export const KB_WRITE_HANDLERS: Record<string, (argv: string[], usageText: string) => Promise<number>> = {
   add: kbAdd,
   edit: kbEdit,
   'edit-nosim': kbEditNosim,
+  'channel-answer': kbChannelAnswer,
 }

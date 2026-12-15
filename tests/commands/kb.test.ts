@@ -672,3 +672,75 @@ describe('kb edit-nosim', () => {
     expect(errorOf().changes).toBeTruthy()
   })
 })
+
+const CH_ANS_OK = { code: 200, data: true }
+const chAnsBase = ['channel-answer', '--robot-id', '1000001', '--knowledge-id', '9']
+const detailOrChAns = (path: string): unknown => (
+  path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : CH_ANS_OK
+)
+
+describe('kb channel-answer', () => {
+  it('互斥/缺失 → 2 零 HTTP；--answers-json 非法 JSON / 非数组 / 21 项 / 键含控制字符 → 2 零 HTTP（先于 getDetail）', async () => {
+    const spy = stubRoutes(detailOrChAns)
+    expect(await kbCommand([...chAnsBase])).toBe(2)
+    expect(await kbCommand([...chAnsBase, '--answers-json', '[]', '--clear-answers'])).toBe(2)
+    expect(await kbCommand([...chAnsBase, '--answers-json', '{坏'])).toBe(2)
+    expect(await kbCommand([...chAnsBase, '--answers-json', '{"a":1}'])).toBe(2)
+    expect(await kbCommand([...chAnsBase, '--answers-json', JSON.stringify(Array.from({ length: 21 }, () => ({})))]))
+      .toBe(2)
+    expect(await kbCommand([...chAnsBase, '--answers-json', JSON.stringify([{ 'k\u0007ey': 'v' }])])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('无 --yes → 恰 1 次 getDetail + 0 写，退出 4；preview/snapshot 完整（无 changes 键）', async () => {
+    const answers = [{ type: 1, answer: '渠道答案' }]
+    const spy = stubRoutes(detailOrChAns)
+    expect(await kbCommand([...chAnsBase, '--answers-json', JSON.stringify(answers)])).toBe(4)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
+    const e = errorOf()
+    expect(e.kind).toBe('needs_confirmation')
+    expect(e.target).toBe('ai.knowledge.editChannelAnswer')
+    expect(e.preview).toEqual({ robotId: 1000001, knowledgeId: 9, ruleType: 1, channelAnswers: answers })
+    expect(e.snapshot).toEqual(DETAIL)
+    expect(e).not.toHaveProperty('changes')
+  })
+
+  it('--yes → detail + editChannelAnswer 各 1 次；body 逐键；--answers-json 原样透传', async () => {
+    const answers = [{ type: 1, answer: '渠道答案', from: 2, userTagMatchType: 0 }]
+    const spy = stubRoutes(detailOrChAns)
+    expect(await kbCommand([...chAnsBase, '--answers-json', JSON.stringify(answers), '--yes'])).toBe(0)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail, WRITE_PATHS.channelAnswer])
+    expect(bodiesOf(spy)[1]).toEqual({
+      robotId: 1000001, knowledgeId: 9, ruleType: 1, channelAnswers: answers,
+    })
+    expect(meta().endpoint).toBe('ai.knowledge.editChannelAnswer')
+    expect(meta().applied).toEqual(bodiesOf(spy)[1])
+    expect(meta().snapshot).toEqual(DETAIL)
+    expect(existsSync(String(meta().snapshot_file))).toBe(true)
+  })
+
+  it('--clear-answers → channelAnswers:[]', async () => {
+    const spy = stubRoutes(detailOrChAns)
+    expect(await kbCommand([...chAnsBase, '--clear-answers', '--yes'])).toBe(0)
+    expect(bodiesOf(spy)[1]).toEqual({ robotId: 1000001, knowledgeId: 9, ruleType: 1, channelAnswers: [] })
+  })
+
+  it('服务端快照含 C1（U+0085）：成功 meta.snapshot 净化成 ·，快照文件保留原值；预览快照同样净化', async () => {
+    const rawDetail = { ...DETAIL, answer: 'x\u0085y', '坏\u0007键': [{ a: '\u009b31m' }] }
+    const spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: rawDetail } : CH_ANS_OK))
+    expect(await kbCommand([...chAnsBase, '--clear-answers'])).toBe(4)
+    expect(errorOf().snapshot).toEqual({ ...DETAIL, answer: 'x·y', '坏·键': [{ a: '·31m' }] })
+    out = ''; __resetBuckets()
+    expect(await kbCommand([...chAnsBase, '--clear-answers', '--yes'])).toBe(0)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail, WRITE_PATHS.detail, WRITE_PATHS.channelAnswer])
+    expect(meta().snapshot).toEqual({ ...DETAIL, answer: 'x·y', '坏·键': [{ a: '·31m' }] })
+    const file = JSON.parse(readFileSync(String(meta().snapshot_file), 'utf8')) as { items: unknown[] }
+    expect(file.items).toEqual([rawDetail])
+  })
+
+  it('not_found → 1 零写', async () => {
+    const spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, message: 'success' } : CH_ANS_OK))
+    expect(await kbCommand([...chAnsBase, '--clear-answers', '--yes'])).toBe(1)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
+  })
+})
