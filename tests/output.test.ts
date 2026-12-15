@@ -1,6 +1,6 @@
 import { describe, expect, vi, beforeEach, afterEach } from 'vitest'
 import { it, captureSinks } from './helpers/capture.js'
-import { ok, fail, usageFail, failFromTagged, describeArgs, sanitizeControlChars, setSkillWarning, setPretty, captureFailures } from '../src/output.js'
+import { ok, fail, usageFail, failFromTagged, describeArgs, sanitizeControlChars, setSkillWarning, setPretty, captureFailures, sanitizeDeepForOutput } from '../src/output.js'
 import { stderrDiagnostic } from '../src/core/stderr-notice.js'
 import { ERROR_KINDS } from '../src/core/errors.js'
 
@@ -187,6 +187,44 @@ describe('失败输出', () => {
     out = ''
     fail({ code: 'param', kind: 'usage', retryable: false, message: 'x' })
     expect(JSON.parse(out).error).not.toHaveProperty('preview')
+  })
+
+  it('写族确认信封：snapshot/changes 逐层净化，snapshot_hash/snapshot_file 透传，普通错误不带这四键', () => {
+    // snapshot 是服务端返回的原始载荷（可能带 C1 控制字符——JSON.stringify 默认不转义
+    // U+007F–U+009F），changes 的 from/to 是用户输入。两处都必须按 fail() 的净化口径走。
+    const code = fail({
+      code: 'confirm_required', kind: 'needs_confirmation', retryable: false,
+      message: '危险操作需要确认',
+      confirmRequired: true, target: 'kb.delete',
+      snapshot: { a: 'x\u0085y', '坏\u0007键': [{ b: '\u009b31m' }] },
+      changes: { name: { from: '旧\u0007名', to: '新名', changed: true } },
+      snapshotHash: 'ab'.repeat(32),
+      snapshotFile: '/tmp/kb-1.json',
+    })
+    expect(code).toBe(4)
+    const parsed = JSON.parse(out)
+    expect(parsed.error.snapshot).toEqual({ a: 'x·y', '坏·键': [{ b: '·31m' }] })
+    expect(parsed.error.changes).toEqual({ name: { from: '旧·名', to: '新名', changed: true } })
+    expect(parsed.error.snapshot_hash).toBe('ab'.repeat(32))
+    expect(parsed.error.snapshot_file).toBe('/tmp/kb-1.json')
+
+    // 普通错误不得凭空多出这四个键（Agent 会据此等一个不存在的确认/快照）
+    out = ''
+    fail({ code: 'param', kind: 'usage', retryable: false, message: 'x' })
+    const plain = JSON.parse(out).error
+    expect(plain).not.toHaveProperty('snapshot')
+    expect(plain).not.toHaveProperty('changes')
+    expect(plain).not.toHaveProperty('snapshot_hash')
+    expect(plain).not.toHaveProperty('snapshot_file')
+  })
+
+  it('sanitizeDeepForOutput 键+值递归净化（成功信封 meta.snapshot 与 fail 同口径）', () => {
+    const cleaned = sanitizeDeepForOutput({
+      a: 'x\u0085y',
+      '坏\u0007键': [{ b: '\u009b31m' }],
+      n: 3, nul: null, bool: false,
+    })
+    expect(cleaned).toEqual({ a: 'x·y', '坏·键': [{ b: '·31m' }], n: 3, nul: null, bool: false })
   })
 
   it('未设 confirmRequired 时，四个确认字段一个都不出现', () => {

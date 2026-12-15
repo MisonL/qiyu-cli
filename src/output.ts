@@ -61,6 +61,17 @@ export interface ErrorInput {
    * 未给 `--profile` 时不出现：租户由 QIYU_PROFILE/默认档/环境凭证决定。
    */
   profile?: string
+  /**
+   * 写族（`ticket`/`kb`）确认与发送路径的写前快照（`kb` 族专用，2026-12-15 spec §4.4）：
+   * 将被修改对象的 `getDetail` 原样载荷。走 `sanitizeDeep` 出口（键+值）。
+   */
+  snapshot?: unknown
+  /** `edit`/`edit-nosim` 的点名字段旧→新（spec §5.4）。走 `sanitizeDeep`。 */
+  changes?: unknown
+  /** `delete` 的内容指纹（spec §5.7）。出口净化同文本字段。 */
+  snapshotHash?: string
+  /** 写前落盘的快照文件路径（spec §4.4）。出口净化同文本字段。 */
+  snapshotFile?: string
 }
 
 /** 真正写进 stdout 的形态：下划线命名。这是 Agent 契约的一部分，不可随意改名。 */
@@ -86,6 +97,14 @@ export interface ErrorPayload {
   preview?: unknown
   /** 本次写操作选中的凭证档位（见 `ErrorInput.profile`）。只在显式给了 `--profile` 时出现。 */
   profile?: string
+  /** 写前快照（见 `ErrorInput.snapshot`，kb 写族）。 */
+  snapshot?: unknown
+  /** 点名字段旧→新（见 `ErrorInput.changes`，kb edit/edit-nosim）。 */
+  changes?: unknown
+  /** 删除内容指纹（见 `ErrorInput.snapshotHash`，kb delete）。 */
+  snapshot_hash?: string
+  /** 写前快照文件路径（见 `ErrorInput.snapshotFile`）。 */
+  snapshot_file?: string
 }
 
 /**
@@ -531,6 +550,16 @@ function sanitizeDeep(value: unknown): unknown {
   return value
 }
 
+/**
+ * 成功输出里对服务端内容做与 `fail()` 同口径净化的出口（kb 写族 `meta.snapshot` 用，
+ * spec §4.4/§8）：`JSON.stringify` 不转义 U+007F–U+009F（C1），`ok()` 不调 `sanitizeDeep`
+ * —— 不净化的话服务端内容里的 C1 控制字符会原样进 stdout。照搬 `sanitizeDeep`
+ * （键+值递归、换行/制表符保留）而不是修改 `ok()` 的全局行为。
+ */
+export function sanitizeDeepForOutput(value: unknown): unknown {
+  return sanitizeDeep(value)
+}
+
 function exitCodeFor(kind: string): number {
   switch (kind) {
     case 'network': return EXIT.NETWORK
@@ -649,6 +678,10 @@ export function fail(error: ErrorInput): number {
   if (error.candidates) e.candidates = sanitizeDeep(error.candidates) as unknown[]
   if (error.preview) e.preview = sanitizeDeep(error.preview)
   if (error.profile !== undefined) e.profile = sanitizeMessage(error.profile)
+  if (error.snapshot !== undefined) e.snapshot = sanitizeDeep(error.snapshot)
+  if (error.changes !== undefined) e.changes = sanitizeDeep(error.changes)
+  if (error.snapshotHash !== undefined) e.snapshot_hash = sanitizeMessage(error.snapshotHash)
+  if (error.snapshotFile !== undefined) e.snapshot_file = sanitizeMessage(error.snapshotFile)
   if (error.retryAfter) e.retry_after = error.retryAfter
   if (error.retryStrategy) e.retry_strategy = error.retryStrategy
   if (error.fallback) e.fallback = error.fallback
