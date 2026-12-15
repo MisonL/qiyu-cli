@@ -615,8 +615,9 @@ export async function kbCommand(argv: string[]): Promise<number> {
   if (sub === 'common') return kbCommon(rest)
   if (sub === 'associate') return kbAssociate(rest)
   if (sub === 'hot') return kbHot(rest)
-  const writeHandler = KB_WRITE_HANDLERS[sub]
-  if (writeHandler !== undefined) return writeHandler(rest, KB_USAGE)
+  if (Object.hasOwn(KB_WRITE_HANDLERS, sub)) {
+    return KB_WRITE_HANDLERS[sub]!(rest, KB_USAGE)
+  }
   return usageFail(`未知子命令：${describeArgs([sub])}\n可用子命令：${ALL_KB_SUBS.join('、')}`,
     '`qiyu kb --help` 查看完整用法')
 }

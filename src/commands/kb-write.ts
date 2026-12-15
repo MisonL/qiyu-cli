@@ -486,7 +486,8 @@ export function kbDeleteFieldNotes(): Record<string, string> {
     snapshot_hash: '（仅在 needs_confirmation 错误里）删除内容指纹：64 位小写 sha256 十六进制，绑定 robotId、凭证档位标签'
       + '（--profile 或 QIYU_PROFILE 或 default）与每个 id 的规范 JSON 内容。--yes 重跑必须原样回传为 --confirm-snapshot，'
       + '内容变了会重新确认。覆盖边界：只覆盖 getDetail 可见字段（含 updateTime），连 updateTime 都不变的不可见变更'
-      + '（例如只改有效期窗口）检测不到',
+      + '（例如只改有效期窗口）检测不到，指纹只比对发送前重新读取的内容，N 次读取之间及读取后到删除请求之间的并发修改'
+      + '没有服务端版本条件可检测（API 无版本字段）',
     result: '按响应形状判定重组的删除结果。仅当载荷是整数数组且元素全部在请求 id 集合内才给 status:ok，'
       + '其余形状一律 status:unknown 并附 warning —— 绝不把未知结果报告成全部成功',
     'result.status': 'ok = 响应形状可判定（failed 是失败 id 列表，空数组 = 全部成功）。'
@@ -980,6 +981,8 @@ const DELETE_CONFIRM_HINT =
   + '⚠️ 若目标内容在确认后被修改，重跑会退出 4 并给出新的 snapshot_hash，需要人类重新确认当前内容。'
   + '⚠️ 指纹覆盖 getDetail 可见字段（含 updateTime）——若服务端存在连 updateTime 都不变的不可见变更'
   + '（例如只改有效期窗口），指纹检测不到。'
+  + '⚠️ 指纹只比对发送前重新读取的内容：N 次读取之间以及读取后到删除请求之间的并发修改'
+  + '（API 没有版本条件可检测）无法拦截，需租户侧串行维护。'
 
 export async function kbDelete(argv: string[], usageText: string): Promise<number> {
   const flags = [...GLOBAL_FLAGS, ...DELETE_FLAGS]

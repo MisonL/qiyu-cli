@@ -200,6 +200,14 @@ describe('kb 通用行为', () => {
     expect(err).toContain('search')
   })
 
+  it('继承属性名（constructor/toString/__proto__）→ 未知子命令退出码 2，不走对象原型分派', async () => {
+    for (const sub of ['constructor', 'toString', '__proto__']) {
+      out = ''; err = ''
+      expect(await kbCommand([sub]), sub).toBe(2)
+      expect(err, sub).toContain('未知子命令')
+    }
+  })
+
   it('--help 走 stdout 退出码 0（不是错误）', async () => {
     expect(await kbCommand(['--help'])).toBe(0)
     expect(out).toContain('qiyu kb search')
@@ -784,6 +792,7 @@ describe('kb delete', () => {
     expect(e).not.toHaveProperty('profile')
     expect(existsSync(join(home, 'snapshots')), '确认阶段不落盘').toBe(false)
     expect(String(e.hint)).toContain('snapshot_hash')
+    expect(String(e.hint)).toContain('并发修改')
 
     // 无 --yes 时给了 --confirm-snapshot 也不校验（仍按 preview 处理）
     out = ''; __resetBuckets()
@@ -860,8 +869,10 @@ describe('kb delete', () => {
     expect(computeSnapshotHash(1000001, 'default', [...entries].reverse())).toBe(HASH_2IDS)
     expect(computeSnapshotHash(1000002, 'default', entries)).not.toBe(HASH_2IDS)
     expect(computeSnapshotHash(1000001, 'staging', entries)).not.toBe(HASH_2IDS)
-    // 键序不同、语义相同的 data 得到同一 hash
-    const reordered = { ...DETAIL, answer: DETAIL.answer }
+    // 键序不同、语义相同的 data 得到同一 hash；键序必须真的不同（展开同名键不会改顺序）
+    const reordered = Object.fromEntries(Object.entries(DETAIL).reverse())
+    expect(Object.keys(reordered)).not.toEqual(Object.keys(DETAIL))
+    expect(canonicalJson(reordered)).toBe(canonicalJson(DETAIL))
     expect(computeSnapshotHash(1000001, 'default', [{ id: 9, data: reordered }]))
       .toBe(computeSnapshotHash(1000001, 'default', [{ id: 9, data: DETAIL }]))
     const fixed = Date.UTC(2026, 11, 16, 2, 3, 4, 5)
@@ -978,9 +989,11 @@ describe('kb delete', () => {
     out = ''; __resetBuckets()
     // 12 先读成功；9 的网络失败用自定义 fetch 注入
     const detail9Calls = { n: 0 }
+    const trace: Array<{ path: string; kid: unknown }> = []
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(input)).pathname
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      trace.push({ path, kid: body.knowledgeId })
       if (path === WRITE_PATHS.detail && body.knowledgeId === 12) {
         return Promise.resolve(new Response(JSON.stringify({ code: 200, data: D12 }),
           { status: 200, headers: { 'content-type': 'application/json' } }))
@@ -992,9 +1005,17 @@ describe('kb delete', () => {
       return Promise.resolve(new Response(JSON.stringify({ code: 200, data: [] }),
         { status: 200, headers: { 'content-type': 'application/json' } }))
     }))
-    expect(await kbCommand([...deleteBase, '--knowledge-id', '12', '--knowledge-id', '9', '--confirm-delete', '2'])).toBe(3)
+    // 走 --yes + 未变夹具的合法 hash：若读失败后仍发删除请求，下面的 trace 断言会失败
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '12', '--knowledge-id', '9',
+      '--confirm-delete', '2', '--confirm-snapshot', HASH_2IDS, '--yes'])).toBe(3)
     // 只读调用遇网络错误自动重试 2 次（spec §4.3 计数口径）：1 次逻辑读 = 3 次出站请求
     expect(detail9Calls.n).toBe(3)
+    expect(trace).toEqual([
+      { path: WRITE_PATHS.detail, kid: 12 },
+      { path: WRITE_PATHS.detail, kid: 9 },
+      { path: WRITE_PATHS.detail, kid: 9 },
+      { path: WRITE_PATHS.detail, kid: 9 },
+    ])
     expect(String(errorOf().message)).toContain('id=9')
     expect(errorOf().kind).toBe('network')
   })
