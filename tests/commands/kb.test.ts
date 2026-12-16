@@ -924,6 +924,9 @@ describe('kb delete', () => {
     expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail, WRITE_PATHS.detail, WRITE_PATHS.delete])
     const content = JSON.parse(readFileSync(String(meta().snapshot_file), 'utf8')) as Record<string, unknown>
     expect(content.profile).toBe('staging')
+    // 图例必须披露：同一标签下切换环境凭证不在 hash 绑定内（spec §4.6）
+    const notes = meta().field_notes as Record<string, string>
+    expect(String(notes.snapshot_hash)).toContain('环境凭证')
   })
 
   it('响应形状矩阵：[] 全成功；false/null/缺 data/字符串数组/请求外 id → unknown + warning，绝不报全部成功', async () => {

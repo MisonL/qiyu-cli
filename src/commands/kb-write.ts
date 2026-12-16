@@ -498,7 +498,8 @@ export function kbDeleteFieldNotes(): Record<string, string> {
       + '（--profile 或 QIYU_PROFILE 或 default）与每个 id 的规范 JSON 内容。--yes 重跑必须原样回传为 --confirm-snapshot，'
       + '内容变了会重新确认。覆盖边界：只覆盖 getDetail 可见字段（含 updateTime），连 updateTime 都不变的不可见变更'
       + '（例如只改有效期窗口）检测不到，指纹只比对发送前重新读取的内容，N 次读取之间及读取后到删除请求之间的并发修改'
-      + '没有服务端版本条件可检测（API 无版本字段）',
+      + '没有服务端版本条件可检测（API 无版本字段）。同一 profileLabel 下切换环境凭证（QIYU_APP_KEY/QIYU_APP_SECRET）'
+      + '不在绑定内，hash 只承诺同一标签/机器人/内容范围内的复用边界',
     result: '按响应形状判定重组的删除结果。仅当载荷是整数数组、无重复、数量不超过请求数且元素全部在请求 id 集合内才给 status:ok，'
       + '其余形状一律 status:unknown 并附 warning —— 绝不把未知结果报告成全部成功',
     'result.status': 'ok = 响应形状可判定（failed 是失败 id 列表，空数组 = 全部成功）。'
