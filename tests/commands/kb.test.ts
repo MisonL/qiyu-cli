@@ -825,6 +825,8 @@ describe('kb delete', () => {
     expect(existsSync(join(home, 'snapshots')), '确认阶段不落盘').toBe(false)
     expect(String(e.hint)).toContain('snapshot_hash')
     expect(String(e.hint)).toContain('并发修改')
+    // 指纹不绑定环境凭证 → hint 必须禁止确认与重跑之间切换凭证（spec §4.6）
+    expect(String(e.hint)).toContain('不要切换 QIYU_APP_KEY/QIYU_APP_SECRET')
 
     // 无 --yes 时给了 --confirm-snapshot 也不校验（仍按 preview 处理）
     out = ''; __resetBuckets()

@@ -999,6 +999,8 @@ const DELETE_CONFIRM_HINT =
   + '（例如只改有效期窗口），指纹检测不到。'
   + '⚠️ 指纹只比对发送前重新读取的内容：N 次读取之间以及读取后到删除请求之间的并发修改'
   + '（API 没有版本条件可检测）无法拦截，需租户侧串行维护。'
+  + '⚠️ 指纹不绑定环境凭证：确认与 --yes 重跑之间不要切换 QIYU_APP_KEY/QIYU_APP_SECRET'
+  + '（同一 profileLabel 下换凭证仍可能匹配同一 hash，把删除发到另一租户的同一 robotId）。'
 
 export async function kbDelete(argv: string[], usageText: string): Promise<number> {
   const flags = [...GLOBAL_FLAGS, ...DELETE_FLAGS]
