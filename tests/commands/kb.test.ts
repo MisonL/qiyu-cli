@@ -926,9 +926,10 @@ describe('kb delete', () => {
     expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail, WRITE_PATHS.detail, WRITE_PATHS.delete])
     const content = JSON.parse(readFileSync(String(meta().snapshot_file), 'utf8')) as Record<string, unknown>
     expect(content.profile).toBe('staging')
-    // 图例必须披露：同一标签下切换环境凭证不在 hash 绑定内（spec §4.6）
+    // 图例必须披露：同一标签下切换环境凭证不在 hash 绑定内，并明确禁止确认与重跑之间切换（spec §4.6）
     const notes = meta().field_notes as Record<string, string>
     expect(String(notes.snapshot_hash)).toContain('同一 profileLabel 下切换环境凭证（QIYU_APP_KEY/QIYU_APP_SECRET）不在绑定内')
+    expect(String(notes.snapshot_hash)).toContain('确认与 --yes 重跑之间不要切换这两个凭证')
   })
 
   it('同标签下切换环境凭证不改变 snapshot_hash（绑定只有 robotId/profileLabel/内容）', async () => {
