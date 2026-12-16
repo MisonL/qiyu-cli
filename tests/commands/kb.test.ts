@@ -926,7 +926,16 @@ describe('kb delete', () => {
     expect(content.profile).toBe('staging')
     // 图例必须披露：同一标签下切换环境凭证不在 hash 绑定内（spec §4.6）
     const notes = meta().field_notes as Record<string, string>
-    expect(String(notes.snapshot_hash)).toContain('环境凭证')
+    expect(String(notes.snapshot_hash)).toContain('同一 profileLabel 下切换环境凭证（QIYU_APP_KEY/QIYU_APP_SECRET）不在绑定内')
+  })
+
+  it('同标签下切换环境凭证不改变 snapshot_hash（绑定只有 robotId/profileLabel/内容）', async () => {
+    const expected = computeSnapshotHash(1000001, 'default', [{ id: 9, data: DETAIL }])
+    vi.stubEnv('QIYU_APP_KEY', 'k-other'); vi.stubEnv('QIYU_APP_SECRET', 's-other')
+    const spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] }))
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1'])).toBe(4)
+    expect(errorOf().snapshot_hash).toBe(expected)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
   })
 
   it('响应形状矩阵：[] 全成功；false/null/缺 data/字符串数组/请求外 id → unknown + warning，绝不报全部成功', async () => {
