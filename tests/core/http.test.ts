@@ -742,6 +742,16 @@ describe('call', () => {
     // 仍然是可重试的 network —— 由 Agent 决定要不要重新确认，而不是 CLI 替它决定
     expect(err).toMatchObject({ kind: 'network', retryable: true })
     expect(err.hint).toMatch(/不会.*重试|重新调用|确认/)
+    // ⚠️ 机器可读的「可能已执行」标记（2026-12-17 审计 P1）：只靠 hint 的话，
+    // 照 `retryable: true` 分支的 Agent 看不见真相 —— 同一信封里两个字段指向相反动作。
+    expect(err.mayHaveApplied, '危险接口的网络故障必须标 mayHaveApplied').toBe(true)
+  })
+
+  it('读接口的网络错误不带 may_have_applied（重试是安全的，别把读也吓住）', async () => {
+    fetchMock.mockImplementation(() => Promise.reject(new Error('ECONNRESET')))
+    const err = await call(byId('ticket.search'), {}, { credentials: CREDS }).catch((e) => e)
+    expect(err.kind).toBe('network')
+    expect(err.mayHaveApplied).toBeUndefined()
   })
 
   it('读接口的网络故障照常重试 —— 收窄只针对 dangerous', async () => {

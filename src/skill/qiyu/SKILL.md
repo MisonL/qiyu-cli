@@ -43,17 +43,23 @@ qiyu sync status
 本 skill 是随 CLI 分发的正文，装到本机后可能与包内那份不一致。以下三件事都靠 CLI 回答，
 不要凭记忆判断。
 
-- **`meta.warnings` 里的 skill 提示**：任何一条成功输出都可能带一句「skill 未安装」或
-  「skill 已过期」。它只提示、不改退出码、不改 `data`，也**没有自动改过任何文件**。
+- **`meta.warnings` 里的 skill 提示**：任何一条成功输出都可能带一句，按它的开头认四种实况：
+  「skill 未安装」（→ 下方裸 `qiyu skill install`）、
+  「无法确认已安装 skill 的版本（安装清单缺失或损坏）」（→ 裸 `qiyu skill install` 先补清单）、
+  「已安装的 skill 内容与包内当前版本不一致（版本 <v>）」（版本相同、正文漂移 → `--force`）、
+  「已安装的 skill 与当前 CLI 版本不一致（安装于 <旧>，当前 <新>）」（→ `--force`）。
+  它只提示、不改退出码、不改 `data`，也**没有自动改过任何文件**。
   含义是本机装的正文与这份 CLI 不配套；更新方式是 `qiyu skill install --force`——它会写到本机
   的 skill 实体目录与各 Agent 的 skills 目录。**只在人类允许写 home 时执行**，不要自作主张
   改动用户目录；不允许时把这条提示原样转述给人类。
   提示里同时给出裸 `qiyu skill install` 与 `--force` 时（清单缺失/损坏），按这个次序做：
-  **先跑裸 `qiyu skill install`**；返回 `status: "skipped"` 且 `meta.warnings` 说「内容与包内不同」
-  就说明正文被手工改过——此时**先问人类**，得到允许再用 `--force` 覆盖（那会丢掉手工改动）。
+  **先跑裸 `qiyu skill install`**；返回 `status: "skipped"` 且 `meta.warnings` 说「实体目录内容
+  与包内不同（可能被手工修改）」就说明正文被手工改过——此时**先问人类**，得到允许再用 `--force`
+  覆盖（那会丢掉手工改动）。
   提示里只有 `--force` 时（版本不一致 / 正文漂移）：**正文可能被手工改过**，`--force`
   会丢掉那些改动——先问人类是否允许覆盖，得到允许再执行。
-  若 install 的 `meta.warnings` 说清单路径被非普通文件占用，**先清理那个占用**（那是人该做的事）：
+  若 install 的 `meta.warnings` 说「…已被非普通文件占用（符号链接/目录等），不覆盖、保留用户
+  内容」，**先清理那个占用**（那是人该做的事）：
   两个动词都写不进清单；正文被改过时 `--force` 还会只覆盖正文、留下「状态 updated 但提示仍在」的
   半截结果，正文与包内一致时连 `--force` 也零写入（status 报 `skipped`）。
 - **`qiyu --version`**：输出包版本（`data.version`）与 `data.skill_contract_version`
@@ -93,7 +99,7 @@ qiyu sync status
 | 只有人名/组名，要拿 id 去查或指派 | 本地同步库（名称解析，零外呼） | `qiyu resolve --name <名字>` |
 | 工单检索/详情/操作日志/保存视图（列表、筛选器、计数，实时） | 实时 API（ticket 读命令，只读、无 `--yes`） | `qiyu ticket search`（另有 get/logs/list/filters/count，见 `qiyu ticket search --help`） |
 | 工单的建/回/关/重开/转交/认领/改字段/催单/关注（10 条语义命令） | 实时 API（ticket 写命令，--yes 门禁 + preview） | `qiyu ticket create`（另有 reply/finish/reopen/transfer/apply/modify/reminder/followers/batch-modify，见 `qiyu ticket create --help`） |
-| 会话详情/消息记录/排队人数/咨询分类/评价设置模板（实时） | 实时 API（session 读命令，只读、默认 PII 脱敏） | `qiyu session get <session-id>`（另有 messages/live/queue/categories/template/evaluation，见 `qiyu session get --help`） |
+| 会话详情/消息记录/排队人数/咨询分类/评价设置模板（实时） | 实时 API（session 读命令，只读、默认 PII 脱敏） | `qiyu session get <session-id>`（另有 messages/live/queue/categories/template/evaluation，各自参数见 `qiyu session get --help` / `qiyu session messages --help` 等叶级用法） |
 | 其他写操作（未包成语义命令的接口） | 实时 API（有确认闸门） | `qiyu api call <接口id> --body <JSON>` |
 | 本地库里没有要的表 | 先补同步，或走实时 API | `qiyu db tables` 确认 → `qiyu sync run` 或 `qiyu api call <接口id>` |
 
@@ -112,20 +118,20 @@ qiyu sync status
   响应没有 `total`/`isEnd`）；本地的知识库表是**企业级全量并集**，且「行数 ≠ 知识条数」
   （相似问占多数，见 metrics.md）。两者不要互相推断。
 - `qiyu kb search` / `qiyu kb detail` / `qiyu kb categories` / `qiyu kb answer` / `qiyu kb hot` 与写族五条都要求 `--robot-id`，该编号必须由人类提供（见 setup.md）；语义读的 `qiyu kb common` / `qiyu kb associate` 的 `--robot-id` 可选。
-- **知识库写操作优先用 `qiyu kb add` / `edit` / `edit-nosim` / `channel-answer` / `delete` 五条语义子命令，不要用 `api call` 手拼知识库写接口**。六条纪律：
+- **知识库写操作优先用 `qiyu kb add` / `edit` / `edit-nosim` / `channel-answer` / `delete` 五条语义子命令，不要用 `api call` 手拼知识库写接口**。七条纪律：
   ① 未给 `--yes` 时**不发写请求**，返回退出码 4 + `kind: needs_confirmation`：`error.preview` 是将要发送的完整请求体（五条都有）；`edit` / `edit-nosim` 另带 `error.snapshot`（写前 `getDetail` 原样载荷）与 `error.changes`（只列显式点名字段的旧→新）；`channel-answer` 也带 `error.snapshot`（无 `changes`）；`delete` 带 `error.snapshot` 与 `error.snapshot_hash`（`add` 没有写前读取，无 `snapshot`）；显式给了 `--profile` 时另带 `error.profile`。把 preview、目标与档位复述给人类，得到许可后才加 `--yes`，**绝不自动追加**；
   ② `edit` / `edit-nosim` 是读-改-写：**未点名的、`getDetail` 可读的字段按 `--yes` 那次发送前最新读取的 `getDetail` 回填**（不是预览时的旧值），确认期间别人改过的字段不会被覆盖；⚠️ 有效期窗口（`effectiveTime`/`failureTime`）`getDetail` 读不回，不在回填保证内（见 ⑤）；但 `getDetail` 到写调用之间若他人修改同一条目，本命令会以读到的值覆盖（API 没有版本条件可拦截），并发维护同一知识条目需租户侧串行；必须至少点名一个改动项；`edit-nosim` 的 `--question` 对应写体 `question`、`edit` 对应 `name`；`edit` 的 similars 三态：`--similar` 替换 / `--clear-similars` 清空 / 都不给不发送该字段；`edit-nosim` 与 `channel-answer` 必须显式二选一 `--answers-json` 或 `--clear-answers`（`[]` 会**清空**全部规则答案，不是无操作）；
   ③ `delete` 必须 `--confirm-delete <n>`（等于 `--knowledge-id` 个数，1..10 个且不重复）；`--yes` 的同一调用还必须带 `--confirm-snapshot <hash>`（取上一次 `needs_confirmation` 的 `error.snapshot_hash`）。确认后内容变化会再退出 4 并给出新 hash，**必须重新交给人类确认**；指纹只比对发送前重新读取的内容，N 次读取之间以及读取后到删除请求之间的并发修改检测不到（API 没有版本条件可检测，需租户侧串行维护）；确认与 `--yes` 重跑之间**不要切换 `QIYU_APP_KEY`/`QIYU_APP_SECRET`、不要改配置 defaultProfile、不要在环境凭证与文件凭证之间切换来源**——指纹不绑定环境凭证，同一 profileLabel 下换凭证仍可能匹配同一 hash，把删除发到另一租户的同一 robotId；成功输出的 `meta.result.status` 为 `ok` 才可断言删除结果，`unknown` 表示响应形状不可判定、**不得当作全部成功**，用 `qiyu kb search` / `qiyu kb detail` 复核；
-  ④ 写前快照：`edit` / `edit-nosim` / `channel-answer` / `delete` 在发写请求前把 `getDetail` 原样载荷落盘到 `~/.qiyu/snapshots/`（可用环境变量 `QIYU_SNAPSHOT_DIR` 改目录；POSIX 上目录须 0700，权限过宽即拒写，**Windows 上权限位不生效、文件权限由父目录 ACL 决定**），**落盘失败即拒发**；成功输出的 `meta.snapshot` 已净化（控制字符显示为 `·`），`meta.snapshot_file` 指向的快照文件是**原值**（含客户内容，转述前当心）；
+  ④ 写前快照：`edit` / `edit-nosim` / `channel-answer` / `delete` 在发写请求前把 `getDetail` 原样载荷落盘到 `~/.qiyu/snapshots/`（可用环境变量 `QIYU_SNAPSHOT_DIR` 改目录；POSIX 上目录须 0700，权限过宽即拒写，**Windows 上权限位不生效、文件权限由父目录 ACL 决定**），**落盘失败即拒发**；本 CLI 对快照**只增不删**（每次实际发送写一份、同名内容重复确认时追加 `-2`/`-3` 后缀、绝不覆盖），空间需要清理时由人类删除旧文件（删快照不影响 CLI 功能）；成功输出的 `meta.snapshot` 已净化（控制字符显示为 `·`），`meta.snapshot_file` 指向的快照文件是**原值**（含客户内容，转述前当心）；
   ⑤ 时间字段只收绝对形态（`YYYY-MM-DD` 或完整 ISO 8601；拒绝 `7d` / `yesterday` 这类相对写法），`--effective-time` 与 `--failure-time` 必须成对且后者更晚；`getDetail` 不返回原有效期窗口，**两个都不给时服务端对原窗口怎么处理没有文档依据**（可能变成永久有效），需要保留窗口时先向人类说明，由人类给出原窗口的两个值并按同一对显式传入——`qiyu kb detail` 也只读 `getDetail`，**读不回窗口，不能用它复核**；
-  ⑥ 写端点响应信封从未实测：`ok:true` 只代表 HTTP 200 且宽松解包成功，写完**必须**用 `qiyu kb search` / `qiyu kb detail` 复核，并保持与写调用相同的凭证上下文——kb 读命令**不接受 `--profile`**：写时用了 `--profile <档>` 的，复核前显式设 `QIYU_PROFILE=<同一档>` 且不要同时设 `QIYU_APP_KEY`/`QIYU_APP_SECRET`；写时用环境凭证的保持这两个变量不变；**不要丢掉档位按默认档复核**（会查到另一租户、把成功写入误判为失败）；新增/修改/删除限频 1 次/秒（规则答案两条 10 次/秒），被限流按 `retry_after` 退避，不要连打。
+  ⑥ 写端点响应信封从未实测：`ok:true` 只代表 HTTP 200 且宽松解包成功，写完**必须**用 `qiyu kb search` / `qiyu kb detail` 复核，并保持与写调用相同的凭证上下文——kb 读命令**不接受 `--profile`**：写时用了 `--profile <档>` 的，复核前显式设 `QIYU_PROFILE=<同一档>` 且不要同时设 `QIYU_APP_KEY`/`QIYU_APP_SECRET`；写时用环境凭证的保持这两个变量不变；**不要丢掉档位按默认档复核**（会查到另一租户、把成功写入误判为失败）；新增/修改/删除限频 1 次/秒（规则答案两条 10 次/秒），被限流按 `retry_after` 退避，不要连打。⑦ **写请求已发出后失败**是一个独立的状态（`kind: network` + `error.may_have_applied: true`）：请求**可能已被服务端执行**，重发会再执行一次——`kb add` 会生成重复条目、`edit` 族会覆盖、`delete` 重跑会先因 getDetail 读空而整单拒发。此时**先只读确认**（`qiyu kb search --keyword <原问题>` / `qiyu kb detail`），确认没生效再决定是否重发，且重发仍须走完整人工确认（`--yes` 门禁）；不要把 `retryable: true` 当作可以重试的许可——两个字段看的是不同的问题（见 `errors.md`）。同理，`add` 重跑前查重是本命令唯一的去重手段（CLI 不做内容唯一性检查）。
 - **知识库机器人语义读优先用 `qiyu kb answer` / `common` / `associate` / `hot` 四条只读命令（无 `--yes`），不要用 `api call` 手拼**。口径：
   `qiyu kb answer` 是完全匹配——多一个字都不命中，机器人会怎么答这个问题只由它支撑，空结果仍是退出码 0（`meta.not_found: true` + `meta.warning`），不代表没有相似知识；
-  `qiyu kb common`（咨询引导常用问题）与 `qiyu kb associate`（按访客输入关联问题）是引导/推荐，不是答复承诺；
-  `qiyu kb hot` 返回分类热门排行，默认近 6 天窗口（**文档口径、未实测**；`--category-name` 1..5 级、`--limit` 默认 10 上限 1000），空数组仍是退出码 0（`meta.not_found: true` + `meta.warning`），只说明**该窗口没有使用记录**，不等于该分类没有知识；
+  `qiyu kb common`（咨询引导常用问题）与 `qiyu kb associate`（按访客输入关联问题）是引导/推荐，不是答复承诺；空载荷/空报文仍是退出码 0（`meta.not_found: true` + `meta.warning`），表示没有配置或没有关联到问题——不等于问题没有标准答案；
+  `qiyu kb hot` 返回分类热门排行，默认近 6 天窗口（**文档口径、未实测**；`--category-name` 可重复 ≤5 级 —— 文档语义是「分类名完全匹配、最多五级分类」，按分类路径逐级给（根→叶），顺序与能否只给叶名未实测；`--limit` 默认 10 上限 1000），空数组仍是退出码 0（`meta.not_found: true` + `meta.warning`），只说明**该窗口没有使用记录**，不等于该分类没有知识；
   四条命令不打开本地库（`--db`/`--backend` 被叶级拒绝）；`common` / `associate` 未实测限流，不要连续高频打；字段释义见各自 `--help` 输出的 `meta.field_notes`。
 - **工单查询优先用 `qiyu ticket search` 等读族六条（search/get/logs/list/filters/count，实时只读、无 `--yes`），不要用 `api call` 手拼 ticket 读接口**。search 的创建/操作两条时间轴、op 轴的成对与跨度纪律由命令校验（手拼 body 会把 `opEnd:0`、倒序对发出去并拿到合法的全量响应）；分页与限流口径见 `qiyu ticket search --help`。
-- **工单写操作优先用 `qiyu ticket create` 等 10 条语义子命令，不要用 `api call` 手拼 ticket 写接口**。四条纪律：
+- **工单写操作优先用 `qiyu ticket create` 等 10 条语义子命令，不要用 `api call` 手拼 ticket 写接口**。五条纪律：
   ① 未给 `--yes` 时命令**不发请求**，返回退出码 4 + `error.preview`（将要发送的完整请求体；
   显式给了 `--profile` 时另带 `error.profile` = 本次选中的凭证档位；**未出现时**档位由
   `QIYU_PROFILE`/默认档或环境凭证决定——确认前先核对当前环境）——
@@ -139,11 +145,16 @@ qiyu sync status
   （离职/调组）——需要最新时先 `qiyu sync run`；重名返回 `kind: ambiguous` + 候选、**拒绝发送**，
   把候选交给人类选定后改用数字 id。确认后重跑会**重新解析**名字（快照可能已变）——
   **必须**先把名字换成 `preview` 里的数字 id 再重跑，否则请求可能发往与人类确认时不同的目标；
+  ⚠️ 解析出的 id 来自**本地库归属不可确认**的快照（它可能属于另一租户的同步库）：把 preview 与
+  目标复述给人类时**一并说明这一点**，人类确认的目标是「当前凭证租户里的那个 id」；
   ④ **复核沿用写命令的凭证上下文**：写命令用了 `--profile <档>` 的，复核命令带同一个
   `--profile <档>`；没显式给档时，`QIYU_PROFILE` 与默认档在写与复核两个进程里必须一致；
   用环境凭证（`QIYU_APP_KEY`/`QIYU_APP_SECRET`）的，复核时保持环境变量不变。读族
   search/get/logs 的 `--profile` **仅凭证选档**（不读写本地库），与写命令的选档语义对齐——
   换了档等于换了租户，会查不到刚写的工单或查到别人的。
+  ⑤ **写请求已发出后失败**（`kind: network` + `error.may_have_applied: true`）：请求可能已被
+  服务端执行，重发会再执行一次——先按 `error.endpoint` 用只读命令确认状态（`ticket get`/`logs`），
+  确认没生效再决定是否重发，且重发仍须走完整人工确认；不要把 `retryable: true` 当重试许可。
 - **会话实时查询优先用会话读族命令（`qiyu session get` 等 7 条，只读、无 `--yes`），不要用
   `api call` 手拼 `export.session.one` 等接口**。默认 PII 脱敏：电话/姓名/邮箱/地址与自由文本类字段按值级
   规则打码，`meta.masked_columns` 列出实际被改写的路径——**打码值不是真实数据**，不要把

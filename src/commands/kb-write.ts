@@ -175,8 +175,15 @@ function parseTimePair(parsed: ParsedValueFlags): { effectiveTime: number; failu
   return { effectiveTime, failureTime }
 }
 
-/** `--answers-json` / `--clear-answers` 二选一（spec §5.6，纯参数阶段：解析+计数+控制字符扫描）。 */
-function parseAnswersFlags(parsed: ParsedValueFlags): unknown[] | undefined {
+/**
+ * `--answers-json` / `--clear-answers` 二选一（spec §5.6，纯参数阶段：解析+计数+控制字符扫描）。
+ *
+ * `limitSource` 点名 20 项上限的出处：channel-answer 直接对应 `editChannelAnswer`
+ * （官方字段表写「文档限每次最多 20 条规则答案」）；edit-nosim 走 `editKnowledgeNoSimilars`
+ * —— 该接口的 attrs **没有**这条文档限，20 是本 CLI 为两命令共用同一实现点而选的
+ * 保守上限，报错必须按各自出处说，不能都冒充「文档给出的限制」。
+ */
+function parseAnswersFlags(parsed: ParsedValueFlags, limitSource: 'doc' | 'cli'): unknown[] | undefined {
   const raw = parsed.values.get('--answers-json')
   const clear = parsed.bools.has('--clear-answers')
   if (raw !== undefined && clear) {
@@ -194,7 +201,8 @@ function parseAnswersFlags(parsed: ParsedValueFlags): unknown[] | undefined {
     throw new ValueFlagError('--answers-json 必须是 JSON 数组（条目原样透传，本 CLI 不改写或逐字段校验）')
   }
   if (value.length > MAX_CHANNEL_ANSWERS) {
-    throw new ValueFlagError(`--answers-json 最多 ${MAX_CHANNEL_ANSWERS} 项（收到 ${value.length} 项，文档给出的限制）`)
+    throw new ValueFlagError(`--answers-json 最多 ${MAX_CHANNEL_ANSWERS} 项（收到 ${value.length} 项，`
+      + (limitSource === 'doc' ? '文档给出的限制）' : '本 CLI 的保守上限，该接口无此项文档限）'))
   }
   // 控制字符扫描在纯参数阶段（先于 getDetail 读取）：键+值，含控制字符的键也要零 HTTP 拒掉。
   assertNoControlChars({ channelAnswers: value }, SUBJECT)
@@ -268,6 +276,9 @@ function failTagged(
       ...(extra.changes !== undefined ? { changes: extra.changes } : {}),
       ...(extra.snapshotHash !== undefined ? { snapshotHash: extra.snapshotHash } : {}),
       ...(extra.snapshotFile !== undefined ? { snapshotFile: extra.snapshotFile } : {}),
+      // 「可能已执行」只由 core 的四条危险出口设置（QiyuError.mayHaveApplied）；
+      // 写族的错误出口必须如实透传 —— 写族正是它唯一有意义的场景。
+      ...(err.mayHaveApplied === true ? { mayHaveApplied: true as const } : {}),
     })
   }
   return usageFail(
@@ -381,7 +392,7 @@ function writeSnapshotOrFail(opts: {
   } catch (e) {
     return {
       exit: fail({
-        code: 'snapshot_write_failed', kind: 'unknown', retryable: false,
+        code: 'snapshot_write_failed', kind: 'snapshot_write_failed', retryable: false,
         message: `写前快照落盘失败，已拒绝发送（未发出任何写请求）：${e instanceof Error ? e.message : String(e)}`,
         hint: '按 message 点名的成因处理 QIYU_SNAPSHOT_DIR（或 ~/.qiyu/snapshots）：目录权限须为 0700 且可写、'
           + '不是普通文件、磁盘有空间、同名文件未冲突；处理后重试',
@@ -807,7 +818,7 @@ export async function kbEditNosim(argv: string[], usageText: string): Promise<nu
     requireFlags(parsed.values, ['--robot-id', '--knowledge-id'])
     robotId = parsePositiveInt(parsed.values.get('--robot-id')!, '--robot-id')
     knowledgeId = parsePositiveInt(parsed.values.get('--knowledge-id')!, '--knowledge-id')
-    const parsedAnswers = parseAnswersFlags(parsed)
+    const parsedAnswers = parseAnswersFlags(parsed, 'cli')
     if (parsedAnswers === undefined) {
       throw new ValueFlagError(
         '--answers-json 与 --clear-answers 必须给一个：规则答案必须显式声明'
@@ -949,7 +960,7 @@ export async function kbChannelAnswer(argv: string[], usageText: string): Promis
     requireFlags(parsed.values, ['--robot-id', '--knowledge-id'])
     robotId = parsePositiveInt(parsed.values.get('--robot-id')!, '--robot-id')
     knowledgeId = parsePositiveInt(parsed.values.get('--knowledge-id')!, '--knowledge-id')
-    const parsedAnswers = parseAnswersFlags(parsed)
+    const parsedAnswers = parseAnswersFlags(parsed, 'doc')
     if (parsedAnswers === undefined) {
       throw new ValueFlagError(
         '--answers-json 与 --clear-answers 必须给一个（本命令只改渠道规则答案：'
@@ -1101,8 +1112,10 @@ export async function kbDelete(argv: string[], usageText: string): Promise<numbe
       return fail({
         code: 'not_found', kind: 'param', retryable: false,
         message: `delete 的第 ${i + 1}/${ids.length} 个目标 id=${id} 读不到详情（getDetail 返回空）`
-          + '—— 最常见成因是相似问 id（服务端只接受标准问 id）或不存在。整单拒发，未发出任何写请求',
-        hint: 'knowledgeId 必须是存在的标准问 id。用 qiyu kb search 核对后重试',
+          + '—— 常见成因：① 相似问 id（服务端只接受标准问 id）或 id 不存在；'
+          + '② 上一次 delete 可能已经生效（重复确认或换了一个删过的 id）。整单拒发，未发出任何写请求',
+        hint: 'knowledgeId 必须是存在的标准问 id。用 qiyu kb search 核对该 id 是否还在，'
+          + '再从列表里去掉已删除的 id 后重试；改动后的目标集要重新走确认（--confirm-delete 与 snapshot 一并更新）',
       })
     }
     if (d.payload === null || typeof d.payload !== 'object' || Array.isArray(d.payload)) {
@@ -1118,6 +1131,15 @@ export async function kbDelete(argv: string[], usageText: string): Promise<numbe
   const profileLabel = rc.profileLabel
   const snapshotHash = computeSnapshotHash(robotId, profileLabel, entries)
   const body: Record<string, unknown> = { robotId, knowledgeIds: ids }
+  // 防御性对称（2026-12-17 审计 D5）：本命令的 body 只有数字，当前无可注入的字符串 ——
+  // 但防线的价值在**将来**（若 ids 换成含字符串的载体、或有人复用这段组装），
+  // 与其他写命令一样在确认闸门前扫一遍，避免「别的命令扫了、这条漏了」的分叉。
+  try {
+    assertNoControlChars(body, SUBJECT)
+  } catch (e) {
+    if (e instanceof ValueFlagError) return usageFail(sanitizeControlChars(e.message))
+    throw e
+  }
 
   try {
     assertConfirmed(spec, yes)

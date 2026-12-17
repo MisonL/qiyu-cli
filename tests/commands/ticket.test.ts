@@ -96,6 +96,26 @@ describe('ticket —— 门禁与 preview', () => {
     expect(e.target).toBe('ticket.reply')
     expect(e.preview).toMatchObject({ ticketId: 42, staffId: 1001, comment: '已处理', attachments: [] })
     expect(String(e.hint)).toContain('人类')
+    // 名字解析的完整结果随 preview 一起给（2026-12-17 审计 P2）：裸数字看不出「是谁、数据多旧」。
+    // 纯数字 id 走零开库快路径 —— id 是用户自己给的，没有快照来源，披露句不得谎称。
+    expect((e.resolved as Record<string, Record<string, unknown>>).staff).toMatchObject({
+      input: '1001', id: '1001', matched_by: ['id'],
+    })
+    expect(String(e.hint)).not.toContain('本地同步快照')
+  })
+
+  it('名字参数经快照解析 → confirm 信封带归属披露（读族同款披露句，不复制第二份）', async () => {
+    await seed()
+    const spy = stubFetch()
+    // 张三 与 3002 撞名会走歧义报错（另一条用例），这里用唯一昵称走正常解析。
+    expect(await ticketCommand(['reply', '--ticket-id', '42', '--staff', '小三', '--comment', 'c', ...DB()])).toBe(4)
+    expect(spy).not.toHaveBeenCalled()
+    const e = errorOf()
+    expect((e.resolved as Record<string, Record<string, unknown>>).staff).toMatchObject({
+      input: '小三', matched_by: expect.arrayContaining(['nickname']),
+    })
+    expect(String(e.hint)).toContain('本地同步快照')
+    expect(String(e.hint)).toContain('不承诺与本次请求同租户')
   })
 
   it('preview 与真实发送体逐键相等（不同阶段跑同一参数）', async () => {

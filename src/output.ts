@@ -72,6 +72,23 @@ export interface ErrorInput {
   snapshotHash?: string
   /** 写前落盘的快照文件路径（spec §4.4）。出口净化同文本字段。 */
   snapshotFile?: string
+  /**
+   * 请求**可能已被服务端执行**（见 `QiyuError.mayHaveApplied`）：危险接口的四条网络类
+   * 出口（fetch 抛错 / 响应体读取失败 / 网关 HTML 5xx / Spring JSON 网络错误）为 true。
+   * 渲染为 `may_have_applied: true`，只有 true 才出现键。
+   *
+   * ⚠️ 它与 `retryable: true` **并存**是刻意的：`retryable` 说的是「这个错误本身可重试」，
+   * `may_have_applied` 说的是「重试会再执行一次」。Agent 必须同时看两个字段——
+   * 只看 `retryable` 就重发，是 2026-12-17 审计里最贵的那条路径（`kb add` 会产生重复条目）。
+   */
+  mayHaveApplied?: true
+  /**
+   * 名字解析的完整结果（`input` / `id` / `matched_by` / `synchronized_at`），写族确认门禁专用。
+   * 与成功路径 `meta.resolved` 同形状（图例见 `ticketFieldNotes` 的 `resolved.*`）。
+   * ⚠️ 人类批准的那一刻需要它：preview 里只有裸数字 id，看不出「这个 id 是谁、数据多旧」。
+   * 含库内数据（人名等外部字节），出口走 `sanitizeDeep`。
+   */
+  resolved?: unknown
 }
 
 /** 真正写进 stdout 的形态：下划线命名。这是 Agent 契约的一部分，不可随意改名。 */
@@ -105,6 +122,10 @@ export interface ErrorPayload {
   snapshot_hash?: string
   /** 写前快照文件路径（见 `ErrorInput.snapshotFile`）。 */
   snapshot_file?: string
+  /** 请求可能已被服务端执行（见 `ErrorInput.mayHaveApplied`）；只有 true 才出现键。 */
+  may_have_applied?: true
+  /** 名字解析的完整结果（见 `ErrorInput.resolved`）。写族确认门禁专用。 */
+  resolved?: unknown
 }
 
 /**
@@ -682,6 +703,8 @@ export function fail(error: ErrorInput): number {
   if (error.changes !== undefined) e.changes = sanitizeDeep(error.changes)
   if (error.snapshotHash !== undefined) e.snapshot_hash = sanitizeMessage(error.snapshotHash)
   if (error.snapshotFile !== undefined) e.snapshot_file = sanitizeMessage(error.snapshotFile)
+  if (error.mayHaveApplied) e.may_have_applied = true
+  if (error.resolved !== undefined) e.resolved = sanitizeDeep(error.resolved)
   if (error.retryAfter) e.retry_after = error.retryAfter
   if (error.retryStrategy) e.retry_strategy = error.retryStrategy
   if (error.fallback) e.fallback = error.fallback

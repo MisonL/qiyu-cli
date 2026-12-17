@@ -177,22 +177,23 @@ function wireCategories(task: SyncTask, robotIds: number[], clock: () => number)
  * 从配置文件读 `profiles.<name>.robots` 的 robotId 列表（G1 兜底来源）。
  *
  * ⚠️ 只取**键**（robotId），显示名是给人看的、注入面用不着。
- * ⚠️ 任何读取失败一律返回 `[]`：本函数是**兜底**，不是主路径 —— 上面
+ * ⚠️ 畸形配置（无 kind）返回 `[]`：本函数是**兜底**，不是主路径 —— 上面
  * `resolveStoreConfig` 已经对同一份文件做过权限裁决与结构校验（含凭证且过宽
- * 会在此前抛出），这里再抛一次只会把同一个问题报两遍，而且会掩盖真正的失败原因。
+ * 会在此前抛出），这里再报一遍只会把同一个问题说两遍。
+ * ⚠️ 但 `fileProfile` 报告的 **fatal（`config_insecure`）不得吞**：那是两次读取之间的
+ * TOCTOU 窗口 —— `resolveStoreConfig` 裁决之后、本函数读取之前文件被 chmod 放宽。
+ * 把它折进 `[]` 会让 robotId 注入面在危险状态下静默失效（同步悄悄改用空 robot 集合）；
+ * 向上抛（带 kind）由外层 `thrownToExit` 按 `config_insecure` 出 1，与首次裁决同一口径。
  */
 function robotsFromConfig(configPath: string, profileFlag: string | undefined): number[] {
-  try {
-    // 空串口径与 resolveStoreConfig 同源（core/config.ts 的 nonEmptyValue 是唯一实现）：
-    // `--profile`/`QIYU_PROFILE` 的显式空取值不得变成一个名叫空串的档。
-    // flag 与 env 各走各的槽位（与 credentials-source 同形），优先级由 resolveProfileName 定。
-    const r = fileProfile(configPath, process.env.QIYU_PROFILE, profileFlag)
-    return Object.keys(r.profile?.robots ?? {})
-      .map((k) => Number(k))
-      .filter((n) => Number.isInteger(n) && n > 0)
-  } catch {
-    return []
-  }
+  // 空串口径与 resolveStoreConfig 同源（core/config.ts 的 nonEmptyValue 是唯一实现）：
+  // `--profile`/`QIYU_PROFILE` 的显式空取值不得变成一个名叫空串的档。
+  // flag 与 env 各走各的槽位（与 credentials-source 同形），优先级由 resolveProfileName 定。
+  const r = fileProfile(configPath, process.env.QIYU_PROFILE, profileFlag)
+  if (r.fatal !== undefined) throw r.fatal
+  return Object.keys(r.profile?.robots ?? {})
+    .map((k) => Number(k))
+    .filter((n) => Number.isInteger(n) && n > 0)
 }
 
 /** 任务条目 → 输出形态（spec §七字段名）。

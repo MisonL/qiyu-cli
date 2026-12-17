@@ -36,8 +36,11 @@ import type { ParsedValueFlags } from './value-flags.js'
 import { mapThrownToExit } from './api.js'
 import { resolveCredentialsUsingFile, currentCredentialEnv, profileFlagProblem } from './credentials-source.js'
 // 读族（2026-12-10）：`ticket-read.ts` 不 import 本文件，无环。
-// 这里只取它的三样东西：specs（组级声明合并）、usage（组级帮助合并）、命令入口（单点分派）。
-import { TICKET_READ_SPECS, TICKET_READ_USAGE, ticketReadCommand } from './ticket-read.js'
+// 这里只取它的四样东西：specs（组级声明合并）、usage（组级帮助合并）、命令入口（单点分派）、
+// 归属披露句（2026-12-17 审计 P2：写族的 needs_confirmation 此前只披露档位、不披露
+// 「名字参数解析出的 id 来自本地快照、快照归属不可确认」——那三样导出就是为这件事造的，
+// 读族在用、写族没用，是同一契约在两个族里的口径差）。
+import { TICKET_READ_SPECS, TICKET_READ_USAGE, ticketReadCommand, ATTRIBUTION_LEGEND } from './ticket-read.js'
 import { type Ctx, nameCtx, resolveRef } from './name-resolve-ctx.js'
 import { assertNoControlChars } from './write-guard.js'
 
@@ -562,6 +565,14 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
         // 同一数字 id 的写命令在不同档位下 preview 与 target 完全相同、只有凭证不同——
         // 显式给了 --profile 时把它一并披露，人类确认的才是「哪个租户的哪个操作」。
         const profileInput = parsed.values.get('--profile')
+        // 名字参数经本地快照解析时，人类批准的目标是「快照解析出的 id」。快照归属
+        // 不可确认（库与凭证可能不同租户），这一事实必须出现在人类批准的那一刻——
+        // 与读族共用同一句披露（ATTRIBUTION_LEGEND，不复制第二份）。
+        // 判据用 `ctx.pathSource !== undefined`（与读族同源）：纯数字 id 走零开库快路径，
+        // id 是用户自己给的、没有快照来源，不披露（把数字 id 说成「快照解析的」是说谎）。
+        const resolutionNote = ctx.pathSource !== undefined
+          ? '⚠️ preview 里的部分数字 id 由**本地同步快照**解析而来。' + ATTRIBUTION_LEGEND
+          : undefined
         return fail({
           code: 'confirm_required', kind: 'needs_confirmation', retryable: false,
           message: e instanceof Error ? e.message : String(e),
@@ -570,11 +581,16 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
             + '复述给人类，得到许可后才可重试。'
             + '⚠️ error.profile 只在显式给了 --profile 时出现；未出现时档位由 QIYU_PROFILE/'
             + '默认档或环境凭证决定 —— 确认前先核对当前环境，避免把一处环境的操作发到另一租户。'
+            + (resolutionNote !== undefined ? `${resolutionNote}\n` : '')
             + '⚠️ 确认后重跑同一命令时，名字参数会**重新解析**（本地库可能已同步变化，'
             + '解析出的 id 未必与 preview 相同）—— 必须先把名字换成 preview 里的数字 id '
             + '再重跑，确保发出的目标就是人类确认的那个。',
           confirmRequired: true, target: err.target ?? s.endpoint,
           preview: built.body,
+          // 名字解析的完整结果（input/matched_by/synchronized_at）随 preview 一起给：
+          // 人类要判断「这个 id 是谁、数据多旧」，只有裸数字不够。与成功路径的
+          // meta.resolved 同一形状（ticketFieldNotes 的 resolved.* 图例同源）。
+          ...(built.resolved !== undefined ? { resolved: built.resolved } : {}),
           ...(profileInput !== undefined ? { profile: profileInput } : {}),
         })
       }

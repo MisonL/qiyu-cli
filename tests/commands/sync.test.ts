@@ -957,6 +957,43 @@ describe('sync run —— 生产接线（fetchZip / 任务排序 / robotId 注�
       vi.unstubAllGlobals()
     }
   })
+
+  it('robots 兜底读取撞上 config_insecure（TOCTOU：裁决后文件被放宽）→ 退出 1 拒绝注入，不静默空集', async () => {
+    // ⚠️ 故障注入点：`robotsFromConfig` 是**第二次**读配置（第一次是 resolveStoreConfig
+    // 的裁决，已在文件 0600 下放行）。把 `fileProfile` 的返回值注入成 fatal —— 等价于
+    // 「裁决之后文件被 chmod 放宽、loadConfigChecked 抛出 config_insecure」。旧实现
+    // `catch { return [] }` 会把 fatal 折成空 robot 集合（注入面静默失效、退出 0）；
+    // 修复后必须抛出、由 thrownToExit 按 config_insecure 出 1（与首次裁决同一口径）。
+    const cfgDir = join(dir, '.config', 'qiyu')
+    mkdirSync(cfgDir, { recursive: true, mode: 0o700 })
+    const cfgPath = join(cfgDir, 'config.json')
+    writeFileSync(cfgPath, JSON.stringify({
+      profiles: { default: {
+        credentials: { appKey: 'k-test', appSecret: 's-test' },
+        store: { path: dbPath() },
+        robots: { '1000009': '甲' },
+      } },
+    }))
+    chmodSync(cfgPath, 0o600)
+    const configModule = await import('../../src/core/config.js')
+    const fatal = Object.assign(new Error('配置文件 ... 含凭证但权限过宽，已拒绝读取'), {
+      code: 'config_insecure', kind: 'config_insecure', retryable: false,
+      hint: '这是配置文件的权限问题，重试无用 —— 请执行：chmod 600 ...',
+    })
+    vi.spyOn(configModule, 'fileProfile').mockImplementation(() => ({
+      profileName: 'default', fatal,
+    }))
+    vi.stubGlobal('fetch', vi.fn(() => okA([])))
+    try {
+      await fresh().then((s) => s.close())
+      const code = await syncCommand(['run', 'knowledge.categories', '--db', dbPath(), '--quiet'])
+      expect(code).toBe(1)
+      const e = JSON.parse(out).error
+      expect(e.kind).toBe('config_insecure')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })
 
 // —— D-T14：sync status / verify / install / uninstall ——

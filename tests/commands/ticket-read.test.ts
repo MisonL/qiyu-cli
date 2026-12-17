@@ -1170,11 +1170,14 @@ describe('名字披露：三个触发条件与正控（设计稿 §3）', () => 
     expect('source' in r).toBe(false)
   })
 
-  it('触发①：环境凭证在效（档配了显式 store.path）→ 披露在场', async () => {
-    vi.stubEnv('QIYU_PROFILE', 'alpha')
+  it('触发①：环境凭证在效（档配了显式 store.path，经 defaultProfile 选中）→ 披露在场', async () => {
+    // ⚠️ 不能用 `QIYU_PROFILE` + 环境凭证这一组合去构造「凭证来自环境、库来自文件档」——
+    // 2026-12-17 起该组合在凭证合流层就被拒绝（退出码 2：环境凭证恒覆盖文件档凭证，
+    // 而档名仍决定库路径，两者可能指向不同租户）。同一事实现在经配置 `defaultProfile`
+    // 可达：档名来自文件、凭证仍是环境那对，归属披露的触发条件（env 凭证在效）不变。
     const db = join(home, 'alpha.duckdb')
     await seedStaffDb(db, DEFAULT_STAFF())
-    writeCfg({ profiles: { alpha: {
+    writeCfg({ defaultProfile: 'alpha', profiles: { alpha: {
       credentials: { appKey: 'alpha-key', appSecret: 'a-s' }, store: { path: db },
     } } })
     // 环境凭证齐备（beforeEach 的 k-test/s-test）→ 凭证来自环境、库来自文件档

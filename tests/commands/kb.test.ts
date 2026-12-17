@@ -233,7 +233,33 @@ describe('kb 通用行为', () => {
     expect(await kbCommand(['search', '--robot-id', '1', 'bare'])).toBe(2)
   })
 
+  it('环境凭证 + QIYU_PROFILE → 退出码 2 零 HTTP（读族此前完全没有这条守卫）', async () => {
+    // 2026-12-17 审计 P1：守卫只挡 --profile，`QIYU_PROFILE` 这一载体没人管 ——
+    // kb 读族根本不接受 --profile，于是「QIYU_PROFILE=staging + 一套 prod 环境凭证」
+    // 会静默按 prod 读、而用户以为在读 staging。判据已收进凭证合流（唯一实现点）。
+    vi.stubEnv('QIYU_PROFILE', 'staging')
+    const spy = stubFetch({ code: 200, data: [] })
+    expect(await kbCommand(['search', '--robot-id', '1000001'])).toBe(2)
+    expect(spy).not.toHaveBeenCalled()
+    const e = errorOf()
+    expect(e.kind).toBe('usage')
+    expect(String(e.message)).toContain('QIYU_PROFILE')
+    expect(String(e.hint)).toContain('QIYU_PROFILE')
+    // 同一条判据在写族上同样生效（它此前只有 --profile 那一半）
+    out = ''; err = ''
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1'])).toBe(2)
+    expect(String(errorOf().message)).toContain('QIYU_PROFILE')
+  })
+
+  it('环境凭证 + QIYU_PROFILE=（空串，即「没填」）→ 照常工作', async () => {
+    vi.stubEnv('QIYU_PROFILE', '')
+    const spy = stubFetch({ code: 200, data: [] })
+    expect(await kbCommand(['search', '--robot-id', '1000001'])).toBe(0)
+    expect(spy).toHaveBeenCalledTimes(1)
+  })
+
   it('限流（14009）→ kind: rate_limit 透传（与 api call 同一错误出口）', async () => {
+
     vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
       JSON.stringify({ code: 14009, message: '单位时间内请求过于频繁' }),
       { status: 200, headers: { 'content-type': 'application/json' } }))))
@@ -589,7 +615,7 @@ describe('kb edit', () => {
     expect(existsSync(String(e.snapshot_file))).toBe(true)
   })
 
-  it('发送后网络错误 → 退出 3，错误信封带 snapshot + snapshot_file', async () => {
+  it('发送后网络错误 → 退出 3，错误信封带 snapshot + snapshot_file + may_have_applied', async () => {
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
       const path = new URL(String(input)).pathname
       if (path === WRITE_PATHS.detail) {
@@ -603,6 +629,19 @@ describe('kb edit', () => {
     expect(e.kind).toBe('network')
     expect(e.snapshot).toEqual(DETAIL)
     expect(existsSync(String(e.snapshot_file))).toBe(true)
+    // 写请求已发出 → 可能已被服务端执行：机器可读标记必须出现（2026-12-17 审计 P1）。
+    // 重试由 Agent 判断，而判断依据不能再只有与 hint 相反的 `retryable: true`。
+    expect(e.may_have_applied, '写族网络错误必须标 may_have_applied').toBe(true)
+  })
+
+  it('读前 getDetail 阶段的网络错误不带 may_have_applied（写请求还没发出）', async () => {
+    // 同一命令，失败发生在写前读取：此时写请求根本没发，重发是安全的 ——
+    // 标记若在这里也出现，就把「读失败」误报成「可能已执行」。
+    vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new Error('fetch failed'))))
+    expect(await kbCommand([...editBase, '--question', 'x', '--yes'])).toBe(3)
+    const e = errorOf()
+    expect(e.kind).toBe('network')
+    expect(e).not.toHaveProperty('may_have_applied')
   })
 })
 
@@ -924,11 +963,22 @@ describe('kb delete', () => {
   })
 
   it('哈希绑定 QIYU_PROFILE 档位标签：profile=staging 的 hash 与 default 不同，落盘 profile 记录 staging', async () => {
+    // ⚠️ 环境凭证必须清空：2026-12-17 起「环境凭证 + QIYU_PROFILE」是**用法冲突**
+    // （退出码 2，两个载体同一种冲突）—— 那条冲突的用例在 credentials-source.test.ts。
+    // 本例要验的是「档位标签按 QIYU_PROFILE 选中的那一档」，故凭证来自该档的文件配置。
+    vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', '')
     vi.stubEnv('QIYU_PROFILE', 'staging')
+    writeCredConfig({
+      profiles: {
+        staging: { credentials: { appKey: 'sk-staging', appSecret: 'ss-staging' } },
+        default: { credentials: { appKey: 'dk-default', appSecret: 'ds-default' } },
+      },
+    })
     const expected = computeSnapshotHash(1000001, 'staging', [{ id: 9, data: DETAIL }])
     const spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] }))
     expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1'])).toBe(4)
     expect(errorOf().snapshot_hash).toBe(expected)
+    expect(String((spy.mock.calls[0] as unknown[])[0])).toContain('appKey=sk-staging')
     out = ''; __resetBuckets()
     expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1',
       '--confirm-snapshot', expected, '--yes'])).toBe(0)
@@ -1244,14 +1294,14 @@ describe('kb common', () => {
     expect(meta().applied).toEqual({ robot_id: null, from_type: null })
   })
 
-  it('robot-id 非法 → 2 零 HTTP；空数组 payload 透传且不误标 not_found', async () => {
+  it('robot-id 非法 → 2 零 HTTP；空数组载荷透传并标 not_found（与 kb 读族同口径）', async () => {
     const spy = stubFetch({ code: 200, data: [] })
     expect(await kbCommand(['common', '--robot-id', 'abc'])).toBe(2)
     expect(spy).not.toHaveBeenCalled()
     out = ''
     expect(await kbCommand(['common'])).toBe(0)
     expect(data()).toEqual([])
-    expect(meta().not_found).toBeUndefined()
+    expect(meta().not_found).toBe(true)
   })
 })
 
@@ -1271,11 +1321,12 @@ describe('kb associate', () => {
     expect(spy2).not.toHaveBeenCalled()
   })
 
-  it('无 data 空报文（D-nf）透传不误标 not_found', async () => {
+  it('无 data 空报文（D-nf）→ not_found + warning（空报文即查无此物，不静默当成功）', async () => {
     stubFetch({ code: 200 })
     expect(await kbCommand(['associate', '--content', '怎么退款'])).toBe(0)
     expect(data()).toBeNull()
-    expect(meta().not_found).toBeUndefined()
+    expect(meta().not_found).toBe(true)
+    expect(String(meta().warning)).toContain('没有关联到任何问题')
   })
 })
 

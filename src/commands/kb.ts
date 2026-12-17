@@ -120,7 +120,8 @@ const KB_USAGE = `用法：qiyu kb <子命令> [参数]
                [--question <文本>] [--answer <文本>] [--category-id <id>] [--validity-switch 0|1]
                [--effective-time <时刻> --failure-time <时刻>] [--profile <档名>] [--yes]
                            读-改-写标准问题（联合提交规则答案，写侧字段名 question）：
-                           规则答案必须显式二选一（--answers-json 原样透传 ≤20 项 / --clear-answers 发送 [] 清空）
+                           规则答案必须显式二选一（--answers-json 原样透传 ≤20 项 —— 本 CLI 的保守
+                           上限，该接口无此项文档限 / --clear-answers 发送 [] 清空）
   qiyu kb channel-answer --robot-id <id> --knowledge-id <id> (--answers-json <JSON数组> | --clear-answers)
                [--profile <档名>] [--yes]
                            只改渠道规则答案（ruleType 固定 1）：--answers-json 原样透传 ≤20 项 /
@@ -135,27 +136,32 @@ const KB_USAGE = `用法：qiyu kb <子命令> [参数]
   qiyu kb answer --robot-id <id> --question <文本>
                            完全匹配标准问题并取答复（机器人会怎么答只由它支撑）
   qiyu kb common [--robot-id <id>] [--from-type <类型>]
-                           咨询引导常用问题（原载荷透传，不误判 not_found）
+                           咨询引导常用问题（原载荷透传；空载荷标 not_found —— 空是合法结果为「无配置」）
   qiyu kb associate --content <文本> [--robot-id <id>]
-                           按访客输入关联问题（咨询引导，不等于答复）
+                           按访客输入关联问题（咨询引导，不等于答复；空报文即 not_found = 没有关联到任何问题）
   qiyu kb hot --robot-id <id> --category-name <分类名>... [--limit <n>]
-                           分类热门问题排行（--category-name 可重复 ≤5 级；--limit 1..1000 默认 10；
+                           分类热门问题排行（--category-name 可重复 ≤5 级：文档口径是「分类名完全匹配、
+                           最多五级分类」—— 按分类路径逐级给出（根→叶），顺序与是否需要逐级给全未实测；
+                           --limit 1..1000 默认 10；
                            默认时间窗近 6 天（文档口径、未实测），空数组 = 该窗口无使用记录，不等于分类无知识）
 
---robot-id     机器人 id（三条命令都必填）。search/categories 实测按它隔离；
-               detail 必填但服务端不校验 —— 用别的机器人的 robotId 查同一个
-               knowledgeId 返回相同内容
+--robot-id     机器人 id（search/detail/categories、五条写命令、answer/hot 必填；common/associate 可选）。
+               search/categories 实测按它隔离；detail 必填但服务端不校验 —— 用别的机器人的
+               robotId 查同一个 knowledgeId 返回相同内容
 --keyword      关键词（服务端子串匹配；省略 = 不限）
 --category-id  只查该分类（id 取自 kb categories 的分类树）
 --page-size    每页条数，默认 10；文档写上限 50，实测服务端接受至 200
 --page         页码，从 1 开始（服务端字段名 curPage）
 
-⚠️ 本命令走实时 API：需要有效凭证，且受该接口限频约束（search/categories 实测 1 次/秒）。
+⚠️ 本命令走实时 API：需要有效凭证，且受接口限频约束（逐接口、差异大，不要外推）：
+    实测 1 次/秒 —— search / categories / answer / hot；
+    文档 10 次/秒（未实测）—— detail（写命令的 getDetail 预读同此）与 edit-nosim / channel-answer；
+    文档 1 次/秒（未实测）—— add / edit / delete；common / associate 未实测。
 ⚠️ search 只返回标准问题（type=1），不返回相似问，也不按启用状态过滤。
 ⚠️ 历史/聚合/跨表分析请走本地通道（query --table / query --sql），本命令不做。
 
 出错时 stdout 是 {"ok":false,"error":{code,kind,retryable,message,hint?}}；按 kind 分支，不要按 code。
-退出码：0 成功 · 1 业务错误 · 2 用法错误 · 3 网络错误
+退出码：0 成功 · 1 业务错误 · 2 用法错误 · 3 网络错误 · 4 需要人工确认（写命令缺 --yes 或快照指纹不符）
 `
 
 /** `search` 的默认分页（服务端文档默认值；本 CLI 总是显式发送，避免「默认到底是多少」的歧义）。 */
@@ -415,6 +421,9 @@ export function kbCommonFieldNotes(): Record<string, string> {
     'applied.robot_id': '本次查询的机器人 id，null 表示未传',
     'applied.from_type': '本次的 fromType 取值，null 表示未传',
     endpoint: '本次调用的接口 id',
+    not_found: '接口返回成功但载荷为空（data 缺失或空数组）。空是合法结果：通常表示该机器人没有常用问题配置，'
+      + '或 robotId/fromType 组合下无数据 —— 不等于接口出错',
+    warning: '与 not_found 配套的人读说明',
   }
 }
 
@@ -428,6 +437,9 @@ export function kbAssociateFieldNotes(): Record<string, string> {
     'applied.content': '本次请求的访客输入文本',
     'applied.robot_id': '本次查询的机器人 id，null 表示未传',
     endpoint: '本次调用的接口 id',
+    not_found: '接口返回成功但载荷为空（本接口 not-found 路径就是无 data 的 {code:200} 空报文）——'
+      + '该访客输入没有关联到任何问题。这是咨询引导的空结果，不等于该问题没有标准答案',
+    warning: '与 not_found 配套的人读说明',
   }
 }
 
@@ -510,6 +522,10 @@ async function kbCommon(argv: string[]): Promise<number> {
     endpoint: spec.id,
     field_notes: kbCommonFieldNotes(),
     applied: { robot_id: robotId ?? null, from_type: fromType ?? null },
+    ...(r.notFound
+      ? { not_found: true, warning: '接口返回成功但载荷为空（data 缺失或空对象）——'
+        + '该机器人没有常用问题配置，或 robotId/fromType 组合下无数据' }
+      : {}),
   }))
 }
 
@@ -542,6 +558,10 @@ async function kbAssociate(argv: string[]): Promise<number> {
     endpoint: spec.id,
     field_notes: kbAssociateFieldNotes(),
     applied: { content, robot_id: robotId ?? null },
+    ...(r.notFound
+      ? { not_found: true, warning: '该访客输入没有关联到任何问题（形状 D-nf：空报文即查无此物）。'
+        + '这是咨询引导的空结果，不等于该问题没有标准答案（答复请用 kb answer）；换一种表述再试也可能有结果' }
+      : {}),
   }))
 }
 

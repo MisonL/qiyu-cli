@@ -380,6 +380,7 @@ describe('失败输出', () => {
       ['query_timeout', 1],
       ['rate_limit', 1],
       ['route_not_found', 1],
+      ['snapshot_write_failed', 1],
       ['store_locked', 1],
       ['store_not_initialized', 1],
       ['sync_not_run', 1],

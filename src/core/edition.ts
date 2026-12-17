@@ -64,8 +64,15 @@
  *     （answer/common/associate/hot），`errors.md` 的 needs_confirmation 补齐 kb 写族
  *     字段与删除指纹流程。**必须递增**：旧 CLI 没有这些入口、旧正文不知道确认信封与
  *     写前快照/内容指纹流程，Agent 会把写命令当成不存在或跳过复核。
+ *   · 13 —— 2026-12-17：`may_have_applied` 语义交付（危险接口网络出口标记「请求可能已执行」）。
+ *     `errors.md` 的 `kind: network` 行与重试总则改为「先看 `may_have_applied`」两问分流，
+ *     `SKILL.md` 的 kb 写族加第 ⑦ 条、ticket 写族加第 ⑤ 条（先只读确认再决定重发）；
+ *     敏感 k 的 guard 冲突（环境凭证 + QIYU_PROFILE 拒绝）、kb 快照只增不删、
+ *     `kb common`/`associate` 的 not_found 口径、新 `kind: snapshot_write_failed` 一并入正文。
+ *     **必须递增**：旧 CLI 不产出 `may_have_applied`，新正文教 Agent 按它分流 ——
+ *     字段不出现会被旧正文式地读成「与请求执行无关」，把危险写的重发当成安全动作。
  */
-export const SKILL_CONTRACT_VERSION = 12
+export const SKILL_CONTRACT_VERSION = 13
 
 /** 包版本占位值；构建期被 copy-assets.mjs 替换为 package.json 的 version。 */
 export const PACKAGE_VERSION = '0.0.0-dev'

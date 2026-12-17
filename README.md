@@ -76,8 +76,10 @@ npm 无法确认可信版本、也就无法 pin 版本，`--allow-scripts` 同�
 有违规退出码 1，CI 可跑；`--compare` 模式下
 两份正文内容不一致、或已安装那份不可用，同样退 1）。
 
-> 兜底提示：若 skill 未安装或已过期，`qiyu` 每次成功输出都会在 `meta.warnings` 里提醒
-> 「未安装 / 已过期」——提示只写进 JSON，不改退出码。提示里给的是**能收敛的动词**：
+> 兜底提示：若 skill 未安装、版本不一致或正文漂移，`qiyu` 每次成功输出都会在
+> `meta.warnings` 里提醒（四种开场：`skill 未安装` / `无法确认已安装 skill 的版本` /
+> `已安装的 skill 内容与包内当前版本不一致` / `已安装的 skill 与当前 CLI 版本不一致`）——
+> 提示只写进 JSON，不改退出码。提示里给的是**能收敛的动词**：
 > 清单缺失/损坏时同时给出 `qiyu skill install`（正文一致时收敛）与 `--force`
 > （正文被手工改过时收敛），因为清单没了就判不出正文是否漂移。
 
@@ -388,9 +390,9 @@ qiyu kb categories --robot-id <id>   知识库分类树（按 robotId 隔离）
 qiyu kb answer --robot-id <id> --question <文本>
                                      完全匹配标准问题并取答复（机器人怎么答这个问题只由它支撑）
 qiyu kb common [--robot-id <id>] [--from-type <类型>]
-                                     咨询引导常用问题（原载荷透传，不误判 not_found）
+                                     咨询引导常用问题（原载荷透传；空载荷标 not_found = 无配置）
 qiyu kb associate --content <文本> [--robot-id <id>]
-                                     按访客输入关联问题（咨询引导，不等于答复）
+                                     按访客输入关联问题（咨询引导，不等于答复；空报文 = not_found）
 qiyu kb hot --robot-id <id> --category-name <分类名>... [--limit <n>]
                                      分类热门问题排行（1..5 级；limit 默认 10 上限 1000；
                                      近 6 天窗口为文档口径；空数组 = 该窗口无使用记录）
@@ -418,10 +420,13 @@ qiyu ticket get --ticket-id <id> [--profile <档>]
 qiyu ticket logs --ticket-id <id> [--profile <档>]
                                      工单操作日志（时间降序、无分页）
 qiyu ticket list --staff <客服> --filter-id <id> [--limit <n>] [--offset <n>]
+                                     [--db <路径>] [--backend <名>] [--profile <档>]
                                      某客服某保存视图下的工单页（默认/上限 50）
 qiyu ticket filters [--staff <客服>] [--status 0|1]
+                                     [--db <路径>] [--backend <名>] [--profile <档>]
                                      筛选器（保存视图）列表；缺省 = 管理员视角
 qiyu ticket count --staff <客服> --filter-id <id>
+                                     [--db <路径>] [--backend <名>] [--profile <档>]
                                      某客服某保存视图下的工单数（data 为 {count:N}）
 qiyu ticket create --title T --content C --unique-id U --staff S (--uid I | --user-mobile M) [...]
                                      建工单（title≤30、content≤3000；uid/userMobile 至少一个）
@@ -541,6 +546,11 @@ qiyu query --custom-field '<问题类型字段名>' --month 2026-10 --timeout 30
 都至少带 `meta`（多为 `field_notes`，`api call` 至少带 `endpoint`），但**读 `meta` 前仍要
 先判存在** —— 键不出现 = 没有这项信息（与下方失败信封的可选键同一纪律），不是 `null`、
 更不是解析失败。
+
+`meta.warnings` 是**全命令共用**的软告警通道（各命令 `field_notes` 不再逐条重复解释它）：
+只在非空时出现，数组，条目是字符串，或 `{kind, message}` 对象（`kind: "skill_drift"` = 本机
+装的 skill 正文与当前 CLI 不配套，含义与动作见上文「兜底提示」）。它**不改变退出码、不影响
+`data`**；未知条目也要如实转述给人类，不要丢弃。
 
 ### 失败
 

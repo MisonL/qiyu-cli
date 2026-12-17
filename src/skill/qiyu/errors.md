@@ -4,6 +4,10 @@
 **按 `kind` 分支，不要按 `code` 分支**——`code` 可能是服务端的数字码，也可能是 CLI 合成的词，
 查不到统一的错误码表；`kind` 才是 CLI 承诺的闭集。
 
+`retryable` 与 `may_have_applied` 是**两个独立的问题**：前者说「这个错误本身可重试吗」，
+后者说「重试会不会把同一个操作再执行一次」。只有 `retryable` 为 true **且**
+`may_have_applied` 不出现时，重试才是安全的动作（见下方「重试总则」）。
+
 退出码：`0` 成功 · `1` 业务错误 · `2` 用法错误 · `3` 网络错误 · `4` 需要人工确认。
 
 ## kind → 动作
@@ -26,13 +30,14 @@
 | `kind: pending` | 异步任务未完成（如会话导出轮询）。这是正常中间态——稍后再次轮询，不要判成失败 |
 | `kind: route_not_found` | 服务端没有这条路由。接口 id 写错，或 CLI 的接口注册表有误；重试无用，报告人类 |
 | `kind: internal` | 看 `retryable`：true 才退避重试；false 时按 message 的两种已知成因查参数（无效参数、翻页越界），重试无用 |
-| `kind: network` | 网络层故障（退出码 3）。检查网络后退避重试 |
+| `kind: network` | 网络层故障（退出码 3）。检查网络后退避重试。⚠️ **先看 `may_have_applied`**：它是 `true` 时这条错误来自**危险接口**（写操作），请求**可能已被服务端执行**——重发会再执行一次（`kb add` 会产生重复条目；`edit` 族会覆盖；`delete` 会先因 getDetail 读空而拒发）。此时**不要重试**：先按 `error.endpoint` 用只读命令确认当前状态（kb 写族用 `qiyu kb search`/`kb detail`，工单写族用 `qiyu ticket get`），确认没生效再决定是否重发，且重发仍须走完整人工确认。`may_have_applied` 不出现 = 本次错误与请求执行无关（读接口的网络错误、或构造阶段失败），按本行正常退避重试 |
 | `kind: unknown` | 未分类错误。按 message 判断，不要盲目重试 |
 | `kind: needs_confirmation` | 危险操作等待确认（退出码 4）。**停下**，向人类复述该操作及其目标；**绝不自动追加 `--yes`**。工单写族（`qiyu ticket create` 等 10 条子命令）在本错误里带 `error.preview`——那是**将要发送**的完整请求体，显式给了 `--profile` 时另带 `error.profile`（本次选中的凭证档位；未出现时档位由 `QIYU_PROFILE`/默认档或环境凭证决定，确认前先核对当前环境）——复述它们并得到人类许可后才可重试；拿到 `ok:true` 后也要用只读接口复核工单状态（写端点信封从未实测）。知识库写族（`qiyu kb add` 等 5 条子命令）同样带 `error.preview`，显式给了 `--profile` 时另带 `error.profile`；`edit` / `edit-nosim` 另带 `error.snapshot` 与 `error.changes`（只列显式点名字段的旧→新），`channel-answer` 也带 `error.snapshot`（无 `changes`），`delete` 带 `error.snapshot` 与 `error.snapshot_hash`（`add` 没有写前读取，无 `snapshot`）——`delete` 的 `--yes` 重跑必须同时带 `--confirm-snapshot <hash>`（取上一轮 `error.snapshot_hash`），内容变化会再退出 4 给出新 hash、需重新确认；知识库成功输出里的 `meta.snapshot` 已净化、`meta.snapshot_file` 的快照文件是原值；`meta.result.status: unknown` 不得当作全部成功。知识库写端点信封同样从未实测，`ok:true` 后也必须用只读命令复核 |
 | `kind: store_locked` | 本地库正被其他进程持有（同步进行中，或另一个只读会话；DuckDB 与 SQLite 的读者都会挡住写者的提交；postgres / mysql 后端上是**同一数据库**已有另一个写者——咨询锁/命名锁立即失败、不排队，读者不受影响）。退避后重试；期间可以先用已有数据做分析 |
 | `kind: store_not_initialized` | 本地库不可用（文件不存在 / 缺表 / 不是本 CLI 的库 / 文件已损坏 / 依赖未安装；postgres / mysql 后端另含连接失败：认证失败、库不存在或无权访问、主机不可达；mysql 另有版本过低 ≥8.0.19）。**按 `hint` 行动**：只有 hint 指向 `qiyu store init` 时才跑它，再跑 `qiyu sync run`；**文件已损坏**时 hint 要求先备份该文件、再用 `--db` 指向新路径重建（对损坏文件原地跑 `store init` 修不好）；其余成因换 `--db`（文件后端换路径、postgres 换连接串）或按 hint 安装依赖，原样重跑 `store init` 无效 |
 | `kind: query_timeout` | 查询超时。缩小时间窗口、减少分组列或降低 `--limit` 后重试 |
 | `kind: sync_not_run` | 还没有成功同步过。这个 kind **只由 `sync install` 的前置探测产出**（`sync status` 不产出它，水位全为 null 时按 `SKILL.md` 的开场协议处理）：先跑一次 `qiyu sync run` 让至少一个任务真正同步成功，再装调度 |
+| `kind: snapshot_write_failed` | 知识库写族的写前快照落盘失败，整单拒发（**未发出任何写请求**，可放心重试同一目标）。成因全在本地文件系统，message 点名是哪一种（目录权限过宽 / 不可写 / 不是目录 / 磁盘满 / 同名候选耗尽）：按 message 修好快照目录（`QIYU_SNAPSHOT_DIR` 或 `~/.qiyu/snapshots`）后原样重跑；不动文件系统时重试必然同样失败 |
 
 ## 退出码 4 的信号
 
@@ -57,5 +62,6 @@
 
 ## 重试总则
 
-只在 `retryable` 为 true、且动作本身安全（只读或幂等）时退避重试；`needs_confirmation`、
-`usage`、`param`、`auth` 类错误重试是浪费，危险操作重试是事故。
+只在 `retryable` 为 true、`may_have_applied` 不出现、且动作本身安全（只读或幂等）时退避重试；
+`needs_confirmation`、`usage`、`param`、`auth` 类错误重试是浪费，危险操作重试是事故。
+`may_have_applied: true` 时「重试」这个词不安全：先只读确认，再走人工确认流程（见 `kind: network` 行）。

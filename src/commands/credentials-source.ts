@@ -56,35 +56,63 @@ export type CredResolution =
 const has = (v: string | undefined): boolean => nonEmptyValue(v) !== undefined
 
 /**
- * `--profile` 的**前置用法校验**（读族 `ticket search/get/logs/list/filters/count` 与
- * 写族 10 条共用，设计稿 §4.2）：返回 undefined = 放行；否则是用法错误（退出码 2）的
- * message/hint。
+ * 档位信号与**环境凭证**的冲突检查（**唯一实现点**，读族 `ticket search/get/logs/list/filters/count`、
+ * 写族 10 条、`name-resolve` 与凭证合流共用）：返回 undefined = 放行；否则是用法错误
+ * （退出码 2）的 message/hint。
  *
- * 两条拒绝（都在网络与读文件**之前**）：
+ * **两个载体，同一种冲突**（环境凭证恒覆盖文件凭证 → 档位选的凭证不生效）：
+ *   ① `--profile <档>`（命令行，显式）—— 旧有行为。
+ *   ② `QIYU_PROFILE=<档>`（环境态）—— 2026-12-17 审计补上。此前只挡 ①：
+ *      `QIYU_PROFILE` 走的是**同一个**冲突（凭证来自环境变量，那一档的凭证不生效），
+ *      而且它**还继续生效于**别处 —— 本地库路径（`resolveStoreConfig` 用
+ *      `env.QIYU_PROFILE`）与写族的档位标签（`auditProfileLabel` 的纯参数回落）。
+ *      于是「库按 A 档、凭证按环境变量」的组合静默成立，两个信号可能指向不同租户。
+ *      与其让每个载体各写一遍守卫，不如在这里一次判完（同一判据只许一个实现点）。
+ *
+ * 三条拒绝（都在网络与读文件**之前**）：
  *   ① `--profile ''`（含纯空白）—— `resolveCredentialsUsingFile` 把空串当「未设置」，
  *      会**静默回落** QIYU_PROFILE/defaultProfile；纯空白则会被当作档名去查（查不到
  *      后报「缺凭证」），归因不到真正的成因。判据是 `trim() === ''`，与 store 侧
  *      `resolveStoreConfig` 的守卫（`flags.profile.trim() === ''`）**同一口径** ——
  *      同一取值不许两处给出两种解读。
  *   ② 环境凭证（QIYU_APP_KEY/QIYU_APP_SECRET 任一非空）+ `--profile` ——
- *      环境凭证**恒覆盖**文件凭证（`resolveCredentialsUsingFile` 的合流次序），
- *      于是 `--profile beta` 会静默失效、实际用的仍是环境变量那套凭证。
  *      两个信号可能指向不同租户，本命令拒绝猜测，要求二选一。
+ *   ③ 环境凭证 + `QIYU_PROFILE` —— 同 ②，且 QIYU_PROFILE 还残留着对库路径/标签的作用。
  *      注意判据是**任一非空**而不是「齐备」：只设了 appKey 的环境同样是
- *      「环境凭证上下文」，此时再给 --profile，凭证来源将是一半环境一半文件 ——
+ *      「环境凭证上下文」，此时再给档位信号，凭证来源将是一半环境一半文件 ——
  *      比任何一种单一来源都更难解释。
  *
- * ⚠️ 已知边界（2026-12-10 评审）：本函数只读环境变量；真正的两次配置文件读取发生在
+ * ⚠️ 已知边界（2026-12-10 评审）：本函数只读环境变量；真正的配置文件读取发生在
  * 调用链更下游 —— `openGuardedSession`（库解析，`resolveStoreConfig`）与
- * `resolveCredentialsUsingFile`（凭证解析，`fileCredentials`）各读一次 config.json。
+ * `resolveCredentialsWithLabel`（凭证解析，`fileCredentials`）各读一次 config.json。
  * 两次读之间外部进程改写该文件时，库与凭证可能来自不同修订（毫秒级窗口）。本命令
  * 不承诺单文件快照一致性 —— 需要绝对一致的场景请在无并发写入时运行。
  */
 export function profileFlagProblem(
   profile: string | undefined,
   env: CredEnv = currentCredentialEnv(),
+  envProfile: string | undefined = process.env.QIYU_PROFILE,
 ): { message: string; hint?: string } | undefined {
-  if (profile === undefined) return undefined
+  const envNames = [
+    ...(has(env.appKey) ? ['QIYU_APP_KEY'] : []),
+    ...(has(env.appSecret) ? ['QIYU_APP_SECRET'] : []),
+  ]
+  if (profile === undefined) {
+    // ③ 环境态载体：QIYU_PROFILE 与环境凭证并存。空串按「未设置」处理
+    // （与 resolveProfileName 的空串口径同源 —— `export QIYU_PROFILE=` 就是「没填」）。
+    const ambient = nonEmptyValue(envProfile)
+    if (envNames.length === 0 || ambient === undefined) return undefined
+    return {
+      message: `环境凭证（${envNames.join('、')}）与 QIYU_PROFILE 不能同时使用：`
+        + '环境凭证恒覆盖配置文件凭证，QIYU_PROFILE 选中的那一档的凭证不会生效 —— '
+        + '而 QIYU_PROFILE 仍决定本地库路径与写族的档位标签，可能与凭证指向不同租户，本命令拒绝猜测',
+      hint: `二选一：${unsetHint(envNames)} 改用配置档位（QIYU_PROFILE 指向的那一档），`
+        + `或 ${unsetHint(['QIYU_PROFILE'])} 改用环境凭证（此时档位标签按默认口径）`
+        + (envNames.length < 2
+          ? ' —— 只设了一个环境变量会与环境/文件凭证混合来源，先把两个都设齐'
+          : ''),
+    }
+  }
   if (profile.trim() === '') {
     return {
       message: '--profile 不能为空：空串会被当作「未设置」并静默回落 QIYU_PROFILE/默认档位，'
@@ -92,10 +120,6 @@ export function profileFlagProblem(
       hint: '写 `--profile <档名>` 指定配置里的档位，或去掉该 flag 按默认规则选档',
     }
   }
-  const envNames = [
-    ...(has(env.appKey) ? ['QIYU_APP_KEY'] : []),
-    ...(has(env.appSecret) ? ['QIYU_APP_SECRET'] : []),
-  ]
   if (envNames.length > 0) {
     // ⚠️ 只设了一个环境变量时**不能**建议「去掉 --profile 使用环境凭证」：合流是
     // env 优先、缺项由文件补 —— 那会拼出一半环境一半文件的来源，比任何一种单一来源
@@ -129,6 +153,8 @@ export function resolveCredentialsWithLabel(
   // ⚠️ 纯空白（A12，2026-11-06）：`' '` 是 truthy，此前被当成「已配置」，
   // 于是既不读文件、也不报缺凭证，直到服务端 14001 才暴露。它也不是「未设置」——
   // 用户确实给了值，只是给错了：**拒绝并点名变量**，而不是悄悄回落到配置文件。
+  // ⚠️ 判据顺序：**空白检查在冲突检查之前** —— 空白值不是有效凭证，拿它去谈
+  // 「档位信号冲突」会把矛头指向 QIYU_PROFILE，而真正给坏值的是那个空白变量。
   const blank = [
     ...(isWhitespaceOnly(env.appKey) ? ['QIYU_APP_KEY'] : []),
     ...(isWhitespaceOnly(env.appSecret) ? ['QIYU_APP_SECRET'] : []),
@@ -143,6 +169,26 @@ export function resolveCredentialsWithLabel(
       },
     }
   }
+  // ⚠️ 档位信号（`--profile` / `QIYU_PROFILE`）与环境凭证的冲突：**唯一实现点**在
+  // `profileFlagProblem`（两个载体同一种冲突，见那里的注释）。判据放在合流**内部**，
+  // 于是所有用凭证的调用点都受约束 —— 此前只有显式传 `--profile` 的调用点自己判，
+  // `QIYU_PROFILE` 这一载体没人管（库路径与档位标签却仍然按它走 → 静默分叉）。
+  // 冲突是**用法错误**（退出码 2），不是「缺凭证」（退出码 1）：Agent 该改的是环境/
+  // 命令行，不是去配凭证。
+  const effectiveEnvProfile = opts.envProfile !== undefined
+    ? opts.envProfile
+    : nonEmptyValue(process.env.QIYU_PROFILE)
+  const conflict = profileFlagProblem(opts.profile, env, effectiveEnvProfile)
+  if (conflict !== undefined) {
+    return {
+      ok: false,
+      error: {
+        code: 'usage', kind: 'usage', retryable: false,
+        message: conflict.message,
+        ...(conflict.hint !== undefined ? { hint: conflict.hint } : {}),
+      },
+    }
+  }
   let fromFile: Partial<Credentials> | undefined
   let configWarn: string | undefined
   let profileLabel: string | undefined
@@ -152,9 +198,7 @@ export function resolveCredentialsWithLabel(
     // → staging 的凭证写 prod 的库）。`opts.profile` 缺省 `undefined` 时**凭证**行为与旧版逐字一致
     // （返回形状多了一个 `profileLabel`，见函数文档）。
     // `envProfile` 可注入只为测试不碰真实 `QIYU_PROFILE`（生产调用点一律走缺省）。
-    const envProfile = opts.envProfile !== undefined
-      ? opts.envProfile
-      : nonEmptyValue(process.env.QIYU_PROFILE)
+    const envProfile = effectiveEnvProfile
     const r = fileCredentials(opts.configPath, envProfile, opts.profile)
     if (r.fatal !== undefined) {
       // 权限拒绝带 kind（config_insecure）：如实透出 —— 退出码 1、hint 点名 chmod。

@@ -550,10 +550,11 @@ export function ticketSearchFieldNotes(): Record<string, string> {
     'resolved_range.end': '创建轴窗口终点（+08:00 ISO）。手动翻页原样传回 --until',
     'resolved_range.op_start': 'op 轴窗口起点（+08:00 ISO）。手动翻页原样传回 --op-since',
     'resolved_range.op_end': 'op 轴窗口终点（+08:00 ISO）。手动翻页原样传回 --op-until',
-    warnings: '本次的软告警（字符串数组，多条可并存、互不覆盖）。可能出现：① op 轴起点贴近 '
+    warnings: '本次的软告警（字符串数组，多条可并存、互不覆盖）。本命令自有两种：① op 轴起点贴近 '
       + '31d 钳制下界（边界数据可能被服务端静默截断）。② 短读（返回 0 行但 offset < total '
       + '—— 单次调用能观测到的唯一失败形态，不保证服务端真的还有数据，反过来 total 不变'
-      + '也可能漏项或重复）',
+      + '也可能漏项或重复）。此外全命令共用的系统级提示（如 skill 安装态）也经这个通道出现，'
+      + '本清单不是穷举',
   }
 }
 

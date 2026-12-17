@@ -85,14 +85,67 @@ describe('环境变量 > 配置文件', () => {
       .toEqual({ ok: true, creds: { appKey: 'pk', appSecret: 'ps' } })
   })
 
-  it('--profile 为空串不改变 env/default 选档（与 resolveProfileName 的空串口径同源）', () => {
+  it('--profile 为空串：合流层也拒（与命令层同一条判据、同一句文案）', () => {
+    // 旧行为：合流层把 '' 当「未设置」静默回落。命令层（profileFlagProblem）从来是拒的，
+    // 2026-12-17 起判据收进合流层（唯一实现点），于是直接调合流层也拿得到同一句解释——
+    // 而不是「命令层拒、直调静默回落」两种解读。
     writeCfg({ defaultProfile: 'prod', profiles: {
       prod: { credentials: { appKey: 'pk', appSecret: 'ps' } },
       staging: { credentials: { appKey: 'sk', appSecret: 'ss' } },
     } })
     const opts = { configPath: cfgPath(), envProfile: '' }
-    expect(resolveCredentialsUsingFile({}, { ...opts, profile: '' }))
-      .toEqual({ ok: true, creds: { appKey: 'pk', appSecret: 'ps' } })
+    const r = resolveCredentialsUsingFile({}, { ...opts, profile: '' })
+    expect(r.ok).toBe(false)
+    const e = (r as { error: { kind: string; message: string } }).error
+    expect(e.kind).toBe('usage')
+    expect(e.message).toContain('--profile 不能为空')
+  })
+
+  it('环境凭证 + QIYU_PROFILE：合流层拒（此前只有 --profile 被挡，环境变量这一载体静默分叉）', () => {
+    // 事故形态：QIYU_PROFILE=staging + 一套指向 prod 的环境凭证。
+    // 凭证来自环境变量（那一档的凭证不生效），而 QIYU_PROFILE 仍决定本地库路径与
+    // 写族的档位标签 → 库/标签与凭证可能指向不同租户（2026-12-17 审计 P1）。
+    writeCfg({ defaultProfile: 'prod', profiles: { prod: { credentials: { appKey: 'pk', appSecret: 'ps' } } } })
+    for (const env of [{ appKey: 'ek', appSecret: 'es' }, { appKey: 'ek' }, { appSecret: 'es' }]) {
+      const r = resolveCredentialsUsingFile(env, { configPath: cfgPath(), envProfile: 'staging' })
+      expect(r.ok, `env=${JSON.stringify(Object.keys(env))} 必须被拒`).toBe(false)
+      const e = (r as { error: { kind: string; message: string; hint: string } }).error
+      expect(e.kind).toBe('usage')
+      expect(e.message).toContain('QIYU_PROFILE')
+      // hint 里的清除命令会被 Agent 真的执行 —— 必须点名两个变量名。
+      expect(e.hint).toContain('unset')
+      expect(e.hint).toContain('QIYU_PROFILE')
+    }
+  })
+
+  it('QIYU_PROFILE 为空串 / 未设：与环境凭证共存不冲突（`export QIYU_PROFILE=` 是「没填」）', () => {
+    writeCfg({ defaultProfile: 'prod', profiles: { prod: { credentials: { appKey: 'pk', appSecret: 'ps' } } } })
+    for (const envProfile of ['', undefined]) {
+      expect(resolveCredentialsUsingFile({ appKey: 'ek', appSecret: 'es' }, { configPath: cfgPath(), envProfile }))
+        .toEqual({ ok: true, creds: { appKey: 'ek', appSecret: 'es' } })
+    }
+  })
+
+  it('文件凭证 + QIYU_PROFILE：不冲突（档位就是凭证来源，正是它该工作的形态）', () => {
+    writeCfg({ defaultProfile: 'prod', profiles: {
+      prod: { credentials: { appKey: 'pk', appSecret: 'ps' } },
+      staging: { credentials: { appKey: 'sk', appSecret: 'ss' } },
+    } })
+    expect(resolveCredentialsUsingFile({}, { configPath: cfgPath(), envProfile: 'staging' }))
+      .toEqual({ ok: true, creds: { appKey: 'sk', appSecret: 'ss' } })
+  })
+
+  it('空白环境变量 + QIYU_PROFILE：报空白成因，不把矛头指向 QIYU_PROFILE', () => {
+    // 判据顺序：空白检查先于冲突检查 —— 空白值不是有效凭证，拿它谈「档位冲突」
+    // 会指控一个无辜的变量（与「报错必须点名真正给坏值的来源」同一口径）。
+    writeCfg({ profile: {}, defaultProfile: 'prod', profiles: { prod: { credentials: { appKey: 'pk', appSecret: 'ps' } } } })
+    const r = resolveCredentialsUsingFile({ appKey: '   ' }, { configPath: cfgPath(), envProfile: 'staging' })
+    expect(r.ok).toBe(false)
+    const e = (r as { error: { kind: string; message: string } }).error
+    expect(e.kind).toBe('auth_missing')
+    expect(e.message).toContain('QIYU_APP_KEY')
+    expect(e.message).toContain('空白字符')
+    expect(e.message).not.toContain('QIYU_PROFILE')
   })
 })
 

@@ -63,6 +63,12 @@ export const ERROR_KINDS = [
   // 错误信封必须带 `candidates`（候选清单），由 Agent 原样交给人类选定。
   // 由 `commands/resolve.ts` 产出；此前它是「未来规格」、被反向钉在本清单之外。
   'ambiguous',
+  // 知识库写族（2026-12-17 审计）：写前快照**落盘失败**，整单拒发（未发出任何写请求）。
+  // 退出码 1。成因全在本地文件系统（快照目录权限过宽/不可写、不是目录、磁盘满、
+  // 同名候选耗尽）—— 按 message 点名的那一种修，修好重试即可；`retryable: false`
+  // 是因为不动文件系统时重试必然同样失败。此前落 `unknown`，Agent 按 errors.md 读成
+  // 「未分类错误、不要盲目重试」，看不出「改目录权限后本来就该重试」这一步。
+  'snapshot_write_failed',
 ] as const
 
 // ⚠️ `sandbox_blocked` / `query_error` 是 **code** 不是 kind：查询层的这两类失败
@@ -104,6 +110,20 @@ export interface QiyuError {
    * 实测值里也有 60（ipcc 报表），来源不写清 Agent 无从判断。
    */
   retryAfter?: { seconds: number; source: 'observed' | 'doc' | 'local' | 'header' | 'fallback' }
+  /**
+   * 请求**可能已被服务端执行**（终止型、不可自动重发）。
+   *
+   * 只在危险接口的四条「可能已执行」出口上为 true：fetch 抛错、响应体读取失败、
+   * 网关 HTML 5xx、Spring JSON 网络类错误（合流成 `DANGEROUS_NETWORK_HINT`）。
+   *
+   * ⚠️ 它存在的理由（2026-12-17 审计 P1）：同一条错误上 `retryable` 仍是 true
+   * （该错误**本身**是可恢复的——换个时间重来网络可能好），而 hint 说的是
+   * 「请求可能已被执行，重发会再执行一次」。机器读 `retryable` 的 Agent 会照着重试，
+   * 照 hint 的 Agent 会先去只读确认——**同一信封里两个字段指向相反的动作**。
+   * 于是给它一个独立的布尔：`may_have_applied: true` 时「重试」不是一个安全的词，
+   * 必须先只读确认。`retryable` 的语义不变（仍是「该错误可重试」）。
+   */
+  mayHaveApplied?: boolean
 }
 
 /** 抹掉服务端泄漏的内部实现细节。必须在任何 message 透出前调用。 */

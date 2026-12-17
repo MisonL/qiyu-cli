@@ -378,8 +378,13 @@ export async function call(
       // 读接口没有这个问题（重发最多多读一次），所以只在 `spec.dangerous` 上收窄。
       // 判定放在**抛出之前**：给 Agent 一个可重试的 network 错误，
       // 由它自己决定要不要再确认一次 —— 而不是 CLI 替它做这个决定。
+      // `mayHaveApplied: true`：请求已发出、响应未知 —— 机器可读的「可能已执行」
+      // 标记（2026-12-17 审计 P1：只改 hint 的话，照 `retryable:true` 分支的 Agent
+      // 看不见真相；hint 与 `retryable` 指向相反动作的缺口由这个字段收口）。
       if (spec.dangerous) {
-        throw Object.assign(new Error(err.message), err, { hint: DANGEROUS_NETWORK_HINT })
+        throw Object.assign(new Error(err.message), err, {
+          hint: DANGEROUS_NETWORK_HINT, mayHaveApplied: true as const,
+        })
       }
       if (opts.noRetry || networkAttempts >= 2) throw Object.assign(new Error(err.message), err)
       await sleep(networkBackoffMs(networkAttempts))
@@ -443,8 +448,11 @@ export async function call(
         const err = networkError(e, creds)
         // 与 fetch 抛错那条分支保持同一套语义：危险接口不自动重发，
         // 读接口退避重试（预算与 fetch 失败共用 `networkAttempts`）。
+        // `mayHaveApplied` 与 fetch 抛错分支同口径（请求已发出，只是响应体没读完）。
         if (spec.dangerous) {
-          throw Object.assign(new Error(err.message), err, { hint: DANGEROUS_NETWORK_HINT })
+          throw Object.assign(new Error(err.message), err, {
+            hint: DANGEROUS_NETWORK_HINT, mayHaveApplied: true as const,
+          })
         }
         if (opts.noRetry || networkAttempts >= 2) throw Object.assign(new Error(err.message), err)
         await sleep(networkBackoffMs(networkAttempts))
@@ -507,7 +515,7 @@ export async function call(
       if (transient && spec.dangerous) {
         throw Object.assign(
           new Error(`网关/服务端故障（HTTP ${status}）—— ` + DANGEROUS_NETWORK_HINT),
-          { code: String(status), kind: 'network', retryable: true, hint: DANGEROUS_NETWORK_HINT },
+          { code: String(status), kind: 'network', retryable: true, hint: DANGEROUS_NETWORK_HINT, mayHaveApplied: true as const },
         )
       }
       // ⚠️ 瞬时 5xx 也必须走 core 的重试预算（2026-11-02 修）：此前只有 fetch 抛错与
@@ -577,7 +585,7 @@ export async function call(
       // 凭证回显）把文案和脱敏结果一起冲掉 —— 与下面通用出口同一条坑。
       if (spec.dangerous && err.kind === 'network') {
         throw Object.assign(new Error(), err, {
-          message: redact(err.message, creds), hint: DANGEROUS_NETWORK_HINT,
+          message: redact(err.message, creds), hint: DANGEROUS_NETWORK_HINT, mayHaveApplied: true as const,
         })
       }
       // 冷却秒数由**限频表**决定，不由分派器猜 —— 实测冷却随接口变化

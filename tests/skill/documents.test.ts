@@ -160,6 +160,12 @@ describe('skill 文档', () => {
         file: 'SKILL.md',
         pattern: /知识库写操作优先用 `qiyu kb add`/,
       },
+      {
+        since: 13,
+        name: 'may_have_applied：errors.md 的 network 行与重试总则按它分流，kb/ticket 写族各加一条纪律',
+        file: 'errors.md',
+        pattern: /`may_have_applied: true` 时「重试」这个词不安全/,
+      },
     ]
 
     it('标记条数 == 契约号 - 1（版本 1 为初版，无标记）', () => {
