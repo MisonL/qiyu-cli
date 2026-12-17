@@ -103,7 +103,8 @@ const KB_USAGE = `用法：qiyu kb <子命令> [参数]
   qiyu kb categories --robot-id <id>
                            取某个机器人（robotId）的知识分类树
 
-写命令（不可逆；不给 --yes 时输出 preview 并以退出码 4 结束、不发请求）：
+写命令（不可逆；不给 --yes 时输出 preview 并以退出码 4 结束、不发写请求；
+        edit/edit-nosim/channel-answer/delete 会先发 getDetail 读请求，读失败按其错误退出）：
   qiyu kb add --robot-id <id> --question <文本> --answer <文本> --category-id <id>
               [--similar <文本>...] [--validity-switch 0|1] [--effective-time <时刻>] [--failure-time <时刻>]
               [--profile <档名>] [--yes]
@@ -139,7 +140,7 @@ const KB_USAGE = `用法：qiyu kb <子命令> [参数]
                            按访客输入关联问题（咨询引导，不等于答复）
   qiyu kb hot --robot-id <id> --category-name <分类名>... [--limit <n>]
                            分类热门问题排行（--category-name 可重复 ≤5 级；--limit 1..1000 默认 10；
-                           默认时间窗近 6 天，空数组 = 该窗口无使用记录，不等于分类无知识）
+                           默认时间窗近 6 天（文档口径、未实测），空数组 = 该窗口无使用记录，不等于分类无知识）
 
 --robot-id     机器人 id（三条命令都必填）。search/categories 实测按它隔离；
                detail 必填但服务端不校验 —— 用别的机器人的 robotId 查同一个
@@ -212,7 +213,8 @@ export function kbSearchFieldNotes(): Record<string, string> {
 
 export function kbDetailFieldNotes(): Record<string, string> {
   return {
-    data: '**原样透传**的问题详情对象（含答案、有效期等字段）。本 CLI 不裁剪形状；'
+    data: '**原样透传**的问题详情对象（含答案、有效期开关 validitySwitch 等字段；'
+      + '⚠️ 本接口读不回 effectiveTime/failureTime 有效期窗口，见 kb 写命令的时间警示）。本 CLI 不裁剪形状；'
       + '字段集合以厂商文档 `ai.knowledge.getDetail` 页为准'
       + '（该接口是唯一返回 `validitySwitch` 的接口 —— 写 `editKnowledge` 必须从它取这个值）。'
       + '⚠️ `knowledgeId` 只接受**标准问** id：传相似问 id 会得到成功响应但无 data'
@@ -432,13 +434,13 @@ export function kbAssociateFieldNotes(): Record<string, string> {
 export function kbHotFieldNotes(): Record<string, string> {
   return {
     question: '原样透传的厂商载荷元素字段（该分类下的热门问题文本，历史实测元素只含 question 键）。'
-      + '这是使用排行（默认时间窗近 6 天），不是答复或全量知识',
+      + '这是使用排行（默认时间窗近 6 天，文档口径、未实测），不是答复或全量知识',
     applied: '本次实际发送的参数（回显输入，含默认 limit）',
     'applied.robot_id': '本次查询的机器人 id',
     'applied.category_names': '本次查询的分类名数组（知识库分类树的名字，≤5 级）',
     'applied.limit': '本次请求的条数上限（默认 10，1..1000）',
     endpoint: '本次调用的接口 id',
-    not_found: '接口返回成功但结果为空数组：该分类近 6 天窗口内没有使用记录。'
+    not_found: '接口返回成功但结果为空数组：该分类近 6 天窗口内没有使用记录（窗口长度是文档口径、未实测）。'
       + '⚠️ 空数组是合法成功结果，不等于该分类没有知识',
     warning: '与 not_found 配套的人读说明',
   }
@@ -578,8 +580,8 @@ async function kbHot(argv: string[]): Promise<number> {
     field_notes: kbHotFieldNotes(),
     applied: { robot_id: robotId, category_names: names, limit },
     ...(r.notFound
-      ? { not_found: true, warning: '该分类近 6 天窗口内没有使用记录（接口返回空数组）——'
-        + '空数组是合法成功结果，不等于该分类没有知识；默认时间窗为近 6 天' }
+      ? { not_found: true, warning: '该分类近 6 天窗口内没有使用记录（接口返回空数组，窗口长度是文档口径、未实测）——'
+        + '空数组是合法成功结果，不等于该分类没有知识；默认时间窗为近 6 天（文档口径）' }
       : {}),
   }))
 }

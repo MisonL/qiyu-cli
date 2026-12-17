@@ -17,7 +17,9 @@ import { parseTimePoint } from '../core/time.js'
 import { resolveProfileName } from '../core/config.js'
 import type { QiyuError } from '../core/errors.js'
 import type { Credentials } from '../core/credentials.js'
-import { currentCredentialEnv, profileFlagProblem, resolveCredentialsUsingFile } from './credentials-source.js'
+import {
+  credentialProfileLabel, currentCredentialEnv, profileFlagProblem, resolveCredentialsUsingFile,
+} from './credentials-source.js'
 import { mapThrownToExit } from './api.js'
 import {
   ok, fail, usageFail, sanitizeControlChars, describeArgs, setPretty, EXIT, sanitizeDeepForOutput,
@@ -200,7 +202,12 @@ function parseAnswersFlags(parsed: ParsedValueFlags): unknown[] | undefined {
 }
 
 function profileLabelOf(profileInput: string | undefined): string {
-  return resolveProfileName({ flag: profileInput, envProfile: process.env.QIYU_PROFILE }).name
+  // 凭证从文件选档时，标签必须与真正生效的档位同源（含配置 defaultProfile）——
+  // 只按 flag/env 解析会让标签记成 default、凭证却来自 defaultProfile 指向的档
+  // （2026-12-17 审计：快照 profile 字段与 delete hash 的绑定标签都会错档）。
+  // 环境凭证齐备时不读文件（凭证不来自任何档），按 spec §4.6 的审计标签口径回落。
+  return credentialProfileLabel(currentCredentialEnv(), { profile: profileInput })
+    ?? resolveProfileName({ flag: profileInput, envProfile: process.env.QIYU_PROFILE }).name
 }
 
 /** 凭证档位前置校验 + 凭证解析（spec §4.7）；返回 exit 时调用方直接返回该退出码。 */
@@ -357,7 +364,8 @@ function writeSnapshotOrFail(opts: {
       exit: fail({
         code: 'snapshot_write_failed', kind: 'unknown', retryable: false,
         message: `写前快照落盘失败，已拒绝发送（未发出任何写请求）：${e instanceof Error ? e.message : String(e)}`,
-        hint: '检查 QIYU_SNAPSHOT_DIR（或 ~/.qiyu/snapshots）的目录权限与磁盘空间后重试',
+        hint: '按 message 点名的成因处理 QIYU_SNAPSHOT_DIR（或 ~/.qiyu/snapshots）：目录权限须为 0700 且可写、'
+          + '不是普通文件、磁盘有空间、同名文件未冲突；处理后重试',
         snapshot: opts.snapshotForError,
       }),
     }
@@ -495,11 +503,13 @@ export function kbDeleteFieldNotes(): Record<string, string> {
     snapshot_file: '写前落盘的快照文件路径（JSON：captured_at / endpoint / robot_id / profile / items 原值）——'
       + '在任何写请求发出之前落盘，落盘失败则拒发',
     snapshot_hash: '（仅在 needs_confirmation 错误里）删除内容指纹：64 位小写 sha256 十六进制，绑定 robotId、凭证档位标签'
-      + '（--profile 或 QIYU_PROFILE 或 default）与每个 id 的规范 JSON 内容。--yes 重跑必须原样回传为 --confirm-snapshot，'
+      + '（--profile > QIYU_PROFILE > 配置 defaultProfile > default，与实际选档同源）与每个 id 的规范 JSON 内容。'
+      + '--yes 重跑必须原样回传为 --confirm-snapshot，'
       + '内容变了会重新确认。覆盖边界：只覆盖 getDetail 可见字段（含 updateTime），连 updateTime 都不变的不可见变更'
       + '（例如只改有效期窗口）检测不到，指纹只比对发送前重新读取的内容，N 次读取之间及读取后到删除请求之间的并发修改'
       + '没有服务端版本条件可检测（API 无版本字段）。同一 profileLabel 下切换环境凭证（QIYU_APP_KEY/QIYU_APP_SECRET）'
-      + '不在绑定内——确认与 --yes 重跑之间不要切换这两个凭证，否则同一内容可能匹配同一 hash、删除发往另一租户的同一 robotId',
+      + '不在绑定内——确认与 --yes 重跑之间不要切换这两个凭证、不要改配置 defaultProfile、不要在环境凭证与文件凭证之间切换来源，'
+      + '否则同一内容可能匹配同一 hash、删除发往另一租户的同一 robotId',
     result: '按响应形状判定重组的删除结果。仅当载荷是整数数组、无重复、数量不超过请求数且元素全部在请求 id 集合内才给 status:ok，'
       + '其余形状一律 status:unknown 并附 warning —— 绝不把未知结果报告成全部成功',
     'result.status': 'ok = 响应形状可判定（failed 是失败 id 列表，空数组 = 全部成功）。'
@@ -999,7 +1009,8 @@ const DELETE_CONFIRM_HINT =
   + '（例如只改有效期窗口），指纹检测不到。'
   + '⚠️ 指纹只比对发送前重新读取的内容：N 次读取之间以及读取后到删除请求之间的并发修改'
   + '（API 没有版本条件可检测）无法拦截，需租户侧串行维护。'
-  + '⚠️ 指纹不绑定环境凭证：确认与 --yes 重跑之间不要切换 QIYU_APP_KEY/QIYU_APP_SECRET'
+  + '⚠️ 指纹不绑定环境凭证：确认与 --yes 重跑之间不要切换 QIYU_APP_KEY/QIYU_APP_SECRET、'
+  + '不要改配置 defaultProfile、不要在环境凭证与文件凭证之间切换来源'
   + '（同一 profileLabel 下换凭证仍可能匹配同一 hash，把删除发到另一租户的同一 robotId）。'
 
 export async function kbDelete(argv: string[], usageText: string): Promise<number> {

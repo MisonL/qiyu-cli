@@ -97,7 +97,7 @@
 
 - **消息明细 `messages`**（一行一句话，体量最大；`sessions` 已覆盖分类/时长/评价维度）
 - 呼叫系统与外呼任务的语义化命令（仍可通过逃生通道访问）
-- **知识库写操作命令** —— 本阶段是**只读同步**。5 个写接口已在 registry 中登记，可通过逃生通道加 `--yes` 访问，但不构建一等命令。理由与重新评估的条件见 §5.5
+- **知识库写操作命令** —— 本阶段是**只读同步**。5 个写接口已在 registry 中登记，可通过逃生通道加 `--yes` 访问，但不构建一等命令。理由与重新评估的条件见 §5.5。⚠️ **2026-12-16 已交付**：五条一级语义命令 `qiyu kb add|edit|edit-nosim|channel-answer|delete` 已上线（见 §5.5 交付状态与《2026-12-15-知识库写命令族与语义读-design.md》）
 - 实时事件接入（webhook server）
 - **质检数据**：只存在于推送事件 `receive session QA event notification` 中，没有拉取通道 → 本阶段不可用
 - MCP Server（架构上已预留：`core/` 不依赖 CLI 框架）
@@ -460,14 +460,14 @@ Agent 拿到的是 405/404 或 302+HTML，这正是触发"漫长的自我调试"
 
 ### 5.4 危险接口（需要 `--yes`）
 
-已核实：**12** 个高风险接口，**其中两个的后果比删除更严重**：
+已核实：**首版核实 12 个高风险接口**（⚠️ 2026-12-17 更正：注册表现有 `dangerous:true` 共 74 条，完整清单以 `qiyu api list` 的 `dangerous` 标记为准；下表是首版人工核实的子集），**其中两个的后果比删除更严重**：
 
 | 接口 | 后果 |
 |---|---|
 | `message.send`（文本/图片/语音） | **向真实客户发送消息** |
-| `sms.task.create` | **发送真实短信，产生费用** |
+| `smstask.create` | **发送真实短信，产生费用** |
 | `kefu.delete` / `kefuGroup.delete` | 删除客服／客服组 |
-| `robot.knowledge.delete` | 删除知识库条目 |
+| `ai.knowledge.deleteKnowledges` | 删除知识库条目 |
 | `icoutcall.job.terminate` / `pause` | 终止／暂停外呼任务 |
 | `merchant.changePassword` | 修改商户密码 |
 | `tag.batchUpdate` / `crm.syncCrmInfo` | 批量修改客户数据 |
@@ -541,11 +541,13 @@ Agent 拿到的是 405/404 或 302+HTML，这正是触发"漫长的自我调试"
 4. **限流感知** —— **三个** 1/s 的接口会让批量编辑被限流；CLI 应通过令牌桶把它们串行化，而不是让 Agent 以踩坑的方式撞见 `14500`。（⚠️ 本行此前写"两个"，与 §5.4.1 的表格冲突 —— 那张表逐行列的是 **3 个** 1/s：`addKnowledge` / `editKnowledge` / `deleteKnowledges`；10/s 的两个是 `editChannelAnswer` / `editKnowledgeNoSimilars`。以表格为准，2026-10-04 修正。）
 
 > **交付状态（2026-12-16 回写）**：写侧 5 个接口已按
-> `docs/superpowers/specs/2026-12-15-知识库写命令族与语义读-design.md`（v4，implemented）包成
-> 一级语义命令 `qiyu kb add|edit|edit-nosim|channel-answer|delete`，上述四条建议均已落地：
+> `docs/superpowers/specs/2026-12-15-知识库写命令族与语义读-design.md`（v5，implemented）包成
+> 一级语义命令 `qiyu kb add|edit|edit-nosim|channel-answer|delete`，前三条建议已落地：
 > 读-改-写与以 diff 呈现（`error.changes`）、写前快照落盘（失败即拒发，`meta.snapshot_file`）、
-> `delete` 的数量门禁（`--confirm-delete`）加内容指纹（`--confirm-snapshot`，内容变化重新确认）、
-> 限频感知沿用现有令牌桶；同批交付机器人语义读 4 条（`kb answer|common|associate|hot`）。
+> `delete` 的数量门禁（`--confirm-delete`）加内容指纹（`--confirm-snapshot`，内容变化重新确认）；
+> 第 4 条为**部分落地**：限频感知沿用现有令牌桶，但桶是进程内的、**不等待也不跨进程串行**——
+> 超限立即按 `local_rate_limit` 拒绝并带 `retry_after`（`core/ratelimit.ts`），批量编辑的
+> 串行化仍需调用方按 `retry_after` 退避。同批交付机器人语义读 4 条（`kb answer|common|associate|hot`）。
 > ⚠️ **写端点信封仍未对真实租户实测**（`verified:false`）：成功仅代表 HTTP 200 与宽松解包，
 > 写后必须用 `kb search` / `kb detail` 复核；真写验证按 spec §10 待用户逐步授权。
 

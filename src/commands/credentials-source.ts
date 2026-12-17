@@ -15,7 +15,7 @@
 
 import { resolveCredentials, unsetHint } from '../core/credentials.js'
 import type { Credentials } from '../core/credentials.js'
-import { fileCredentials, isWhitespaceOnly, nonEmptyValue } from '../core/config.js'
+import { fileCredentials, fileProfile, isWhitespaceOnly, nonEmptyValue } from '../core/config.js'
 
 export interface CredEnv { appKey?: string; appSecret?: string }
 
@@ -34,6 +34,26 @@ export interface ErrorEnvelope {
 }
 
 export type CredOutcome = { ok: true; creds: Credentials } | { ok: false; error: ErrorEnvelope }
+
+/**
+ * 凭证**实际选档**的标签（唯一实现）：与 `resolveCredentialsUsingFile` 同一合流次序——
+ * 环境凭证齐备（不读文件）时返回 undefined（调用方自己给标签）；否则返回 `fileProfile`
+ * 解析的档名（含配置 `defaultProfile`）。
+ *
+ * ⚠️ kb 写族把快照文件 `profile` 字段与删除指纹 `snapshot_hash` 的绑定都压在这个标签上：
+ * 标签与真正生效的凭证**必须同源**。谁再手写 `resolveProfileName({flag, env})`
+ * 式的旁路（漏 defaultProfile），标签就会指向 default、凭证却来自 defaultProfile 的档。
+ */
+export function credentialProfileLabel(
+  env: CredEnv = currentCredentialEnv(),
+  opts: { configPath?: string; profile?: string; envProfile?: string } = {},
+): string | undefined {
+  if (has(env.appKey) && has(env.appSecret)) return undefined
+  const envProfile = opts.envProfile !== undefined
+    ? opts.envProfile
+    : nonEmptyValue(process.env.QIYU_PROFILE)
+  return fileProfile(opts.configPath, envProfile, opts.profile).profileName
+}
 
 /** env 里该字段是否有**非空**值（空串视为未设置 —— 判据的唯一实现在 core/config.ts）。 */
 const has = (v: string | undefined): boolean => nonEmptyValue(v) !== undefined

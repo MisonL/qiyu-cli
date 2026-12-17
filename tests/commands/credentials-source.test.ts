@@ -10,7 +10,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { resolveCredentialsUsingFile, profileFlagProblem } from '../../src/commands/credentials-source.js'
+import { resolveCredentialsUsingFile, profileFlagProblem, credentialProfileLabel } from '../../src/commands/credentials-source.js'
 
 let home = ''
 const cfgPath = (): string => join(home, '.config', 'qiyu', 'config.json')
@@ -93,6 +93,31 @@ describe('环境变量 > 配置文件', () => {
     const opts = { configPath: cfgPath(), envProfile: '' }
     expect(resolveCredentialsUsingFile({}, { ...opts, profile: '' }))
       .toEqual({ ok: true, creds: { appKey: 'pk', appSecret: 'ps' } })
+  })
+})
+
+describe('credentialProfileLabel（写族快照/指纹的档位标签必须与凭证选档同源）', () => {
+  it('环境凭证齐备 → undefined（不读文件：凭证不来自任何档，标签由调用方自给）', () => {
+    writeCfg({ defaultProfile: 'prod', profiles: { prod: { credentials: { appKey: 'pk', appSecret: 'ps' } } } })
+    expect(credentialProfileLabel({ appKey: 'ek', appSecret: 'es' }, { configPath: cfgPath() })).toBeUndefined()
+  })
+
+  it('env 缺项 → 返回配置 defaultProfile 指向的档名（此前写族把它记成 default，标签与凭证错档）', () => {
+    writeCfg({ defaultProfile: 'prod', profiles: { prod: { credentials: { appKey: 'pk', appSecret: 'ps' } } } })
+    expect(credentialProfileLabel({}, { configPath: cfgPath(), envProfile: undefined })).toBe('prod')
+  })
+
+  it('优先级 flag > QIYU_PROFILE > defaultProfile > default（与 resolveProfileName 同口径）', () => {
+    writeCfg({ defaultProfile: 'prod', profiles: {
+      prod: { credentials: { appKey: 'pk', appSecret: 'ps' } },
+      beta: { credentials: { appKey: 'bk', appSecret: 'bs' } },
+    } })
+    const opts = { configPath: cfgPath() }
+    expect(credentialProfileLabel({}, { ...opts, profile: 'beta', envProfile: 'env-x' })).toBe('beta')
+    expect(credentialProfileLabel({}, { ...opts, envProfile: 'env-x' })).toBe('env-x')
+    expect(credentialProfileLabel({}, { ...opts, envProfile: '' })).toBe('prod')
+    writeCfg({ profiles: { other: { credentials: { appKey: 'ok', appSecret: 'os' } } } })
+    expect(credentialProfileLabel({}, { ...opts, envProfile: '' })).toBe('default')
   })
 })
 

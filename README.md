@@ -392,7 +392,8 @@ qiyu kb common [--robot-id <id>] [--from-type <类型>]
 qiyu kb associate --content <文本> [--robot-id <id>]
                                      按访客输入关联问题（咨询引导，不等于答复）
 qiyu kb hot --robot-id <id> --category-name <分类名>... [--limit <n>]
-                                     分类热门问题排行（1..5 级；limit 默认 10 上限 1000；空数组 = 近 6 天无使用记录）
+                                     分类热门问题排行（1..5 级；limit 默认 10 上限 1000；
+                                     近 6 天窗口为文档口径；空数组 = 该窗口无使用记录）
 qiyu kb add --robot-id <id> --question <文本> --answer <文本> --category-id <id>
                                      新增标准问题（--similar 可重复 ≤200 条且每条 ≤50 字符，
                                      --answer ≤3500，--validity-switch 默认 1；--yes 门禁 + preview）
@@ -1053,10 +1054,11 @@ body 分级校验：`api call` 的 `--body` 与注册表参数表比对——缺
 只读语义层——`kb search` / `kb detail` / `kb categories`（知识库实时通道，带上 §10.5 的护栏：
 翻页无 `total`/`isEnd`、pageSize 实测上限 200、相似问 id 静默空返回转显式 `not_found`、
 `robotId` 在 getDetail 不校验的图例说明）、机器人语义读 4 条（`kb answer` 完全匹配答复、
-`kb common` / `kb associate` 咨询引导、`kb hot` 分类热门排行近 6 天窗口）与 `resolve`（名字 → id：username 优先、
+`kb common` / `kb associate` 咨询引导、`kb hot` 分类热门排行近 6 天窗口（文档口径、未实测））与 `resolve`（名字 → id：username 优先、
 展示名/组名歧义时返回 `kind: ambiguous` + `candidates`，**绝不静默取第一个**；本地库零外呼）。
 知识库写命令族 5 条（`kb add` / `edit` / `edit-nosim` / `channel-answer` / `delete`，不可逆、
-`--yes` 门禁 + `preview`/`changes`/`snapshot`/`snapshot_hash`；写前快照落盘失败即拒发；
+`--yes` 门禁；`preview` 五条都有，`snapshot` 仅 edit/edit-nosim/channel-answer/delete、
+`changes` 仅 edit/edit-nosim、`snapshot_hash` 仅 delete，见各自命令表；写前快照落盘失败即拒发；
 `delete` 带数量门禁与内容指纹重新确认；写端点信封未实测、写后用只读命令复核）。
 实时命令族——工单读族 6 条（`ticket search` / `get` / `logs` / `list` / `filters` / `count`，
 实时只读、无 `--yes`；`search` 带双时间轴语义校验）与写族 10 条（`create` / `reply` /

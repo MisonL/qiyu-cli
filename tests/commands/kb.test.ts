@@ -788,6 +788,13 @@ describe('kb channel-answer', () => {
 
 const D12 = { ...DETAIL, id: 12, name: '问题12' }
 const HASH_2IDS = '958c20010771b88a0b6f3e9621a7db78d4be1cc584fdcf987f7657a786828889'
+/** 写凭证配置（0600：含凭证的配置过宽会被 config_insecure 拒绝），供档位标签用例用。 */
+function writeCredConfig(obj: unknown): void {
+  const dir = join(home, '.config', 'qiyu')
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  writeFileSync(join(dir, 'config.json'), JSON.stringify(obj))
+  chmodSync(join(dir, 'config.json'), 0o600)
+}
 const deleteBase = ['delete', '--robot-id', '1000001']
 const detailById = (body: Record<string, unknown>): unknown => (
   body.knowledgeId === 12 ? { code: 200, data: D12 } : { code: 200, data: DETAIL }
@@ -827,6 +834,8 @@ describe('kb delete', () => {
     expect(String(e.hint)).toContain('并发修改')
     // 指纹不绑定环境凭证 → hint 必须禁止确认与重跑之间切换凭证（spec §4.6）
     expect(String(e.hint)).toContain('不要切换 QIYU_APP_KEY/QIYU_APP_SECRET')
+    expect(String(e.hint)).toContain('不要改配置 defaultProfile')
+    expect(String(e.hint)).toContain('不要在环境凭证与文件凭证之间切换来源')
 
     // 无 --yes 时给了 --confirm-snapshot 也不校验（仍按 preview 处理）
     out = ''; __resetBuckets()
@@ -930,6 +939,10 @@ describe('kb delete', () => {
     const notes = meta().field_notes as Record<string, string>
     expect(String(notes.snapshot_hash)).toContain('同一 profileLabel 下切换环境凭证（QIYU_APP_KEY/QIYU_APP_SECRET）不在绑定内')
     expect(String(notes.snapshot_hash)).toContain('确认与 --yes 重跑之间不要切换这两个凭证')
+    // 标签与实际选档同源（含 defaultProfile）→ 禁令也必须点名另外两条错档路径（2026-12-17 审计）
+    expect(String(notes.snapshot_hash)).toContain('--profile > QIYU_PROFILE > 配置 defaultProfile > default，与实际选档同源')
+    expect(String(notes.snapshot_hash)).toContain('不要改配置 defaultProfile')
+    expect(String(notes.snapshot_hash)).toContain('不要在环境凭证与文件凭证之间切换来源')
   })
 
   it('同标签下切换环境凭证不改变 snapshot_hash（绑定只有 robotId/profileLabel/内容）', async () => {
@@ -939,6 +952,47 @@ describe('kb delete', () => {
     expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1'])).toBe(4)
     expect(errorOf().snapshot_hash).toBe(expected)
     expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
+  })
+
+  it('配置 defaultProfile=prod（无 flag/env 档）：标签与凭证选档同源——hash 与落盘 profile 都记 prod', async () => {
+    // 此前 profileLabelOf 只按 flag/QIYU_PROFILE 解析 → 标签记 default，凭证却来自 prod 档（错档）。
+    vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', '')
+    writeCredConfig({
+      defaultProfile: 'prod',
+      profiles: { prod: { credentials: { appKey: 'pk-prod', appSecret: 'ps-prod' } } },
+    })
+    const expected = computeSnapshotHash(1000001, 'prod', [{ id: 9, data: DETAIL }])
+    const spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] }))
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1'])).toBe(4)
+    expect(errorOf().snapshot_hash).toBe(expected)
+    expect(String((spy.mock.calls[0] as unknown[])[0])).toContain('appKey=pk-prod')
+    out = ''; __resetBuckets()
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1',
+      '--confirm-snapshot', expected, '--yes'])).toBe(0)
+    const content = JSON.parse(readFileSync(String(meta().snapshot_file), 'utf8')) as Record<string, unknown>
+    expect(content.profile).toBe('prod')
+  })
+
+  it('--profile 具名档成功路径：error.profile 回显、hash 与落盘 profile 绑定具名档、appKey 来自该档', async () => {
+    // 环境凭证清空才能用 --profile（并存会被互斥拒绝）；此前所有用例都只走互斥分支，成功路径零覆盖。
+    vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', '')
+    writeCredConfig({
+      profiles: {
+        beta: { credentials: { appKey: 'bk-beta', appSecret: 'bs-beta' } },
+        other: { credentials: { appKey: 'ok-other', appSecret: 'os-other' } },
+      },
+    })
+    const expected = computeSnapshotHash(1000001, 'beta', [{ id: 9, data: DETAIL }])
+    const spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] }))
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1', '--profile', 'beta'])).toBe(4)
+    expect(errorOf().profile).toBe('beta')
+    expect(errorOf().snapshot_hash).toBe(expected)
+    expect(String((spy.mock.calls[0] as unknown[])[0])).toContain('appKey=bk-beta')
+    out = ''; __resetBuckets()
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1',
+      '--confirm-snapshot', expected, '--yes', '--profile', 'beta'])).toBe(0)
+    const content = JSON.parse(readFileSync(String(meta().snapshot_file), 'utf8')) as Record<string, unknown>
+    expect(content.profile).toBe('beta')
   })
 
   it('响应形状矩阵：[] 全成功；false/null/缺 data/字符串数组/请求外 id → unknown + warning，绝不报全部成功', async () => {
@@ -1018,6 +1072,9 @@ describe('kb delete', () => {
     expect(e.snapshot).toEqual([DETAIL])
     expect(e).not.toHaveProperty('snapshot_file')
     expect(String(e.message)).toContain('落盘失败')
+    // hint 不得把失败一律归因成「权限与磁盘空间」—— 成因在 message 里，hint 要按成因给动作
+    expect(String(e.hint)).toContain('按 message 点名的成因处理')
+    expect(String(e.hint)).toContain('不是普通文件')
   })
 
   it('发送后网络错误 → 退出 3，错误信封带 snapshot 数组 + snapshot_file', async () => {
