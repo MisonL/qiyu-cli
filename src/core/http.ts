@@ -603,7 +603,15 @@ export async function call(
       // 仍走 decorateRateLimit 保留 retry_after，然后立即抛出（限流不进重试预算）。
       if (spec.dangerous && err.kind === 'rate_limit') {
         decorateRateLimit(err, spec, parseRetryAfterSeconds(res.headers.get('retry-after'), now()))
-        throw Object.assign(err, { mayHaveApplied: true as const })
+        // 与上面的危险 network 分支同构：new Error 包一层（classify 产的是普通对象，
+        // failTagged/mapThrownToExit 虽按结构读，其余出口都是 Error 实例 —— 不破例）、
+        // message 放最后并过 redact。⚠️ 提前抛出会绕过通用出口的 redact：
+        // classify 内部的 redactInternal 只清 32 位小写 hex，40 位 checksum 签名的
+        // 清除在外层 redact（credentials.ts）—— 网关在 429 报文里回显签名 URL 时，
+        // 签名配同请求 body/time 可在有效窗内重放（2026-12-18 双路评审同判 P1）。
+        throw Object.assign(new Error(), err, {
+          message: redact(err.message, creds), mayHaveApplied: true as const,
+        })
       }
       // 冷却秒数由**限频表**决定，不由分派器猜 —— 实测冷却随接口变化
       if (err.kind === 'rate_limit') {

@@ -410,6 +410,22 @@ describe('call', () => {
     expect(err).toMatchObject({ kind: 'rate_limit', retryable: true, mayHaveApplied: true })
     expect(err.retryAfter).toMatchObject({ seconds: expect.any(Number) })
 
+    // 双路复审 P1（2026-12-18）：危险 JSON 限流分支提前抛出曾绕过通用出口的 redact ——
+    // classify 内的 redactInternal 只清 32 位小写 hex 与 Java 类名，40 位 checksum 签名
+    // （5 分钟内可重放）与非 hex 凭证值要靠外层 redact 清。两个标记都用 redactInternal
+    // 覆盖不到的形态 —— 否则断言在带病实现下也绿，不构成防线。
+    const checksum = 'd'.repeat(40)
+    const secretVal = 'secret-value-xyz'
+    fetchMock.mockImplementationOnce(() => Promise.resolve(new Response(JSON.stringify(
+      { code: 429, message: `api call too frequent, checksum=${checksum}, secret=${secretVal}` }),
+      { status: 429, headers: { 'content-type': 'application/json' } })))
+    const leak = await call(byId('message.send'), { uid: 1 },
+      { credentials: { appKey: 'k'.repeat(32), appSecret: secretVal }, noRetry: true }).catch((e) => e)
+    expect(leak).toMatchObject({ kind: 'rate_limit', mayHaveApplied: true })
+    expect(leak.message, '40 位 checksum 签名必须被脱敏（配 body/time 可重放）').not.toContain(checksum)
+    expect(leak.message, '凭证值必须被脱敏（外层 redact 才清它）').not.toContain(secretVal)
+    expect(leak.message).toContain('<已隐藏>')
+
     fetchMock.mockImplementationOnce(() => Promise.resolve(new Response(JSON.stringify(
       { code: 429, message: 'api call too frequent' }),
       { status: 429, headers: { 'content-type': 'application/json' } })))
