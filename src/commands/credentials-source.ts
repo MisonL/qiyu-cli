@@ -15,7 +15,7 @@
 
 import { resolveCredentials, unsetHint } from '../core/credentials.js'
 import type { Credentials } from '../core/credentials.js'
-import { fileCredentials, fileProfile, isWhitespaceOnly, nonEmptyValue } from '../core/config.js'
+import { fileCredentials, isWhitespaceOnly, nonEmptyValue } from '../core/config.js'
 
 export interface CredEnv { appKey?: string; appSecret?: string }
 
@@ -36,24 +36,21 @@ export interface ErrorEnvelope {
 export type CredOutcome = { ok: true; creds: Credentials } | { ok: false; error: ErrorEnvelope }
 
 /**
- * 凭证**实际选档**的标签（唯一实现）：与 `resolveCredentialsUsingFile` 同一合流次序——
- * 环境凭证齐备（不读文件）时返回 undefined（调用方自己给标签）；否则返回 `fileProfile`
- * 解析的档名（含配置 `defaultProfile`）。
+ * 凭证 + **本次实际选中的档位标签**（同一次解析产出）。
  *
- * ⚠️ kb 写族把快照文件 `profile` 字段与删除指纹 `snapshot_hash` 的绑定都压在这个标签上：
- * 标签与真正生效的凭证**必须同源**。谁再手写 `resolveProfileName({flag, env})`
- * 式的旁路（漏 defaultProfile），标签就会指向 default、凭证却来自 defaultProfile 的档。
+ * `profileLabel` 只在凭证真的从配置文件选档时给出；环境凭证齐备（不读文件）时为
+ * `undefined` —— 此时没有任何档位参与，调用方要自己给一个诚实的审计标签，
+ * 不得假装它对应配置里的某一档。
+ *
+ * ⚠️ kb 写族的快照 `profile` 字段与删除指纹 `snapshot_hash` 的绑定必须走
+ * `resolveCredentialsWithLabel`，不能先拿凭证、再另读一次配置算标签：两次读之间
+ * `defaultProfile` 被改动，就会出现「凭证来自 A 档、标签记成 B 档」的错档快照
+ * （CodeRabbit 2026-12-17）。合流次序的唯一实现在 `resolveCredentialsWithLabel`
+ * 内部，`resolveCredentialsUsingFile` 是它的去标签视图。
  */
-export function credentialProfileLabel(
-  env: CredEnv = currentCredentialEnv(),
-  opts: { configPath?: string; profile?: string; envProfile?: string } = {},
-): string | undefined {
-  if (has(env.appKey) && has(env.appSecret)) return undefined
-  const envProfile = opts.envProfile !== undefined
-    ? opts.envProfile
-    : nonEmptyValue(process.env.QIYU_PROFILE)
-  return fileProfile(opts.configPath, envProfile, opts.profile).profileName
-}
+export type CredResolution =
+  | { ok: true; creds: Credentials; profileLabel?: string }
+  | { ok: false; error: ErrorEnvelope }
 
 /** env 里该字段是否有**非空**值（空串视为未设置 —— 判据的唯一实现在 core/config.ts）。 */
 const has = (v: string | undefined): boolean => nonEmptyValue(v) !== undefined
@@ -118,10 +115,15 @@ export function profileFlagProblem(
   return undefined
 }
 
-export function resolveCredentialsUsingFile(
+/**
+ * 凭证 + 档位标签的**唯一**合流实现（同一次解析产出两样东西）。
+ *
+ * `resolveCredentialsUsingFile` 是它的去标签视图。
+ */
+export function resolveCredentialsWithLabel(
   env: CredEnv = currentCredentialEnv(),
   opts: { configPath?: string; profile?: string; envProfile?: string } = {},
-): CredOutcome {
+): CredResolution {
   const envKey = has(env.appKey)
   const envSecret = has(env.appSecret)
   // ⚠️ 纯空白（A12，2026-11-06）：`' '` 是 truthy，此前被当成「已配置」，
@@ -143,6 +145,7 @@ export function resolveCredentialsUsingFile(
   }
   let fromFile: Partial<Credentials> | undefined
   let configWarn: string | undefined
+  let profileLabel: string | undefined
   if (!envKey || !envSecret) {
     // ⚠️ `opts.profile` 是命令行的 `--profile`，必须传进来：只按 QIYU_PROFILE/defaultProfile
     // 选档会让凭证与 store 选到不同的 profile（`QIYU_PROFILE=staging … --profile prod`
@@ -165,6 +168,8 @@ export function resolveCredentialsUsingFile(
     }
     fromFile = r.creds
     configWarn = r.warn
+    // 标签与凭证出自**同一次选档**（含配置 defaultProfile）——不再另读一次配置算标签。
+    profileLabel = r.profileName
   }
   try {
     // 空串视为未设置传给 resolveCredentials：`??` 链会把 '' 当有效值放行，
@@ -176,7 +181,10 @@ export function resolveCredentialsUsingFile(
       },
       fromFile,
     )
-    return { ok: true, creds }
+    return {
+      ok: true, creds,
+      ...(profileLabel !== undefined ? { profileLabel } : {}),
+    }
   } catch (e) {
     // ⚠️ 缺凭证是**环境配置**问题（退出码 1），不是参数写错 —— 否则 Agent 会去改
     // 命令行参数，而正确动作是配凭证。与 `auth whoami` 同一 kind，两处必须一致。
@@ -190,4 +198,19 @@ export function resolveCredentialsUsingFile(
       },
     }
   }
+}
+
+/**
+ * 凭证合流的**去标签视图**（共享契约，形状不变）。
+ *
+ * ⚠️ 需要「凭证 + 档位标签同源」的调用方（kb 写族的快照 `profile` 字段与删除指纹
+ * `snapshot_hash` 绑定）必须用 `resolveCredentialsWithLabel` —— 另读一次配置算标签
+ * 会在两次读之间给错档（CodeRabbit 2026-12-17）。
+ */
+export function resolveCredentialsUsingFile(
+  env: CredEnv = currentCredentialEnv(),
+  opts: { configPath?: string; profile?: string; envProfile?: string } = {},
+): CredOutcome {
+  const r = resolveCredentialsWithLabel(env, opts)
+  return r.ok ? { ok: true, creds: r.creds } : r
 }

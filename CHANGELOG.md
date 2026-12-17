@@ -24,7 +24,8 @@
   `changes` 与 `snapshot`；`channel-answer` 只改规则答案；`delete` 带数量门禁 `--confirm-delete`
   与内容指纹 `--confirm-snapshot` 重新确认；有写前读取的四条命令（edit/edit-nosim/channel-answer/delete）
   写前快照落盘失败即拒发；写端点信封未实测、写后须只读复核；档位标签（快照 `profile` 字段与
-  删除指纹的绑定）与凭证选档同源（含配置 `defaultProfile`））
+  删除指纹的绑定）与凭证选档同源（含配置 `defaultProfile`），且标签与凭证**同一次解析**产出 ——
+  写前读取期间配置被并发改档时，标签仍绑取凭证时的那一档）
   与 `qiyu kb answer|common|associate|hot` 四条只读语义命令（`answer` 完全匹配答复、`hot` 近 6 天窗口，窗口长度为文档口径）。
   两族复用 `assertNoControlChars`（键+值控制字符扫描，写族零 HTTP 拒发）；成功/错误信封里的 `snapshot`
   经 `sanitizeDeepForOutput` 净化（C1 控制字符显示为 `·`），快照文件保留原值。Skill 正文契约升到 12，

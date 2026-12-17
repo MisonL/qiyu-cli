@@ -973,6 +973,60 @@ describe('kb delete', () => {
     expect(content.profile).toBe('prod')
   })
 
+  it('读期间配置文件被改档：标签仍绑定**取凭证时**的那一档（不二次读配置）', async () => {
+    // 事故形态（CodeRabbit 2026-12-17）：先按 prod 取到凭证，再在 getDetail 之后另读一次
+    // 配置算标签 —— 这一读撞上并发改写就会给出 beta，于是「prod 的凭证 + beta 的标签」
+    // 落进同一个快照与 snapshot_hash，beta 侧的人工确认会匹配上 prod 凭证算出的指纹，
+    // 把删除发到另一个租户的同一 robotId。修法：标签与凭证出自同一次解析。
+    vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', '')
+    writeCredConfig({
+      defaultProfile: 'prod',
+      profiles: {
+        prod: { credentials: { appKey: 'pk-prod', appSecret: 'ps-prod' } },
+        beta: { credentials: { appKey: 'bk-beta', appSecret: 'bs-beta' } },
+      },
+    })
+    const rewritten = JSON.stringify({
+      defaultProfile: 'beta',
+      profiles: {
+        prod: { credentials: { appKey: 'pk-prod', appSecret: 'ps-prod' } },
+        beta: { credentials: { appKey: 'bk-beta', appSecret: 'bs-beta' } },
+      },
+    })
+    const prodCfg = {
+      defaultProfile: 'prod',
+      profiles: {
+        prod: { credentials: { appKey: 'pk-prod', appSecret: 'ps-prod' } },
+        beta: { credentials: { appKey: 'bk-beta', appSecret: 'bs-beta' } },
+      },
+    }
+    const spy = stubRoutes((path) => {
+      if (path === WRITE_PATHS.detail) {
+        // 在写前读取的 await 之内改写配置：二次读配置的实现会因此拿到 beta。
+        writeFileSync(join(home, '.config', 'qiyu', 'config.json'), rewritten)
+        chmodSync(join(home, '.config', 'qiyu', 'config.json'), 0o600)
+        return { code: 200, data: DETAIL }
+      }
+      return { code: 200, data: [] }
+    })
+    const prodHash = computeSnapshotHash(1000001, 'prod', [{ id: 9, data: DETAIL }])
+    writeCredConfig(prodCfg)
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1'])).toBe(4)
+    expect(String((spy.mock.calls[0] as unknown[])[0])).toContain('appKey=pk-prod')
+    expect(errorOf().snapshot_hash).toBe(prodHash)
+    expect(errorOf().snapshot_hash).not.toBe(
+      computeSnapshotHash(1000001, 'beta', [{ id: 9, data: DETAIL }]),
+      '标签跟着改写后的配置走 = 二次读配置的 TOCTOU 回归',
+    )
+    out = ''; __resetBuckets()
+    // 上一轮读已经把配置改写成 beta：重跑前先复位，让「读期间改档」在每一轮都发生一次。
+    writeCredConfig(prodCfg)
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1',
+      '--confirm-snapshot', prodHash, '--yes'])).toBe(0)
+    const content = JSON.parse(readFileSync(String(meta().snapshot_file), 'utf8')) as Record<string, unknown>
+    expect(content.profile).toBe('prod')
+  })
+
   it('--profile 具名档成功路径：error.profile 回显、hash 与落盘 profile 绑定具名档、appKey 来自该档', async () => {
     // 环境凭证清空才能用 --profile（并存会被互斥拒绝）；此前所有用例都只走互斥分支，成功路径零覆盖。
     vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', '')

@@ -18,7 +18,7 @@ import { resolveProfileName } from '../core/config.js'
 import type { QiyuError } from '../core/errors.js'
 import type { Credentials } from '../core/credentials.js'
 import {
-  credentialProfileLabel, currentCredentialEnv, profileFlagProblem, resolveCredentialsUsingFile,
+  currentCredentialEnv, profileFlagProblem, resolveCredentialsWithLabel,
 } from './credentials-source.js'
 import { mapThrownToExit } from './api.js'
 import {
@@ -201,13 +201,22 @@ function parseAnswersFlags(parsed: ParsedValueFlags): unknown[] | undefined {
   return value
 }
 
-function profileLabelOf(profileInput: string | undefined): string {
-  // 凭证从文件选档时，标签必须与真正生效的档位同源（含配置 defaultProfile）——
-  // 只按 flag/env 解析会让标签记成 default、凭证却来自 defaultProfile 指向的档
-  // （2026-12-17 审计：快照 profile 字段与 delete hash 的绑定标签都会错档）。
-  // 环境凭证齐备时不读文件（凭证不来自任何档），按 spec §4.6 的审计标签口径回落。
-  return credentialProfileLabel(currentCredentialEnv(), { profile: profileInput })
-    ?? resolveProfileName({ flag: profileInput, envProfile: process.env.QIYU_PROFILE }).name
+/**
+ * 写族用的档位标签：凭证**实际选中**的档位。
+ *
+ * 标签必须与本次真正生效的凭证出自**同一次解析**（含配置 `defaultProfile`）——
+ * 先拿凭证、再另读一次配置算标签，两次读之间 `defaultProfile` 被改动就会错档：
+ * 快照记 B、凭证来自 A，而 B 侧的人工确认会匹配上 A 凭证算出的 `snapshot_hash`
+ * （CodeRabbit 2026-12-17）。故标签只在 `resolveProfileAndCreds` 里从
+ * `resolveCredentialsWithLabel` 的返回取，本模块不再提供任何二次读取的旁路。
+ *
+ * 环境凭证齐备时不读文件（凭证不来自任何档），`profileLabel` 为 undefined，
+ * 按 spec §4.6 的审计标签口径回落到 flag/env（不读配置，因此同样没有二次读）。
+ */
+function auditProfileLabel(
+  profileLabel: string | undefined, profileInput: string | undefined,
+): string {
+  return profileLabel ?? resolveProfileName({ flag: profileInput, envProfile: process.env.QIYU_PROFILE }).name
 }
 
 /** 凭证档位前置校验 + 凭证解析（spec §4.7）；返回 exit 时调用方直接返回该退出码。 */
@@ -215,11 +224,17 @@ function resolveProfileAndCreds(
   parsed: ParsedValueFlags, spec: EndpointSpec,
 ):
   | { exit: number }
-  | { exit?: undefined; profileInput: string | undefined; creds: Credentials } {
+  | {
+      exit?: undefined
+      profileInput: string | undefined
+      creds: Credentials
+      /** 与 `creds` 同一次解析产出的档位标签（见 `auditProfileLabel`）。 */
+      profileLabel: string
+    } {
   const profileInput = parsed.values.get('--profile')
   const profileProblem = profileFlagProblem(profileInput)
   if (profileProblem !== undefined) return { exit: usageFail(profileProblem.message, profileProblem.hint) }
-  const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile: profileInput })
+  const credOutcome = resolveCredentialsWithLabel(currentCredentialEnv(), { profile: profileInput })
   if (!credOutcome.ok) {
     return {
       exit: fail({
@@ -228,7 +243,11 @@ function resolveProfileAndCreds(
       }),
     }
   }
-  return { profileInput, creds: credOutcome.creds }
+  return {
+    profileInput,
+    creds: credOutcome.creds,
+    profileLabel: auditProfileLabel(credOutcome.profileLabel, profileInput),
+  }
 }
 
 /** 读/发送路径的带 kind 错误重渲（可加前缀/附加字段）；无 kind 的按 usage 出口。 */
@@ -729,7 +748,7 @@ export async function kbEdit(argv: string[], usageText: string): Promise<number>
     })
   }
 
-  const profileLabel = profileLabelOf(profileInput)
+  const profileLabel = rc.profileLabel
   const w = writeSnapshotOrFail({
     spec, robotId, profileLabel, items: [snap],
     hash8: snapshotContentHash8(spec.id, robotId, profileLabel, [snap]),
@@ -885,7 +904,7 @@ export async function kbEditNosim(argv: string[], usageText: string): Promise<nu
     })
   }
 
-  const profileLabel = profileLabelOf(profileInput)
+  const profileLabel = rc.profileLabel
   const w = writeSnapshotOrFail({
     spec, robotId, profileLabel, items: [snap],
     hash8: snapshotContentHash8(spec.id, robotId, profileLabel, [snap]),
@@ -973,7 +992,7 @@ export async function kbChannelAnswer(argv: string[], usageText: string): Promis
     })
   }
 
-  const profileLabel = profileLabelOf(profileInput)
+  const profileLabel = rc.profileLabel
   const w = writeSnapshotOrFail({
     spec, robotId, profileLabel, items: [snap],
     hash8: snapshotContentHash8(spec.id, robotId, profileLabel, [snap]),
@@ -1096,7 +1115,7 @@ export async function kbDelete(argv: string[], usageText: string): Promise<numbe
     entries.push({ id, data: d.payload as Record<string, unknown> })
   }
   const snapshots = entries.map((en) => en.data)
-  const profileLabel = profileLabelOf(profileInput)
+  const profileLabel = rc.profileLabel
   const snapshotHash = computeSnapshotHash(robotId, profileLabel, entries)
   const body: Record<string, unknown> = { robotId, knowledgeIds: ids }
 

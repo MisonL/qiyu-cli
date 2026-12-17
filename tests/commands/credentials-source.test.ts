@@ -10,7 +10,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { resolveCredentialsUsingFile, profileFlagProblem, credentialProfileLabel } from '../../src/commands/credentials-source.js'
+import { resolveCredentialsUsingFile, resolveCredentialsWithLabel, profileFlagProblem } from '../../src/commands/credentials-source.js'
 
 let home = ''
 const cfgPath = (): string => join(home, '.config', 'qiyu', 'config.json')
@@ -96,28 +96,62 @@ describe('环境变量 > 配置文件', () => {
   })
 })
 
-describe('credentialProfileLabel（写族快照/指纹的档位标签必须与凭证选档同源）', () => {
-  it('环境凭证齐备 → undefined（不读文件：凭证不来自任何档，标签由调用方自给）', () => {
+describe('resolveCredentialsWithLabel（写族快照/指纹的档位标签必须与凭证同源）', () => {
+  // 判别联合上直接取 `profileLabel` 过不了 typecheck（失败分支没有该属性）。
+  const labelOf = (r: ReturnType<typeof resolveCredentialsWithLabel>): string | undefined =>
+    (r as { profileLabel?: string }).profileLabel
+
+
+  it('环境凭证齐备 → 无 profileLabel（不读文件：凭证不来自任何档，标签由调用方自给）', () => {
     writeCfg({ defaultProfile: 'prod', profiles: { prod: { credentials: { appKey: 'pk', appSecret: 'ps' } } } })
-    expect(credentialProfileLabel({ appKey: 'ek', appSecret: 'es' }, { configPath: cfgPath() })).toBeUndefined()
+    const r = resolveCredentialsWithLabel({ appKey: 'ek', appSecret: 'es' }, { configPath: cfgPath() })
+    expect(r).toEqual({ ok: true, creds: { appKey: 'ek', appSecret: 'es' } })
+    // ⚠️ 键**不存在**（不是 undefined 值）：toEqual 会把两者都判等，但
+    // 「这个标签从哪来」的审计口径要求环境凭证时根本不产出标签字段。
+    expect(Object.keys(r)).not.toContain('profileLabel')
   })
 
-  it('env 缺项 → 返回配置 defaultProfile 指向的档名（此前写族把它记成 default，标签与凭证错档）', () => {
+  it('env 缺项 → 标签取配置 defaultProfile 指向的档名（此前写族把它记成 default，标签与凭证错档）', () => {
     writeCfg({ defaultProfile: 'prod', profiles: { prod: { credentials: { appKey: 'pk', appSecret: 'ps' } } } })
-    expect(credentialProfileLabel({}, { configPath: cfgPath(), envProfile: undefined })).toBe('prod')
+    const r = resolveCredentialsWithLabel({}, { configPath: cfgPath(), envProfile: undefined })
+    expect(r).toEqual({
+      ok: true,
+      creds: { appKey: 'pk', appSecret: 'ps' },
+      profileLabel: 'prod',
+    })
   })
 
   it('优先级 flag > QIYU_PROFILE > defaultProfile > default（与 resolveProfileName 同口径）', () => {
+    // ⚠️ 每一档都要**带凭证**：标签只随成功的凭证解析产出（见下面那条用例），
+    // 指向一个没有凭证的档会让整次解析失败、拿不到标签，测的就不是优先级了。
     writeCfg({ defaultProfile: 'prod', profiles: {
       prod: { credentials: { appKey: 'pk', appSecret: 'ps' } },
       beta: { credentials: { appKey: 'bk', appSecret: 'bs' } },
+      'env-x': { credentials: { appKey: 'xk', appSecret: 'xs' } },
     } })
     const opts = { configPath: cfgPath() }
-    expect(credentialProfileLabel({}, { ...opts, profile: 'beta', envProfile: 'env-x' })).toBe('beta')
-    expect(credentialProfileLabel({}, { ...opts, envProfile: 'env-x' })).toBe('env-x')
-    expect(credentialProfileLabel({}, { ...opts, envProfile: '' })).toBe('prod')
-    writeCfg({ profiles: { other: { credentials: { appKey: 'ok', appSecret: 'os' } } } })
-    expect(credentialProfileLabel({}, { ...opts, envProfile: '' })).toBe('default')
+    expect(labelOf(resolveCredentialsWithLabel({}, { ...opts, profile: 'beta', envProfile: 'env-x' }))).toBe('beta')
+    expect(labelOf(resolveCredentialsWithLabel({}, { ...opts, envProfile: 'env-x' }))).toBe('env-x')
+    expect(labelOf(resolveCredentialsWithLabel({}, { ...opts, envProfile: '' }))).toBe('prod')
+    writeCfg({ profiles: { default: { credentials: { appKey: 'dk', appSecret: 'ds' } } } })
+    expect(labelOf(resolveCredentialsWithLabel({}, { ...opts, envProfile: '' }))).toBe('default')
+  })
+
+  it('标签与凭证出自同一次解析：凭证失败时不产出标签（标签不会指向一个没生效的档）', () => {
+    // defaultProfile 指向一个没有凭证块的档 → 环境凭证也缺 → 解析失败，没有标签可给。
+    writeCfg({ defaultProfile: 'prod', profiles: { other: { credentials: { appKey: 'ok', appSecret: 'os' } } } })
+    const r = resolveCredentialsWithLabel({}, { configPath: cfgPath(), envProfile: undefined })
+    expect(r.ok).toBe(false)
+    // 对比：旧实现 credentialProfileLabel 会在这里返回 'prod'（另行读配置算的标签），
+    // 与失败的凭证解析脱节 —— 同源实现不存在这种"凭证没成、标签先有"的裂缝。
+  })
+
+  it('去标签视图：resolveCredentialsUsingFile 不泄露 profileLabel 字段', () => {
+    // ⚠️ 共享契约的形状不许变：kb / ticket / api / sync 等 10 处调用点按
+    // `{ ok: true, creds }` 解构，多一个字段就是一次契约变更。
+    writeCfg({ defaultProfile: 'prod', profiles: { prod: { credentials: { appKey: 'pk', appSecret: 'ps' } } } })
+    const r = resolveCredentialsUsingFile({}, { configPath: cfgPath() })
+    expect(r).toEqual({ ok: true, creds: { appKey: 'pk', appSecret: 'ps' } })
   })
 })
 
