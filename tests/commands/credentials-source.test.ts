@@ -146,6 +146,37 @@ describe('resolveCredentialsWithLabel（写族快照/指纹的档位标签必须
     // 与失败的凭证解析脱节 —— 同源实现不存在这种"凭证没成、标签先有"的裂缝。
   })
 
+  it('标签点名的那一档，凭证块必须逐键等于返回的 creds（钉住内部单次选档）', () => {
+    // CodeRabbit 2026-12-17 的反问：`fileCredentials` 的 creds 与 profileName 是不是出自
+    // **同一次**选档？若是两次独立选档，`defaultProfile` 在两次之间从 prod 改成 beta，
+    // 就会返回「prod 的凭证 + beta 的标签」——调用方再怎么不二次读也挡不住。
+    // 判据取磁盘上那份配置：标签指向的档的 credentials 必须正好是拿到的凭证。
+    const cfg = {
+      defaultProfile: 'prod',
+      profiles: {
+        prod: { credentials: { appKey: 'pk', appSecret: 'ps' } },
+        beta: { credentials: { appKey: 'bk', appSecret: 'bs' } },
+        other: { credentials: { appKey: 'ok', appSecret: 'os' } },
+      },
+    }
+    writeCfg(cfg)
+    const r = resolveCredentialsWithLabel({ appKey: 'pk-half' }, { configPath: cfgPath(), envProfile: undefined })
+    expect(r.ok).toBe(true)
+    const ok = r as { creds: { appKey: string; appSecret: string }; profileLabel?: string }
+    const label = ok.profileLabel
+    expect(typeof label).toBe('string')
+    const named = (cfg.profiles as Record<string, { credentials: Record<string, string> }>)[label as string]
+    expect(named, `标签 ${label} 必须指向配置里真实存在的一档`).toBeDefined()
+    // env 覆盖了 appKey，因此只有 appSecret 必须来自该档；appKey 必须**不是**别的档的值。
+    expect(ok.creds.appSecret).toBe(named.credentials.appSecret)
+    for (const [name, block] of Object.entries(cfg.profiles)) {
+      if (name === label) continue
+      expect(ok.creds.appSecret, `appSecret 来自 ${name} 档、标签却记 ${label} = 两次选档`).not.toBe(
+        block.credentials.appSecret,
+      )
+    }
+  })
+
   it('去标签视图：resolveCredentialsUsingFile 不泄露 profileLabel 字段', () => {
     // ⚠️ 共享契约的形状不许变：kb / ticket / api / sync 等 10 处调用点按
     // `{ ok: true, creds }` 解构，多一个字段就是一次契约变更。

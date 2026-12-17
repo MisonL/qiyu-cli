@@ -1014,10 +1014,8 @@ describe('kb delete', () => {
     expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1'])).toBe(4)
     expect(String((spy.mock.calls[0] as unknown[])[0])).toContain('appKey=pk-prod')
     expect(errorOf().snapshot_hash).toBe(prodHash)
-    expect(errorOf().snapshot_hash).not.toBe(
-      computeSnapshotHash(1000001, 'beta', [{ id: 9, data: DETAIL }]),
-      '标签跟着改写后的配置走 = 二次读配置的 TOCTOU 回归',
-    )
+    expect(errorOf().snapshot_hash, '标签跟着改写后的配置走 = 二次读配置的 TOCTOU 回归')
+      .not.toBe(computeSnapshotHash(1000001, 'beta', [{ id: 9, data: DETAIL }]))
     out = ''; __resetBuckets()
     // 上一轮读已经把配置改写成 beta：重跑前先复位，让「读期间改档」在每一轮都发生一次。
     writeCredConfig(prodCfg)
