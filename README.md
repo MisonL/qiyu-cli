@@ -403,9 +403,11 @@ qiyu kb edit --robot-id <id> --knowledge-id <id>
                                      读-改-写标准问题（未点名字段按最新 getDetail 回填；
                                      similars 三态：--similar 替换 / --clear-similars 清空 / 都不给不发送）
 qiyu kb edit-nosim --robot-id <id> --knowledge-id <id> (--answers-json <JSON数组> | --clear-answers )
-                                     读-改-写并联合提交规则答案（写侧字段名 question；规则答案二选一必填）
+                                     读-改-写并联合提交规则答案（写侧字段名 question；规则答案二选一必填；
+                                     --answers-json ≤20 项 —— 本 CLI 保守上限，该接口无此项文档限）
 qiyu kb channel-answer --robot-id <id> --knowledge-id <id> (--answers-json <JSON数组> | --clear-answers )
-                                     只改渠道规则答案（ruleType 固定 1；发送前 getDetail 取快照）
+                                     只改渠道规则答案（ruleType 固定 1；发送前 getDetail 取快照；
+                                     --answers-json ≤20 项，文档限）
 qiyu kb delete --robot-id <id> --knowledge-id <id>... --confirm-delete <n>
                                      批量删除标准问题（1..10 个且不重复；首次 preview 给
                                      snapshot_hash，--yes 重跑须带 --confirm-snapshot，内容变化会重新确认）

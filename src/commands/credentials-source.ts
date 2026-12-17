@@ -55,6 +55,12 @@ export type CredResolution =
 /** env 里该字段是否有**非空**值（空串视为未设置 —— 判据的唯一实现在 core/config.ts）。 */
 const has = (v: string | undefined): boolean => nonEmptyValue(v) !== undefined
 
+/** 环境凭证里**纯空白**的变量名（唯一实现点 —— 空白检查先于冲突检查的判据共用它）。 */
+const blankEnvNames = (env: CredEnv): string[] => [
+  ...(isWhitespaceOnly(env.appKey) ? ['QIYU_APP_KEY'] : []),
+  ...(isWhitespaceOnly(env.appSecret) ? ['QIYU_APP_SECRET'] : []),
+]
+
 /**
  * 档位信号与**环境凭证**的冲突检查（**唯一实现点**，读族 `ticket search/get/logs/list/filters/count`、
  * 写族 10 条、`name-resolve` 与凭证合流共用）：返回 undefined = 放行；否则是用法错误
@@ -93,6 +99,13 @@ export function profileFlagProblem(
   env: CredEnv = currentCredentialEnv(),
   envProfile: string | undefined = process.env.QIYU_PROFILE,
 ): { message: string; hint?: string } | undefined {
+  // ⚠️ 归因让位（2026-12-18 双路评审）：纯空白的环境值不是有效凭证 —— 前置调用点
+  // （先于合流跑本函数的 9 处）拿空白值建立「环境凭证上下文」再谈档位冲突，会把矛头
+  // 指向档位信号，而真正给坏值的是那个空白变量。让位：返回 undefined 放行，由合流层
+  // （resolveCredentialsWithLabel）的空白检查报 auth_missing 并点名变量 —— 判据顺序
+  // 与合流层同源（共用 blankEnvNames）。`--profile ''` 的拒绝不受影响：那是 flag
+  // 本身的错，与环境值无关。
+  const blank = blankEnvNames(env)
   const envNames = [
     ...(has(env.appKey) ? ['QIYU_APP_KEY'] : []),
     ...(has(env.appSecret) ? ['QIYU_APP_SECRET'] : []),
@@ -101,6 +114,7 @@ export function profileFlagProblem(
     // ③ 环境态载体：QIYU_PROFILE 与环境凭证并存。空串按「未设置」处理
     // （与 resolveProfileName 的空串口径同源 —— `export QIYU_PROFILE=` 就是「没填」）。
     const ambient = nonEmptyValue(envProfile)
+    if (blank.length > 0) return undefined
     if (envNames.length === 0 || ambient === undefined) return undefined
     return {
       message: `环境凭证（${envNames.join('、')}）与 QIYU_PROFILE 不能同时使用：`
@@ -120,6 +134,7 @@ export function profileFlagProblem(
       hint: '写 `--profile <档名>` 指定配置里的档位，或去掉该 flag 按默认规则选档',
     }
   }
+  if (blank.length > 0) return undefined
   if (envNames.length > 0) {
     // ⚠️ 只设了一个环境变量时**不能**建议「去掉 --profile 使用环境凭证」：合流是
     // env 优先、缺项由文件补 —— 那会拼出一半环境一半文件的来源，比任何一种单一来源
@@ -155,10 +170,7 @@ export function resolveCredentialsWithLabel(
   // 用户确实给了值，只是给错了：**拒绝并点名变量**，而不是悄悄回落到配置文件。
   // ⚠️ 判据顺序：**空白检查在冲突检查之前** —— 空白值不是有效凭证，拿它去谈
   // 「档位信号冲突」会把矛头指向 QIYU_PROFILE，而真正给坏值的是那个空白变量。
-  const blank = [
-    ...(isWhitespaceOnly(env.appKey) ? ['QIYU_APP_KEY'] : []),
-    ...(isWhitespaceOnly(env.appSecret) ? ['QIYU_APP_SECRET'] : []),
-  ]
+  const blank = blankEnvNames(env)
   if (blank.length > 0) {
     return {
       ok: false,

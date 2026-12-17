@@ -124,7 +124,7 @@ const KB_USAGE = `用法：qiyu kb <子命令> [参数]
                            上限，该接口无此项文档限 / --clear-answers 发送 [] 清空）
   qiyu kb channel-answer --robot-id <id> --knowledge-id <id> (--answers-json <JSON数组> | --clear-answers)
                [--profile <档名>] [--yes]
-                           只改渠道规则答案（ruleType 固定 1）：--answers-json 原样透传 ≤20 项 /
+                           只改渠道规则答案（ruleType 固定 1）：--answers-json 原样透传 ≤20 项（文档限）/
                            --clear-answers 发送 [] 清空；发送前 getDetail 取快照
   qiyu kb delete --robot-id <id> --knowledge-id <id>... --confirm-delete <n>
                [--confirm-snapshot <hash>] [--profile <档名>] [--yes]
@@ -169,8 +169,15 @@ const DEFAULT_PAGE_SIZE = 10
 /** 实测服务端接受的最大 pageSize（设计稿 §10.5.1；文档写 50，以实测为准并两者都说明）。 */
 const MAX_PAGE_SIZE_OBSERVED = 200
 
-/** 三个 leaf 共用的执行体：凭证 → call → 成功信封；错误走 `api call` 同一出口。 */
-async function runKb(
+/**
+ * 「成功但载荷为空」的形状集合 —— 与 `core/envelope.ts` 的 `isEmptyPayload` 判据同源：
+ * data 键缺失、null、空对象、空数组都会被判成 notFound。各命令的 warning/图例**不许**
+ * 各写各的子集（此前 answer 写「缺失或空对象」、common 图例写「缺失或空数组」、
+ * common 运行时 warning 又写「缺失或空对象」—— 同一判据三份文案互相矛盾）。
+ */
+const EMPTY_SHAPE_NOTE = 'data 缺失、null、空对象或空数组'
+
+/** 三个 leaf 共用的执行体：凭证 → call → 成功信封；错误走 `api call` 同一出口。 */async function runKb(
   specId: string,
   body: Record<string, unknown>,
   onSuccess: (r: { payload: unknown; notFound: boolean }, spec: EndpointSpec) => number,
@@ -405,7 +412,7 @@ export function kbAnswerFieldNotes(): Record<string, string> {
     'applied.robot_id': '本次查询的机器人 id（回显输入）。⚠️ 该参数真正生效，但缺省会静默退化为无数据',
     'applied.question': '本次查询的问题文本（questionName，完全匹配）',
     endpoint: '本次调用的接口 id',
-    not_found: '接口返回成功但载荷为空（data 缺失或空对象）。最常见成因：问题文本与标准问题不完全一致'
+    not_found: `接口返回成功但载荷为空（${EMPTY_SHAPE_NOTE}）。最常见成因：问题文本与标准问题不完全一致`
       + '（本接口为完全匹配，多一个字都不命中），或该 robotId 下没有对应标准问题',
     warning: '与 not_found 配套的人读说明',
   }
@@ -421,7 +428,7 @@ export function kbCommonFieldNotes(): Record<string, string> {
     'applied.robot_id': '本次查询的机器人 id，null 表示未传',
     'applied.from_type': '本次的 fromType 取值，null 表示未传',
     endpoint: '本次调用的接口 id',
-    not_found: '接口返回成功但载荷为空（data 缺失或空数组）。空是合法结果：通常表示该机器人没有常用问题配置，'
+    not_found: `接口返回成功但载荷为空（${EMPTY_SHAPE_NOTE}）。空是合法结果：通常表示该机器人没有常用问题配置，`
       + '或 robotId/fromType 组合下无数据 —— 不等于接口出错',
     warning: '与 not_found 配套的人读说明',
   }
@@ -437,7 +444,7 @@ export function kbAssociateFieldNotes(): Record<string, string> {
     'applied.content': '本次请求的访客输入文本',
     'applied.robot_id': '本次查询的机器人 id，null 表示未传',
     endpoint: '本次调用的接口 id',
-    not_found: '接口返回成功但载荷为空（本接口 not-found 路径就是无 data 的 {code:200} 空报文）——'
+    not_found: `接口返回成功但载荷为空（${EMPTY_SHAPE_NOTE}。本接口的 not-found 路径就是无 data 的空报文）——`
       + '该访客输入没有关联到任何问题。这是咨询引导的空结果，不等于该问题没有标准答案',
     warning: '与 not_found 配套的人读说明',
   }
@@ -523,8 +530,8 @@ async function kbCommon(argv: string[]): Promise<number> {
     field_notes: kbCommonFieldNotes(),
     applied: { robot_id: robotId ?? null, from_type: fromType ?? null },
     ...(r.notFound
-      ? { not_found: true, warning: '接口返回成功但载荷为空（data 缺失或空对象）——'
-        + '该机器人没有常用问题配置，或 robotId/fromType 组合下无数据' }
+      ? { not_found: true, warning: `接口返回成功但载荷为空（${EMPTY_SHAPE_NOTE}）——`
+        + '通常是该机器人没有常用问题配置，或该 robotId/fromType 组合下无数据（结构性空载荷的推断，载荷语义未实测）' }
       : {}),
   }))
 }

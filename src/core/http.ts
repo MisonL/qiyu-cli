@@ -490,20 +490,29 @@ export async function call(
             hint: `请求被拒绝（HTTP ${status}）—— 凭证或权限问题，重试无用` },
         )
       }
-      // ⚠️ 429 先于 transient 处理（2026-11-04 修）：429 是"请求太频繁"，服务端在执行业务
-      // 逻辑之前就拒绝了，**没有副作用** —— 与 5xx（可能已执行）的语义相反。若留在这组
+      // ⚠️ 429 先于 transient 处理（2026-11-04 修）：429 是"请求太频繁"，**通常**服务端
+      // 在执行业务逻辑之前就拒绝了 —— 与 5xx（可能已执行）的语义相反。若留在这组
       // transient 里，危险接口的 429 会收到 DANGEROUS_NETWORK_HINT（"可能已被执行，重发会
-      // 再执行一次"），把确定未执行的限流劝阻成"先确认状态"；且立即退避重试也不符合
+      // 再执行一次"），把"通常未执行"的限流劝阻成"先确认状态"；且立即退避重试也不符合
       // 限流语义（要按服务端冷却等）。这里抛 kind:rate_limit 并立即经 decorateRateLimit
       // 附上 retry_after 与来源说明（与 Spring JSON 载体走同一条装饰路径）；
       // 不进入下面的自动重试预算 —— 立即重试只会继续吃限流。
+      //
+      // ⚠️ **危险接口仍要带 `mayHaveApplied: true`**（2026-12-17 Codex 评审 P1）：
+      // 429 的"未执行"只是通常语义 —— 网关/代理可能在**转发之后**合成 429（CodeRabbit
+      // PR #65 的既定立场，本分支 hint 自己也写了"网关也可能在转发后合成 429"）。
+      // may_have_applied 的协议是二值的（errors.md：缺席 = 与请求执行无关）——
+      // 缺着不发，机器就会把这条危险的 429 当成「确认无关、可安全重试」，
+      // 与 hint 里"先只读确认"的指引相反。retryable 仍为 true（等待后仍可重发，
+      // 但重发要走完整确认 —— 两个通道各自说各自的问题）。
       if (status === 429) {
         const e = Object.assign(
           new Error('响应不是合法 JSON（HTTP 429）—— 服务端限流'),
           { code: '429', kind: 'rate_limit', retryable: true,
             hint: '服务端限流（HTTP 429）—— 通常表示请求在执行业务逻辑之前被拒绝，' +
                   '但网关也可能在转发后合成 429：危险接口请先用只读接口确认当前状态再重试；' +
-                  '读接口按 retry_after 等待后重试' },
+                  '读接口按 retry_after 等待后重试',
+            ...(spec.dangerous ? { mayHaveApplied: true as const } : {}) },
         ) as QiyuError
         throw decorateRateLimit(e, spec, parseRetryAfterSeconds(res.headers.get('retry-after'), now()))
       }
@@ -587,6 +596,14 @@ export async function call(
         throw Object.assign(new Error(), err, {
           message: redact(err.message, creds), hint: DANGEROUS_NETWORK_HINT, mayHaveApplied: true as const,
         })
+      }
+      // 危险接口 + Spring JSON 限流（classify 把 `code:429` 归 rate_limit，与 HTML 载体
+      // 同一条不确定性注释）：与 HTML 载体的 429 同口径带 `mayHaveApplied` ——
+      // may_have_applied 协议是二值的，缺席 = 机器按「与请求执行无关」重试。
+      // 仍走 decorateRateLimit 保留 retry_after，然后立即抛出（限流不进重试预算）。
+      if (spec.dangerous && err.kind === 'rate_limit') {
+        decorateRateLimit(err, spec, parseRetryAfterSeconds(res.headers.get('retry-after'), now()))
+        throw Object.assign(err, { mayHaveApplied: true as const })
       }
       // 冷却秒数由**限频表**决定，不由分派器猜 —— 实测冷却随接口变化
       if (err.kind === 'rate_limit') {

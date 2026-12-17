@@ -376,4 +376,23 @@ describe('profileFlagProblem：--profile 前置校验（读族与写族 10 条�
     // 与 resolveCredentialsUsingFile 的 has()（nonEmptyValue）同口径。
     expect(profileFlagProblem('beta', { appKey: '', appSecret: '' })).toBeUndefined()
   })
+
+  it('环境变量纯空白：让位给合流层的空白检查，不把矛头指向档位信号（2026-12-18 双路评审）', () => {
+    // 事故形态：QIYU_APP_SECRET='   '（纯空白）+ QIYU_PROFILE=prod 走读族前置校验。
+    // 空白值不是有效凭证 —— 前置层拿它建立「环境凭证上下文」再谈档位冲突（退出码 2），
+    // 会指控 QIYU_PROFILE，而真正给坏值的是那个空白变量。两个载体都必须让位：合流层
+    // 会报 auth_missing 并点名空白变量（判据顺序：空白先于冲突，见下方最终出口断言）。
+    expect(profileFlagProblem(undefined, { appKey: 'ek', appSecret: '   ' }, 'prod')).toBeUndefined()
+    expect(profileFlagProblem('beta', { appKey: 'ek', appSecret: '   ' })).toBeUndefined()
+    expect(profileFlagProblem('beta', { appKey: '   ', appSecret: 'es' })).toBeUndefined()
+    // 让位后的最终出口（前置校验放行 → 命令推进到合流）。
+    writeCfg({ profile: {}, defaultProfile: 'prod', profiles: { prod: { credentials: { appKey: 'pk', appSecret: 'ps' } } } })
+    const r = resolveCredentialsUsingFile({ appKey: 'ek', appSecret: '   ' }, { configPath: cfgPath(), envProfile: 'prod' })
+    expect(r.ok).toBe(false)
+    const e = (r as { error: { kind: string; message: string } }).error
+    expect(e.kind).toBe('auth_missing')
+    expect(e.message).toContain('QIYU_APP_SECRET')
+    expect(e.message).toContain('空白字符')
+    expect(e.message).not.toContain('QIYU_PROFILE')
+  })
 })

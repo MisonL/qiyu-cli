@@ -371,14 +371,18 @@ describe('call', () => {
     fetchMock.mockImplementationOnce(() => Promise.resolve(
       new Response('<html><body>Too Many Requests</body></html>',
         { status: 429, headers: { 'content-type': 'text/html' } })))
-    await expect(call(byId('ticket.search'), {}, { credentials: CREDS, noRetry: true }))
-      .rejects.toMatchObject({ kind: 'rate_limit', retryable: true })
+    const readHtml = await call(byId('ticket.search'), {}, { credentials: CREDS, noRetry: true }).catch((e) => e)
+    expect(readHtml).toMatchObject({ kind: 'rate_limit', retryable: true })
+    expect(readHtml.mayHaveApplied, '读接口的 429 不得带执行标记（重发最多多读一次）').toBeUndefined()
   })
 
-  it('危险接口的 429 不得套「可能已执行」：它是未执行的限流，且必须给 retry_after', async () => {
-    // 429 = 服务端在执行业务逻辑之前拒绝 —— 与 5xx 的副作用语义相反。
-    // 旧实现把 429 归 network：危险接口收到「请求可能已被服务端执行，重发会再执行一次」，
-    // 而这次调用根本不可能执行过；Agent 还拿不到任何等待建议。
+  it('危险接口的 429 带 may_have_applied（网关可能在转发后合成 429），但不是自动重试', async () => {
+    // 429 通常 = 服务端在执行业务逻辑之前拒绝的限流；但「一定未执行」不成立 ——
+    // 网关/代理可能在转发之后合成 429（CodeRabbit PR #65 的既定立场，hint 自己也写）。
+    // may_have_applied 的协议是二值的（errors.md：缺席 = 与请求执行无关）——
+    // 2026-12-17 Codex 评审 P1：危险接口的 429 缺这个字段，机器就会把它当
+    // 「确认无关、可安全重试」，与 hint 里"先只读确认"的指引相反。
+    // 仍保持：不自动重试（attempts=1）、retryable 与 retry_after 照给（两通道各说各的问题）。
     let attempts = 0
     fetchMock.mockImplementation(() => {
       attempts++
@@ -387,12 +391,31 @@ describe('call', () => {
     })
     const err = await call(byId('message.send'), { uid: 1 }, { credentials: CREDS }).catch((e) => e)
     expect(attempts, '429 不该被自动重试（等待归调用方，按 retry_after）').toBe(1)
-    expect(err).toMatchObject({ kind: 'rate_limit', retryable: true })
+    expect(err).toMatchObject({ kind: 'rate_limit', retryable: true, mayHaveApplied: true })
     expect(err.hint).not.toMatch(/可能已被服务端执行/)
     // ⚠️ 也不能反向承诺「一定没执行」：网关可能在转发后合成 429（CodeRabbit PR #65）。
     expect(err.hint).not.toMatch(/未产生副作用|不会产生副作用/)
     expect(err.hint).toMatch(/确认当前状态/)
     expect(err.retryAfter, '限流必须给等待建议').toMatchObject({ seconds: expect.any(Number) })
+  })
+
+  it('Spring JSON 载体的 429（{code:429}）：危险接口带 may_have_applied + retry_after；读接口不带', async () => {
+    // HTML 与 Spring JSON 是同一次限流的两种载体（2026-11-02 修的同口径纪律）——
+    // may_have_applied 也必须两载体一致，否则同一状态码因代理返回 HTML 还是 JSON
+    // 而一个带、一个不带，机器按载体分流出相反的重试结论。
+    fetchMock.mockImplementationOnce(() => Promise.resolve(new Response(JSON.stringify(
+      { code: 429, message: 'api call too frequent' }),
+      { status: 429, headers: { 'content-type': 'application/json' } })))
+    const err = await call(byId('message.send'), { uid: 1 }, { credentials: CREDS, noRetry: true }).catch((e) => e)
+    expect(err).toMatchObject({ kind: 'rate_limit', retryable: true, mayHaveApplied: true })
+    expect(err.retryAfter).toMatchObject({ seconds: expect.any(Number) })
+
+    fetchMock.mockImplementationOnce(() => Promise.resolve(new Response(JSON.stringify(
+      { code: 429, message: 'api call too frequent' }),
+      { status: 429, headers: { 'content-type': 'application/json' } })))
+    const read = await call(byId('ticket.search'), {}, { credentials: CREDS, noRetry: true }).catch((e) => e)
+    expect(read).toMatchObject({ kind: 'rate_limit', retryable: true })
+    expect(read.mayHaveApplied).toBeUndefined()
   })
 
   it('限流 hint 三态：显式登记「无限频」的接口不得被说成「未登记」', async () => {
