@@ -1023,6 +1023,14 @@ describe('kb delete', () => {
       '--confirm-snapshot', prodHash, '--yes'])).toBe(0)
     const content = JSON.parse(readFileSync(String(meta().snapshot_file), 'utf8')) as Record<string, unknown>
     expect(content.profile).toBe('prod')
+    // Codex 2026-12-17 复审指出的缺口：上面只钉了标签与 hash，没钉**发出那一枪用的是谁的凭证**。
+    // 若将来把凭证解析也挪到读之后（重新解析成 beta 档），hash 仍是 prod、删除却发往 beta 租户。
+    const deleteIdx = pathsOf(spy)
+      .map((p, i) => (p === WRITE_PATHS.delete ? i : -1))
+      .filter((i) => i >= 0)
+    expect(deleteIdx, 'preview 轮不写，只有 --yes 轮发出一次删除').toHaveLength(1)
+    expect(String((spy.mock.calls[deleteIdx[0] as number] as unknown[])[0]),
+      '写请求的凭证必须是 prod 档（否则指纹与发枪指向两个租户）').toContain('appKey=pk-prod')
   })
 
   it('--profile 具名档成功路径：error.profile 回显、hash 与落盘 profile 绑定具名档、appKey 来自该档', async () => {

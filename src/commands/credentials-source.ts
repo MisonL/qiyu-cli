@@ -149,7 +149,8 @@ export function resolveCredentialsWithLabel(
   if (!envKey || !envSecret) {
     // ⚠️ `opts.profile` 是命令行的 `--profile`，必须传进来：只按 QIYU_PROFILE/defaultProfile
     // 选档会让凭证与 store 选到不同的 profile（`QIYU_PROFILE=staging … --profile prod`
-    // → staging 的凭证写 prod 的库）。缺省 `undefined` 时行为与旧版逐字一致。
+    // → staging 的凭证写 prod 的库）。`opts.profile` 缺省 `undefined` 时**凭证**行为与旧版逐字一致
+    // （返回形状多了一个 `profileLabel`，见函数文档）。
     // `envProfile` 可注入只为测试不碰真实 `QIYU_PROFILE`（生产调用点一律走缺省）。
     const envProfile = opts.envProfile !== undefined
       ? opts.envProfile
