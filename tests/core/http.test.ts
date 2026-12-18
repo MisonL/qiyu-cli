@@ -643,14 +643,18 @@ describe('call', () => {
     // 执行无关错误（fetch 都没发生）—— 标记缺席在这里是真话，不能一刀切成「危险接口
     // 一切可重试都带」。addKnowledge 是 1 次/秒的 dangerous 接口：首呼耗尽窗口，二呼
     // 在 acquireToken 处就抛出。
+    // ⚠️ 两次 call 共用**同一个冻结时钟**（本文件既有先例 :912）：用真实 Date.now 时，
+    // 调度暂停/GC 让两次取令牌间隔达到 1000ms 的话，窗口滑过、第二呼会正常发出 ——
+    // 用例就在正确实现上误报失败（CI 偶发红的来源）。
+    const frozen = { now: () => 1_700_000_000_000 }
     fetchMock.mockImplementation(() => Promise.resolve(new Response(
       JSON.stringify({ code: 200, data: { id: 1 } }),
       { status: 200, headers: { 'content-type': 'application/json' } })))
-    await expect(call(byId('ai.knowledge.addKnowledge'), { robotId: 1 }, { credentials: CREDS }))
+    await expect(call(byId('ai.knowledge.addKnowledge'), { robotId: 1 }, { credentials: CREDS, ...frozen }))
       .resolves.toBeTruthy()
     let attempts = 0
     fetchMock.mockImplementation(() => { attempts++; return Promise.resolve(new Response('{}', { status: 200 })) })
-    const err = await call(byId('ai.knowledge.addKnowledge'), { robotId: 1 }, { credentials: CREDS }).catch((e) => e)
+    const err = await call(byId('ai.knowledge.addKnowledge'), { robotId: 1 }, { credentials: CREDS, ...frozen }).catch((e) => e)
     expect(attempts, '本地限频在 fetch 之前挡下').toBe(0)
     expect(err).toMatchObject({ code: 'local_rate_limit', kind: 'rate_limit', retryable: true })
     expect(err.mayHaveApplied, '请求没发出，执行标记必须缺席').toBeUndefined()
