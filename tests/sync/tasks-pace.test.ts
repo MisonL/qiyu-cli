@@ -128,3 +128,48 @@ describe('任务层 callPaced —— 远端限频 penalize 接线（中-1 / B �
     expect(waits).toEqual([1_000])       // 0 秒不是「立刻重试」而是最小等待
   })
 })
+
+// audit4 P1：危险接口**请求已发出后**的可重试失败带 `mayHaveApplied: true`（判据见
+// `QiyuError.mayHaveApplied`），此时自动重放会把一次用户确认变成多次副作用 —— 会话导出
+// 的 create（`export.session`，sync 域唯一 dangerous=true 的端点）被限频或 14500 截断时
+// 尤其容易触发（服务端已建任务、响应没回来）。任务层的裁定：**终止重放，但保留证据**。
+describe('任务层 callPaced —— 带执行标记的失败不进自动重试（audit4 P1）', () => {
+  it('危险端点远端限频（14009 + mayHaveApplied）→ 只发一次、零等待、证据仍落闸门', async () => {
+    callMock.mockRejectedValueOnce(Object.assign(new Error('接口 export.session 触发限流（14009）'), {
+      code: '14009', kind: 'rate_limit', retryable: true, mayHaveApplied: true,
+      retryAfter: { seconds: 5, source: 'observed' },
+    }))
+    const err = await callPaced('export.session', { start: 0, end: 1 }, paceCtx(fakeGate()))
+      .then(() => null, (e) => e)
+    expect(err, '标记本身必须原样交回调用方（引擎层与 gap 都要看它）')
+      .toMatchObject({ kind: 'rate_limit', retryable: true, mayHaveApplied: true })
+    expect(callMock).toHaveBeenCalledTimes(1)   // 不重放：第二次 create 可能建出两个导出任务
+    expect(waits, '不等待 —— 等待只为重放服务').toEqual([])
+    // 远端限频仍是证据：冷却行照写（拦住下一次 acquire），去掉的只是等待与重放。
+    expect(penalize).toHaveBeenCalledTimes(1)
+    expect(penalize).toHaveBeenCalledWith('export.session', 5)
+    expect(callMock.mock.calls.every((c) => (c[0] as { id?: string }).id === 'export.session'),
+      '本次调用只打危险端点').toBe(true)
+  })
+
+  it('危险端点 14500（internal + mayHaveApplied）→ 只发一次、不等待、不写冷却（非限频）', async () => {
+    callMock.mockRejectedValueOnce(Object.assign(new Error('系统繁忙'), {
+      code: '14500', kind: 'internal', retryable: true, mayHaveApplied: true,
+    }))
+    const err = await callPaced('export.session', { start: 0, end: 1 }, paceCtx(fakeGate()))
+      .then(() => null, (e) => e)
+    expect(err).toMatchObject({ code: '14500', kind: 'internal', mayHaveApplied: true })
+    expect(callMock).toHaveBeenCalledTimes(1)
+    expect(waits).toEqual([])
+    expect(penalize, '14500 不是限频证据，不该写冷却行').not.toHaveBeenCalled()
+  })
+
+  it('对照：同形态但**不带**标记（读端点限频）照旧等待重放 —— 终止重放的条件是标记、不是端点名字', async () => {
+    callMock.mockRejectedValueOnce(remoteLimitError(5))
+      .mockResolvedValueOnce({ ok: true, payload: { ok: 1 } } as CallResult)
+    const res = await callPaced('statistic.overview', {}, paceCtx(fakeGate()))
+    expect(res.payload).toEqual({ ok: 1 })
+    expect(callMock).toHaveBeenCalledTimes(2)   // 未标记 = 执行独立，重放安全
+    expect(waits).toEqual([6_000])
+  })
+})

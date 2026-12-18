@@ -15,6 +15,7 @@ import { createDuckDbStore } from '../../src/store/duckdb.js'
 import { runTask } from '../../src/sync/engine.js'
 import { RateGate } from '../../src/sync/rate-gate.js'
 import { parseJsonl, parseExportFixture, unzipPasswordZip, runExportPipeline, type PipelineCtx } from '../../src/sync/tasks/pipeline.js'
+import { __setSleep as __setPaceSleep } from '../../src/sync/tasks/pace.js'
 import { SESSIONS_TASKS, taskById as sessionsById, assertFixtureGranularity } from '../../src/sync/tasks/sessions.js'
 import { __resetBuckets } from '../../src/core/http.js'
 import { tableByName } from '../../src/store/schema.js'
@@ -467,6 +468,61 @@ describe('runExportPipeline —— 四步流水线 mock', () => {
       await store.close()
     } finally {
       vi.unstubAllGlobals()
+    }
+  })
+
+  // audit4 P1（端到端请求计数回归）：`export.session` 是 sync 域唯一 dangerous=true 的端点。
+  // create 请求被服务端处理后返回限频/14500 时，错误带 `mayHaveApplied: true` —— 任务层
+  // `callPaced` 与引擎层 `isTransient` 都必须据此终止自动重放，否则一次用户确认会变成
+  // 两次导出任务创建（服务端已建任务、响应被限频/系统繁忙截断是最容易触发的形态）。
+  it('audit4 P1：create 返回业务限频 14009（危险接口、已发出后）→ 整条流水线只发一次请求且保留执行标记', async () => {
+    const waits: number[] = []
+    __setPaceSleep(async (ms) => { waits.push(ms) })
+    const fetchMock = vi.fn()
+      .mockImplementation(() => Promise.resolve(new Response(JSON.stringify({
+        code: 14009, message: 'server said no',   // 中性 message：不走「措辞命中限频」的旁路，钉死 14009 码路径
+      }), { status: 200, headers: { 'content-type': 'application/json' } })))
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const store = await fresh()
+      const err = await runExportPipeline({ start: 0, end: DAY }, pipeCtx(store, {
+        credentials: { appKey: APP_KEY, appSecret: 'test-secret' },
+        fetchZip: async () => new Uint8Array(),
+        pollIntervalMs: 0,
+      })).then(() => null, (e) => e)
+      expect(err).toMatchObject({ code: '14009', kind: 'rate_limit', mayHaveApplied: true })
+      expect(fetchMock, '一次副作用就是一次请求：任务层 callPaced 不得重放').toHaveBeenCalledTimes(1)
+      expect(waits, '不等待 —— 等待只为重放服务').toEqual([])
+      await store.close()
+    } finally {
+      vi.unstubAllGlobals()
+      __setPaceSleep(async () => {})
+    }
+  })
+
+  it('audit4 P1：create 返回 14500（internal、已发出后）→ 同样只发一次且保留执行标记', async () => {
+    const waits: number[] = []
+    __setPaceSleep(async (ms) => { waits.push(ms) })
+    const fetchMock = vi.fn()
+      .mockImplementation(() => Promise.resolve(new Response(JSON.stringify({
+        code: 14500, message: '系统繁忙',
+      }), { status: 200, headers: { 'content-type': 'application/json' } })))
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const store = await fresh()
+      const err = await runExportPipeline({ start: 0, end: DAY }, pipeCtx(store, {
+        credentials: { appKey: APP_KEY, appSecret: 'test-secret' },
+        fetchZip: async () => new Uint8Array(),
+        pollIntervalMs: 0,
+      })).then(() => null, (e) => e)
+      expect(err).toMatchObject({ code: '14500', kind: 'internal', mayHaveApplied: true })
+      expect(fetchMock, '任务层不重放；引擎层的整窗重放由 isTransient 判据挡（engine.test.ts）')
+        .toHaveBeenCalledTimes(1)
+      expect(waits).toEqual([])
+      await store.close()
+    } finally {
+      vi.unstubAllGlobals()
+      __setPaceSleep(async () => {})
     }
   })
 })

@@ -621,6 +621,47 @@ describe('失败窗有界重试（B 中-3）', () => {
     expect(r.gaps.map((g) => g.reason)).toEqual(['fetch_failed'])
     await store.close()
   })
+
+  // audit4 P1（引擎侧）：`isTransient` 对 `retryable:true` 的 internal（14500）原本直接
+  // 放行，引擎包裹的整窗重放（fetchWithFakeEmptyRetry）会把包含 export.session create
+  // 的流水线整段再跑一遍 —— 会话任务假空重试还会再翻一倍。带 `mayHaveApplied: true`
+  // 的失败必须一次都不重试，且标记要透到 gap 之外、原样上抛给运行层。
+  it('执行标记（mayHaveApplied）终止引擎重试：internal/14500 只发一次（audit4 P1）', async () => {
+    const store = await fresh()
+    let calls = 0
+    const t = fakeTask({
+      fetch: async () => {
+        calls++
+        throw Object.assign(new Error('系统繁忙'), {
+          code: '14500', kind: 'internal', retryable: true, mayHaveApplied: true,
+        })
+      },
+    })
+    const r = await runTask(t, ctx(store, { sleep: async () => {} }))
+    expect(r.status).toBe('partial')
+    expect(calls, '标记优先于 retryable 判据：绝不第二次执行（可能建出第二个导出任务）').toBe(1)
+    expect(r.gaps.map((g) => g.reason)).toEqual(['fetch_failed'])
+    await store.close()
+  })
+
+  it('执行标记终止引擎重试：同样标记在假空重试的判空路径也不翻倍（fetchWithFakeEmptyRetry 不再二次 fetch）', async () => {
+    const store = await fresh()
+    let calls = 0
+    const t = fakeTask({
+      fetch: async () => {
+        calls++
+        if (calls === 1) return { rows: [], apiCount: 1 }   // 触发假空重试的第二次 fetch
+        throw Object.assign(new Error('系统繁忙'), {
+          code: '14500', kind: 'internal', retryable: true, mayHaveApplied: true,
+        })
+      },
+    })
+    const r = await runTask(t, ctx(store, { sleep: async () => {} }))
+    expect(r.status).toBe('partial')
+    expect(calls).toBe(2)   // 假空重试一次 + 标记失败后不再进 withRetries 预算
+    expect(r.gaps.map((g) => g.reason)).toEqual(['fetch_failed'])
+    await store.close()
+  })
 })
 
 describe('store_locked 撞锁重试（B 中-4，spec §6.3）', () => {

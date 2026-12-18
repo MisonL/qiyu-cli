@@ -85,13 +85,25 @@ export async function callPaced(endpointId: string, body: unknown, ctx: PaceCtx,
   try {
     return await call(byId(endpointId), body, { credentials: ctx.credentials })
   } catch (e) {
-    const err = e as { code?: string; kind?: string; retryAfter?: { seconds?: number } }
+    const err = e as {
+      code?: string; kind?: string; mayHaveApplied?: boolean
+      retryAfter?: { seconds?: number }
+    }
     // ⚠️ 本地限频也是 kind=rate_limit（http.ts 在同一处抛出，只有 code 区分）——
     // 必须按 code 分辨，否则会为纯进程内冷却写持久化冷却行（跨进程拦住不该拦的调用）。
     const isLocal = err.code === 'local_rate_limit'
     const isRemote = err.kind === 'rate_limit' && !isLocal
-    if ((!isLocal && !isRemote) || attempt >= MAX_PACE_ATTEMPTS) throw e
     const seconds = err.retryAfter?.seconds ?? 30
+    // ⚠️ 执行标记**优先于一切自动重试**（audit4 P1）：危险接口请求已发出后的失败带
+    // `mayHaveApplied: true`（`QiyuError.mayHaveApplied`），此时请求可能已被服务端执行，
+    // 等待后重放同一写请求会把一次副作用变成两次（export.session create → 14009 →
+    // 自动重放 = 可能建出两个导出任务）。远端限频的证据仍要落闸门（冷却行拦下一次
+    // acquire，「宁可慢」），但只去掉等待与重放；同步的 14500（internal）没有冷却可写。
+    if (err.mayHaveApplied === true) {
+      if (isRemote && ctx.gate) await ctx.gate.penalize(endpointId, seconds)
+      throw e
+    }
+    if ((!isLocal && !isRemote) || attempt >= MAX_PACE_ATTEMPTS) throw e
     // 远端限频是证据：写进持久化闸门（闸门不在 ctx —— verify 等直调 fetch 的路径 ——
     // 退化为纯等待，语义仍是「宁可慢」）。键是 endpoint id，同路径任务共享这一行。
     if (isRemote && ctx.gate) await ctx.gate.penalize(endpointId, seconds)

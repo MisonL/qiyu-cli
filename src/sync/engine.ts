@@ -295,6 +295,10 @@ async function withRetries<T>(ctx: RunCtx, op: () => Promise<T>,
  *     前提才成立；改 core 的重试覆盖面时必须一并回来核对这条注释。
  *   · 限频（kind=rate_limit）不在此列 —— 任务层 callPaced 已有自己的等待预算，
  *     引擎层再等一轮只会把冷却乘起来（限频靠冷却解决，不靠重试）；
+ *   · 带执行标记的失败不在此列（audit4 P1）—— `mayHaveApplied: true` 表示请求**可能
+ *     已被服务端执行**（见 `QiyuError.mayHaveApplied`），引擎重放整条 fetch 会把一次
+ *     副作用变成两次（会话任务的 fetch 内含 `export.session` 的 create）；任务层
+ *     `callPaced` 已先终止自动重放，此处是第二层（引擎包裹的整窗重放）。
  *   · 本地参数错误（usage）、配对核对结论（count_mismatch）、任务层自抛的形态漂移
  *     都没有 retryable 标记 → 不重试（重试必然同结论）。
  * 于是引擎重试真正覆盖的是 core 无法归类/无法重试的那一类：撞锁（store_locked）
@@ -323,7 +327,7 @@ const safeStringField = (e: unknown, field: 'code' | 'kind' | 'hint'): string | 
     return undefined
   }
 }
-const safeBoolField = (e: unknown, field: 'retryable'): boolean | undefined => {
+const safeBoolField = (e: unknown, field: 'retryable' | 'mayHaveApplied'): boolean | undefined => {
   if (e === null || (typeof e !== 'object' && typeof e !== 'function')) return undefined
   try {
     const v = (e as Record<string, unknown>)[field]
@@ -337,6 +341,9 @@ const safeKindOf = (e: unknown): string | undefined => safeStringField(e, 'kind'
 const isRetiredFailure = (e: unknown): boolean => safeCodeOf(e) === 'store_retired'
 
 function isTransient(e: unknown): boolean {
+  // 执行标记排在**所有**其它判据之前（audit4 P1）：带标记的失败连 `store_locked` 都不该
+  // 换第二次尝试 —— 重放包裹的 fetch 可能把一次已执行的写变成两次。
+  if (safeBoolField(e, 'mayHaveApplied') === true) return false
   if (isRetiredFailure(e)) return false
   const kind = safeKindOf(e)
   if (kind === 'store_locked') return true

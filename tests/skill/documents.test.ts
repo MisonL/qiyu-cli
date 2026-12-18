@@ -166,14 +166,36 @@ describe('skill 文档', () => {
         file: 'errors.md',
         pattern: /`may_have_applied: true` 时「重试」这个词不安全/,
       },
+      // audit4 P2：契约 13 的正文载体不止 errors.md —— SKILL.md 的 kb 写族与 ticket 写族
+      // 各有一条执行标记纪律。只登记 errors.md 一条时，删掉 SKILL.md 里任一条纪律仍全绿，
+      // 「结构标记与契约号绑定」对这两段正文失去判别力。每个载体各登记一条（同 since）。
+      {
+        since: 13,
+        name: 'may_have_applied：SKILL.md 知识库写族纪律（服务端处理中失败、先只读确认再决定是否重发）',
+        file: 'SKILL.md',
+        pattern: /服务端处理中失败，可能已执行；发送前被本地令牌桶挡下的 `local_rate_limit` 不带/,
+      },
+      {
+        since: 13,
+        name: 'may_have_applied：SKILL.md 工单写族纪律（按 error.endpoint 用只读命令确认后再决定是否重发）',
+        file: 'SKILL.md',
+        pattern: /先按 `error\.endpoint` 用只读命令确认状态/,
+      },
     ]
 
-    it('标记条数 == 契约号 - 1（版本 1 为初版，无标记）', () => {
+    it('每个契约版本（2..当前）至少有一条结构标记，且不出现越界版本号', () => {
+      // audit4 P2：契约 13 起一个版本可以有**多条**载体标记（errors.md + SKILL.md 的
+      // kb/ticket 写族），所以判据从「标记条数 == 契约号 - 1」改为「覆盖的版本集合 ==
+      // 2..契约号」。增了契约号要补该版本的标记；补了标记却没递增号 → 越界 max > 契约号 → 红。
+      const versions = new Set(STRUCTURAL_MARKERS.map((m) => m.since))
       expect(
-        STRUCTURAL_MARKERS.length,
+        Math.max(...versions),
         '正文结构标记与 SKILL_CONTRACT_VERSION 脱节：加了协议段落要递增契约号，'
         + '增了契约号要在 STRUCTURAL_MARKERS 里补一条对应标记',
-      ).toBe(SKILL_CONTRACT_VERSION - 1)
+      ).toBe(SKILL_CONTRACT_VERSION)
+      for (let v = 2; v <= SKILL_CONTRACT_VERSION; v++) {
+        expect(versions.has(v), `契约版本 ${v} 缺少结构标记（每个版本至少要有一条）`).toBe(true)
+      }
     })
 
     it.each(STRUCTURAL_MARKERS)('契约 ≥ $since 的标记「$name」确实在正文里', ({ file, pattern }) => {
