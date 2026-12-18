@@ -322,11 +322,15 @@ export const DB_ARG_PLACEHOLDER = '<连接串>'
  *
  * hint 是给 Agent **逐字执行**的动作：占位符不说明，Agent 可能真的执行
  * `--db '<连接串>'` —— 不带 backend 时会在 HOME 下建出一个垃圾库，带 backend 时
- * 得到「连接串必须以 postgres:// 开头」的用法错误。与 `SQL_ARG_REPLACE_NOTE`
+ * 得到「连接串必须以 postgres://（或 mysql://）开头」的用法错误。与 `SQL_ARG_REPLACE_NOTE`
  * 同一先例：凡是 hint 里放占位符，就必须把「整段替换」说出来。
+ * ⚠️ 同时覆盖 PostgreSQL 与 MySQL（Codex recheck12 P2）：`redactConnString` 对
+ * `postgres(ql)://` 与 `mysql://` 一视同仁，`storeLocationOf` / `storeLocationFromFlags`
+ * 两种 scheme 都会产出 `dbArg` —— 只写 "PostgreSQL 连接串" 会把 MySQL 用户指向错误
+ * 的 URI 形态。
  */
 export const DB_ARG_REPLACE_NOTE =
-  "`'<连接串>'` 要整段替换成你真实的 PostgreSQL 连接串（含密码，按你的 shell 规则引号化），不要逐字执行"
+  "`'<连接串>'` 要整段替换成你真实的数据库连接串（`postgres://` 或 `mysql://` 开头，含密码，按你的 shell 规则引号化），不要逐字执行"
 
 /**
  * 诊断文本里的占位符统一补契约（唯一实现点）：hint / 各类 warning 共用。

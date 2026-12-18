@@ -90,7 +90,7 @@ describe('成功输出', () => {
   it('三个诊断载体（warnings / warning / mask_warnings）里的 <连接串> 都附替换契约，且不触碰 data', () => {
     // 2026-12-04 终审 P2：载体有三个键，只处理 warnings 会让 resolve 的 not_found
     // （单数）与 query 的脱敏诊断（mask_warnings）漏掉契约。
-    const NOTE = '真实的 PostgreSQL 连接串'
+    const NOTE = '真实的数据库连接串'
     const cmd = "qiyu db tables --db '<连接串>'"
     ok({ rows: [{ hint: cmd }] }, {
       warnings: [cmd],

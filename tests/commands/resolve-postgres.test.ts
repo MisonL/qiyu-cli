@@ -74,7 +74,7 @@ describePg('resolve not_found（postgres）：单数 meta.warning 的占位符�
     expect(parsed.meta.not_found).toBe(true)
     expect(parsed.meta.warning).toContain('<连接串>')
     // 只属于 DB_ARG_REPLACE_NOTE 的串（warning 里没有 SQL note，这条断言直接钉住 DB 契约）
-    expect(parsed.meta.warning).toContain('真实的 PostgreSQL 连接串')
+    expect(parsed.meta.warning).toContain('真实的数据库连接串')
     expect(out).not.toContain(pw)
     expect(out).not.toContain(encodeURIComponent(pw))
   })

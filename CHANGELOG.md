@@ -85,6 +85,12 @@
   skill 正文契约 13→14：`errors.md` 的 `store_locked` 行补写该例外（覆盖补记缺口 / 清写者锁 /
   汇总读库三处顶掉路径）、重试总则的标记载体枚举由三者改四者（旧正文把 `store_locked`
   写成无条件「退避后重试」）。
+- **含密码连接串的占位符替换契约同时覆盖 MySQL**（2026-12-19 第五轮复评 Codex recheck12 P2）：
+  `DB_ARG_REPLACE_NOTE` 原文写「真实的 PostgreSQL 连接串」，但 `redactConnString` /
+  `storeLocationOf` 对 `mysql://` 同样产出 `<连接串>` 占位符 —— MySQL 用户按契约替换会得到
+  跑不通的 URI 形态（`mysql 后端的连接串必须以 mysql:// 开头`）。契约文案改为「真实的数据库
+  连接串（`postgres://` 或 `mysql://` 开头）」；`sync run` 缺口截断指路的回归用例同时覆盖
+  PostgreSQL 与 MySQL 两种连接串，并钉住旧文案不得复现。
 - **README 补齐「写入非 default 档 + 定时同步」的可复制路径**（2026-12-18 第四轮审计 P2）：
   `sync install --profile <档>` 显式固定档位（写进调度命令），并写明环境凭证不写进
   plist/unit、launchd 不继承交互 shell 变量，且环境凭证与 `--profile`/`QIYU_PROFILE` 并用是

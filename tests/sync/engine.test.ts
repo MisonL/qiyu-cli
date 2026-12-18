@@ -1904,11 +1904,13 @@ describe('执行标记不得被次生 Store 失败顶掉（Codex recheck9 P1 / C
   })
 
   it('截断的指路命令复现本次库选择，脱敏连接串走占位符 + 替换契约（CR recheck12 minor）', async () => {
-    // 两个形态：普通文件库——定位三件套原样进命令；含密码连接串——--db 用占位符
-    // （`***` 假密码跑不通）并随文附上替换契约（output.ts 的 withDbArgContract）。
+    // 三个形态：普通文件库——定位三件套原样进命令；含密码连接串（PostgreSQL / MySQL）——
+    // --db 用占位符（`***` 假密码跑不通）并随文附上替换契约（output.ts 的
+    // withDbArgContract）。契约文案不得只写 PostgreSQL（Codex recheck12 P2）：
+    // mysql:// 同样走 redactConnString/dbArg，MySQL 截断路径的 note 必须点得到 MySQL。
     const { DB_ARG_REPLACE_NOTE } = await import('../../src/output.js')
     const cases: Array<{
-      loc: NonNullable<RunCtx['storeLocation']>; want: string; extra?: string
+      loc: NonNullable<RunCtx['storeLocation']>; want: string; extra?: string; note?: RegExp
     }> = [
       {
         loc: { db: '/tmp/qiyu-ev/q.duckdb', profileFlag: 'work', backendFlag: 'duckdb' },
@@ -1918,9 +1920,16 @@ describe('执行标记不得被次生 Store 失败顶掉（Codex recheck9 P1 / C
         loc: { db: 'postgres://u:***@h/db', dbArg: '<连接串>', backendFlag: 'postgres' },
         want: "qiyu sync status --db '<连接串>' --backend postgres 的 gaps",
         extra: DB_ARG_REPLACE_NOTE,
+        note: /真实的数据库连接串（`postgres:\/\/` 或 `mysql:\/\/` 开头/,
+      },
+      {
+        loc: { db: 'mysql://u:***@h/db', dbArg: '<连接串>', backendFlag: 'mysql' },
+        want: "qiyu sync status --db '<连接串>' --backend mysql 的 gaps",
+        extra: DB_ARG_REPLACE_NOTE,
+        note: /真实的数据库连接串（`postgres:\/\/` 或 `mysql:\/\/` 开头/,
       },
     ]
-    for (const { loc, want, extra } of cases) {
+    for (const { loc, want, extra, note } of cases) {
       const store = await fresh()
       const restore = lockSpan(store, 10, 3)
       try {
@@ -1945,6 +1954,11 @@ describe('执行标记不得被次生 Store 失败顶掉（Codex recheck9 P1 / C
         expect(e!.message, '不得给裸命令').not.toMatch(/见 qiyu sync status 的 gaps/)
         if (extra !== undefined) {
           expect(e!.message, '占位符必须带替换契约').toContain(extra)
+          expect(e!.message, '契约文案要点名数据库类型（不得只写 PostgreSQL）').toMatch(note!)
+          expect(e!.message, '旧文案（只写 PostgreSQL 连接串）不得再出现')
+            .not.toMatch(/真实的 PostgreSQL 连接串/)
+        } else {
+          expect(e!.message, '普通路径不带占位符契约').not.toContain(DB_ARG_REPLACE_NOTE)
         }
       } finally {
         restore()
