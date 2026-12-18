@@ -530,6 +530,11 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
     db: parsed.values.get('--db'), profile: parsed.values.get('--profile'), backend: parsed.values.get('--backend'),
   })
 
+  // 发送出口的 endpoint 来源（2026-12-18 审计 P2）：外层 catch 调 `mapThrownToExit` 时
+  // 必须带上 spec —— kb 写族的 failTagged 带 spec，错误信封有 `error.endpoint`；本族此前
+  // 不带，同一协议两族两种信封，而 SKILL ⑤/errors.md 的复核第一步就是「按 error.endpoint
+  // 选只读命令」。byId 之前（构造/解析阶段）抛的错仍拿不到 spec → 行为与现状一致。
+  let sendSpec: EndpointSpec | undefined
   try {
     let built: Built | { exit: number }
     try {
@@ -556,6 +561,7 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
     }
 
     const spec = byId(s.endpoint)
+    sendSpec = spec
     // 门禁的唯一实现点：未给 --yes 时这里抛 needsConfirmation —— body 已构造，但不发请求。
     try {
       assertConfirmed(spec, parsed.bools.has('--yes'))
@@ -618,7 +624,7 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
       unverified_endpoint: true,
     })
   } catch (e) {
-    return mapThrownToExit(e)
+    return mapThrownToExit(e, sendSpec)
   } finally {
     if (ctx.session !== undefined) await ctx.session.close()
   }

@@ -444,6 +444,8 @@ Agent 拿到的是 405/404 或 302+HTML，这正是触发"漫长的自我调试"
 > **⚠️ 那个 404 body 是通用的未知路由响应，而不是该接口的特征。** `/openapi/zzz/not/a/path` 和 `/openapi/robot/nope` 返回**完全相同**的 5 键 Spring body（`timestamp,status,error,message,path`），其中 `path` 回显请求路径。→ 错误层应把"5 键 Spring 404"普遍视为**路由未找到**，不得为 `transferHuman` 做特判。
 >
 > **⚠️ 但这个 5 键 body 形状是 Spring Boot `BasicErrorController` 的通用错误响应，不专属于 404。**（2026-10-02 记录）同一形状也会出现在 500/503/401/403 等**所有**错误状态码上，只有 `status` 字段的值不同。因此错误层**不能只按 body 形状判定** —— 必须读 `status` 的值：`404` → 路由未找到；`5xx`/`429` → 瞬时故障（可退避重试）；`401`/`403` → 鉴权/权限问题。若只按形状把一切 5 键 body 都当 404（或都当"未知"），一个本该重试的 5xx 会被判成永久失败。
+>
+> ⚠️ **2026-12-18 更正：上句的「`5xx`/`429` → 瞬时故障（可退避重试）」已过期两次。** 现状（`errors.ts` 的 classify 与 `http.ts` 的出口）：`429` 自 2026-11-04 起**不再并入 5xx** —— 归 `rate_limit`，附 `retry_after` 与来源标注、**不进**自动重试预算；`5xx` 归 `network`，读接口走 core 重试预算、**危险接口不自动重试**并带 `may_have_applied: true`（2026-12-17 起危险 429 同样带 —— 网关可能在转发后合成 429，「一定未执行」不成立，CodeRabbit PR #65）。危险接口的一切可重试失败都带该标记（2026-12-18 收口为「危险且可重试」判据，含 14500 的 `internal`）。消费者口径以 `src/skill/qiyu/errors.md` 为准。
 
 **`/openapi` 根路径**：`/openapi` 和 `/openapi/` 均返回 **404**，**不存在 API 目录／自描述入口**。
 

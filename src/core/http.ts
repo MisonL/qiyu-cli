@@ -265,6 +265,11 @@ const DANGEROUS_NETWORK_HINT =
   '危险接口的网络故障**不会被自动重试** —— 请求可能已被服务端执行，重发会再执行一次。' +
   '请先用只读接口确认当前状态，再决定是否重新调用'
 
+/** 危险接口 + 其余可重试分类（2026-12-18 审计 P1：14500 的 internal/retryable:true）的提示。 */
+const DANGEROUS_APPLIED_HINT =
+  '危险接口的这类可重试失败**不会被自动重试** —— 请求已到达服务端业务层，可能已被执行或部分执行，' +
+  '重发会再执行一次。请先用只读接口确认当前状态（按 error.endpoint 选命令），确认没生效再决定是否重新调用'
+
 /** 一次网络重试的退避（与 14003 重签重试**不共用**预算，见 call() 里的两个计数器）。 */
 const networkBackoffMs = (attempt: number): number => 300 * 2 ** attempt
 
@@ -584,17 +589,24 @@ export async function call(
 
     if (!norm.ok) {
       const err = classify(norm.code, norm.messageText)
+      // ⚠️ **服务端可控字段的统一脱敏点**（2026-12-18 审计）：放在 classify 产出的错误
+      // 被任何分支消费**之前**，而不是复制到各出口（同一份规则只许一个实现点）。
+      //   · `message`：classify 内部只过 `redactInternal`（清 32 位小写 hex 与 Java 类名），
+      //     凭证值与 40 位 checksum 签名的清除在外层 `redact` —— 网关回显签名 URL 时，
+      //     签名配同请求 body/time 可在有效窗内重放（CodeRabbit PR #58 的坑位）。
+      //   · `code`：来自 `String(o.code ?? 'unknown')` / Spring body 的 `String(o.status)`，
+      //     同样是服务端可控的任意串 —— 此前只有 fail() 的控制字符净化，没有凭证脱敏。
+      // 各出口只需把 `err` 复制进 Error；引入新出口时记住 PR #58 的教训：**外部字节排在
+      // 覆盖侧之后**（`err.message` 会冲掉 `new Error(文案)` 与先写的脱敏结果）。
+      Object.assign(err, { message: redact(err.message, creds), code: redact(err.code, creds) })
       // ⚠️ 危险接口 + 网络类失败（Spring 错误体里的 429/5xx 会经 classify 归成 network）
       // 必须与另外三支同口径收窄（2026-11-02 修）：Spring JSON 与网关 HTML 是**同一次
       // 故障的两种载体**，此前只有 HTML 载体被收窄，Spring 载体的 `message.send` 仍收到
       // 「服务端/网关瞬时故障，请退避后重试」—— Agent 照着重试就是二次执行。
       // 只改 hint/文案，`retryable` 仍为 true（由 Agent 决定是否重新确认，与其它三支一致）。
-      // ⚠️ message 必须放在**最后**并过 `redact`（CodeRabbit PR #58）：`Object.assign`
-      // 右覆盖左，写成 `Object.assign(new Error(文案), err)` 会让 `err.message`（含原始
-      // 凭证回显）把文案和脱敏结果一起冲掉 —— 与下面通用出口同一条坑。
       if (spec.dangerous && err.kind === 'network') {
         throw Object.assign(new Error(), err, {
-          message: redact(err.message, creds), hint: DANGEROUS_NETWORK_HINT, mayHaveApplied: true as const,
+          hint: DANGEROUS_NETWORK_HINT, mayHaveApplied: true as const,
         })
       }
       // 危险接口 + Spring JSON 限流（classify 把 `code:429` 归 rate_limit，与 HTML 载体
@@ -603,14 +615,20 @@ export async function call(
       // 仍走 decorateRateLimit 保留 retry_after，然后立即抛出（限流不进重试预算）。
       if (spec.dangerous && err.kind === 'rate_limit') {
         decorateRateLimit(err, spec, parseRetryAfterSeconds(res.headers.get('retry-after'), now()))
-        // 与上面的危险 network 分支同构：new Error 包一层（classify 产的是普通对象，
-        // failTagged/mapThrownToExit 虽按结构读，其余出口都是 Error 实例 —— 不破例）、
-        // message 放最后并过 redact。⚠️ 提前抛出会绕过通用出口的 redact：
-        // classify 内部的 redactInternal 只清 32 位小写 hex，40 位 checksum 签名的
-        // 清除在外层 redact（credentials.ts）—— 网关在 429 报文里回显签名 URL 时，
-        // 签名配同请求 body/time 可在有效窗内重放（2026-12-18 双路评审同判 P1）。
+        throw Object.assign(new Error(), err, { mayHaveApplied: true as const })
+      }
+      // ⚠️ **判据按「危险且可重试」收口，不按 kind 点名**（2026-12-18 审计 P1）：上一轮
+      // 按 kind 补了 429，这次仍漏了 14500 —— `classify` 对「Internal Error, retry later」
+      // 「Unexpected internal error」与未细分内部错误返回 `internal/retryable:true`
+      // （errors.ts 的 14500 两支）。请求已到达业务层、服务端在处理中失败 —— 执行状态
+      // 与网络故障同类未知，标记缺席就会被机器读成「与执行无关、可安全重试」并重发一次
+      // 写操作。不可重试的分类（param/auth 等执行前拒绝）仍**不**带标记 —— errors.md 的
+      // 「缺席 = 与请求执行无关」对它们恰好成立。network/rate_limit 两支已在上面抛出，
+      // 这里兜住其余一切可重试分类（含将来新增的 kind —— 枚举 kind 就一定会漏下一支）。
+      if (spec.dangerous && err.retryable) {
         throw Object.assign(new Error(), err, {
-          message: redact(err.message, creds), mayHaveApplied: true as const,
+          hint: err.hint ? `${DANGEROUS_APPLIED_HINT} ${err.hint}` : DANGEROUS_APPLIED_HINT,
+          mayHaveApplied: true as const,
         })
       }
       // 冷却秒数由**限频表**决定，不由分派器猜 —— 实测冷却随接口变化
@@ -620,17 +638,16 @@ export async function call(
       // ⚠️ 瞬时 5xx（Spring JSON 载体）也走 core 的重试预算，与上面四条网络分支
       // 共用 `networkAttempts` —— 同一个 502 不该因为"代理回 HTML 还是 Spring JSON"
       // 而一个重试、一个不重试。危险接口已在上面的分支提前抛出不重试。
-      // 429 不在其中：它归 rate_limit（未执行、需按冷却等待），不自动重试。
+      // 429 不在其中：它归 rate_limit（通常执行前拒绝 —— 网关可能在转发后合成，
+      // 危险接口因此带执行标记），需按冷却等待，不自动重试。
       if (err.kind === 'network' && !opts.noRetry && networkAttempts < 2) {
         await sleep(networkBackoffMs(networkAttempts))
         acquireToken()
         networkAttempts++
         continue
       }
-      // ⚠️ message 必须放在**最后** —— Object.assign 是右覆盖左，
-      // 若写成 Object.assign(new Error(redact(...)), err)，err.message 会把
-      // 脱敏结果原样冲掉，脱敏形同虚设。
-      throw Object.assign(new Error(), err, { message: redact(err.message, creds) })
+      // `message`/`code` 已在 classify 之后统一脱敏（见上），这里只需包成 Error。
+      throw Object.assign(new Error(), err)
     }
     return repaired ? { ...norm, repaired: true } : norm
   }

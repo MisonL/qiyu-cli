@@ -124,7 +124,7 @@ qiyu sync status
   ③ `delete` 必须 `--confirm-delete <n>`（等于 `--knowledge-id` 个数，1..10 个且不重复）；`--yes` 的同一调用还必须带 `--confirm-snapshot <hash>`（取上一次 `needs_confirmation` 的 `error.snapshot_hash`）。确认后内容变化会再退出 4 并给出新 hash，**必须重新交给人类确认**；指纹只比对发送前重新读取的内容，N 次读取之间以及读取后到删除请求之间的并发修改检测不到（API 没有版本条件可检测，需租户侧串行维护）；确认与 `--yes` 重跑之间**不要切换 `QIYU_APP_KEY`/`QIYU_APP_SECRET`、不要改配置 defaultProfile、不要在环境凭证与文件凭证之间切换来源**——指纹不绑定环境凭证，同一 profileLabel 下换凭证仍可能匹配同一 hash，把删除发到另一租户的同一 robotId；成功输出的 `meta.result.status` 为 `ok` 才可断言删除结果，`unknown` 表示响应形状不可判定、**不得当作全部成功**，用 `qiyu kb search` / `qiyu kb detail` 复核；
   ④ 写前快照：`edit` / `edit-nosim` / `channel-answer` / `delete` 在发写请求前把 `getDetail` 原样载荷落盘到 `~/.qiyu/snapshots/`（可用环境变量 `QIYU_SNAPSHOT_DIR` 改目录；POSIX 上目录须 0700，权限过宽即拒写，**Windows 上权限位不生效、文件权限由父目录 ACL 决定**），**落盘失败即拒发**；本 CLI 对快照**只增不删**（每次实际发送写一份、同名内容重复确认时追加 `-2`/`-3` 后缀、绝不覆盖），空间需要清理时由人类删除旧文件（删快照不影响 CLI 功能）；成功输出的 `meta.snapshot` 已净化（控制字符显示为 `·`），`meta.snapshot_file` 指向的快照文件是**原值**（含客户内容，转述前当心）；
   ⑤ 时间字段只收绝对形态（`YYYY-MM-DD` 或完整 ISO 8601；拒绝 `7d` / `yesterday` 这类相对写法），`--effective-time` 与 `--failure-time` 必须成对且后者更晚；`getDetail` 不返回原有效期窗口，**两个都不给时服务端对原窗口怎么处理没有文档依据**（可能变成永久有效），需要保留窗口时先向人类说明，由人类给出原窗口的两个值并按同一对显式传入——`qiyu kb detail` 也只读 `getDetail`，**读不回窗口，不能用它复核**；
-  ⑥ 写端点响应信封从未实测：`ok:true` 只代表 HTTP 200 且宽松解包成功，写完**必须**用 `qiyu kb search` / `qiyu kb detail` 复核，并保持与写调用相同的凭证上下文——kb 读命令**不接受 `--profile`**：写时用了 `--profile <档>` 的，复核前显式设 `QIYU_PROFILE=<同一档>` 且不要同时设 `QIYU_APP_KEY`/`QIYU_APP_SECRET`；写时用环境凭证的保持这两个变量不变；**不要丢掉档位按默认档复核**（会查到另一租户、把成功写入误判为失败）；新增/修改/删除限频 1 次/秒（规则答案两条 10 次/秒），被限流按 `retry_after` 退避，不要连打。⑦ **写请求已发出后失败**是一个独立的状态（`kind: network`，以及危险接口被网关在转发后合成 429 时的 `kind: rate_limit`——两者都带 `error.may_have_applied: true`）：请求**可能已被服务端执行**，重发会再执行一次——`kb add` 会生成重复条目、`edit` 族会覆盖、`delete` 重跑会先因 getDetail 读空而整单拒发。此时**先只读确认**（`qiyu kb search --keyword <原问题>` / `qiyu kb detail`），确认没生效再决定是否重发，且重发仍须走完整人工确认（`--yes` 门禁）；不要把 `retryable: true` 当作可以重试的许可——两个字段看的是不同的问题（见 `errors.md`）。同理，`add` 重跑前查重是本命令唯一的去重手段（CLI 不做内容唯一性检查）。
+  ⑥ 写端点响应信封从未实测：`ok:true` 只代表 HTTP 200 且宽松解包成功，写完**必须**用 `qiyu kb search` / `qiyu kb detail` 复核，并保持与写调用相同的凭证上下文——kb 读命令**不接受 `--profile`**：写时用了 `--profile <档>` 的，复核前显式设 `QIYU_PROFILE=<同一档>` 且不要同时设 `QIYU_APP_KEY`/`QIYU_APP_SECRET`；写时用环境凭证的保持这两个变量不变；**不要丢掉档位按默认档复核**（会查到另一租户、把成功写入误判为失败）；新增/修改/删除限频 1 次/秒（规则答案两条 10 次/秒），被限流按 `retry_after` 退避，不要连打。⑦ **写请求已发出后失败**是一个独立的状态（危险接口的**可重试**失败都带 `error.may_have_applied: true`：`kind: network`、被网关转发后合成 429 的 `kind: rate_limit`、`kind: internal` 的 14500——服务端处理中失败，可能已执行）：请求**可能已被服务端执行**，重发会再执行一次——`kb add` 会生成重复条目、`edit` 族会覆盖、`delete` 重跑会先因 getDetail 读空而整单拒发。此时**先只读确认**（`qiyu kb search --keyword <原问题>` / `qiyu kb detail`），确认没生效再决定是否重发，且重发仍须走完整人工确认（`--yes` 门禁）；不要把 `retryable: true` 当作可以重试的许可——两个字段看的是不同的问题（见 `errors.md`）。同理，`add` 重跑前查重是本命令唯一的去重手段（CLI 不做内容唯一性检查）。
 - **知识库机器人语义读优先用 `qiyu kb answer` / `common` / `associate` / `hot` 四条只读命令（无 `--yes`），不要用 `api call` 手拼**。口径：
   `qiyu kb answer` 是完全匹配——多一个字都不命中，机器人会怎么答这个问题只由它支撑，空结果仍是退出码 0（`meta.not_found: true` + `meta.warning`），不代表没有相似知识；
   `qiyu kb common`（咨询引导常用问题）与 `qiyu kb associate`（按访客输入关联问题）是引导/推荐，不是答复承诺；空载荷/空报文仍是退出码 0（`meta.not_found: true` + `meta.warning`），表示没有配置或没有关联到问题——不等于问题没有标准答案；
@@ -152,8 +152,9 @@ qiyu sync status
   用环境凭证（`QIYU_APP_KEY`/`QIYU_APP_SECRET`）的，复核时保持环境变量不变。读族
   search/get/logs 的 `--profile` **仅凭证选档**（不读写本地库），与写命令的选档语义对齐——
   换了档等于换了租户，会查不到刚写的工单或查到别人的。
-  ⑤ **写请求已发出后失败**（`kind: network`，或危险接口的 `kind: rate_limit`——两者都带
-  `error.may_have_applied: true`）：请求可能已被
+  ⑤ **写请求已发出后失败**（危险接口的**可重试**失败都带 `error.may_have_applied: true`：
+  `kind: network`、`kind: rate_limit`（网关可能在转发后合成 429）、`kind: internal`
+  （14500 = 业务层处理中失败））：请求可能已被
   服务端执行，重发会再执行一次——先按 `error.endpoint` 用只读命令确认状态（`ticket get`/`logs`），
   确认没生效再决定是否重发，且重发仍须走完整人工确认；不要把 `retryable: true` 当重试许可。
 - **会话实时查询优先用会话读族命令（`qiyu session get` 等 7 条，只读、无 `--yes`），不要用

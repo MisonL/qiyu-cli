@@ -444,8 +444,11 @@ describe('错误分类', () => {
     // body 形状识别、不区分 status 值 —— 所以 500/503 会带着 `code:'500'` 之类
     // 到达 classify。若没有这几个分支，它们会落到 default → unknown/不可重试，
     // 一个瞬时的 5xx 会被 Agent 直接放弃。
-    // ⚠️ 429 与 5xx 的副作用语义相反，必须分开（2026-11-04）：5xx 可能已执行 →
-    // network（危险接口提示"可能已执行"）；429 一定未执行 → rate_limit（附 retry_after）。
+    // ⚠️ 429 与 5xx 的副作用语义不同，必须分开（2026-11-04）：5xx 可能已执行 →
+    // network（危险接口提示"可能已执行"）；429 通常执行前拒绝 → rate_limit（附 retry_after）。
+    // ⚠️ 但「通常」≠「一定」（网关可能在转发后合成 429，CodeRabbit PR #65）—— 危险接口的
+    // 429 出口在 call() 里带 may_have_applied，见 http.test.ts 专用用例；classify 本身
+    // 不设该字段（执行不确定性是危险接口的出口属性，不是分类属性）。
     for (const s of ['500', '502', '503', '504']) {
       expect(classify(s, 'Internal Server Error'), `HTTP ${s}`)
         .toMatchObject({ kind: 'network', retryable: true })

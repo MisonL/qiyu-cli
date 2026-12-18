@@ -356,9 +356,10 @@ describe('call', () => {
     // 实测：网关返回 HTML 错误页时，res.json() 抛错。原先一律判 internal +
     // retryable:false —— Agent 会直接放弃，但这是**瞬时**故障，本该退避重试。
     //
-    // ⚠️ 429 与 5xx 的**副作用语义相反**（2026-11-04 修）：5xx 可能已执行业务逻辑，
-    // 429 是服务端在执行业务逻辑之前拒绝的限流（肯定没执行）。因此 429 归
-    // `rate_limit`（可重试 + 走 retry_after），不再套危险接口的「可能已执行」提示。
+    // ⚠️ 429 与 5xx 的**标准语义不同**（2026-11-04 修）：5xx 可能已执行业务逻辑，
+    // 429 通常是服务端在执行业务逻辑之前拒绝的限流 —— 但「通常」不是「一定」
+    // （网关可能在转发后合成 429；危险接口的 429 带 may_have_applied，见下方专用用例）。
+    // 因此 429 归 `rate_limit`（可重试 + 走 retry_after），不自动重试。
     // 两处载体的集合必须**语义**一致：http.ts（HTML）与 errors.ts（Spring JSON）
     // 都要把 429 划出 5xx 组 —— 否则同一状态码会因代理行为落到不同 kind。
     for (const status of [500, 502, 503, 504]) {
@@ -432,6 +433,55 @@ describe('call', () => {
     const read = await call(byId('ticket.search'), {}, { credentials: CREDS, noRetry: true }).catch((e) => e)
     expect(read).toMatchObject({ kind: 'rate_limit', retryable: true })
     expect(read.mayHaveApplied).toBeUndefined()
+  })
+
+  it('危险接口收到 14500 可重试内部错误：带 may_have_applied + 复核指引（2026-12-18 审计 P1）', async () => {
+    // 事故形态：写请求发出后服务端返回 HTTP 200 + {code:14500, message:'Internal Error,
+    // retry later'} —— classify 归 internal/retryable:true。上一轮按 kind 枚举补 429 的
+    // 标记，这支被漏掉：retryable:true + 标记缺席 = 机器按「与执行无关」直接重发一次写
+    // 操作；而 14500 恰恰是业务层处理中失败（可能已写入/部分执行）。判据收敛为「危险且
+    // 可重试」，三种措辞（retry later / Unexpected / 未细分兜底）走同一条出口。
+    for (const msg of ['Internal Error, retry later', 'Unexpected internal error', 'boom?? no match']) {
+      fetchMock.mockImplementationOnce(() => Promise.resolve(new Response(
+        JSON.stringify({ code: 14500, message: msg }),
+        { status: 200, headers: { 'content-type': 'application/json' } })))
+      const err = await call(byId('message.send'), { uid: 1 }, { credentials: CREDS, noRetry: true }).catch((e) => e)
+      expect(err, `14500「${msg}」`).toMatchObject({ kind: 'internal', retryable: true, mayHaveApplied: true })
+      expect(err.hint, '必须给只读复核指引').toMatch(/可能已被执行或部分执行/)
+      expect(err.hint).toMatch(/只读/)
+      expect(err, 'classify 产的是普通对象，出口必须包成 Error（其余出口同构）').toBeInstanceOf(Error)
+    }
+    // 反向对照①：同一条 14500 落在读接口 —— 重发最多多读一次，不得带执行标记。
+    fetchMock.mockImplementationOnce(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 14500, message: 'Internal Error, retry later' }),
+      { status: 200, headers: { 'content-type': 'application/json' } })))
+    const read = await call(byId('ticket.search'), {}, { credentials: CREDS, noRetry: true }).catch((e) => e)
+    expect(read.kind).toBe('internal')
+    expect(read.mayHaveApplied).toBeUndefined()
+    // 反向对照②：不可重试的分类（auth 等执行前拒绝）不带标记 —— 「缺席 = 与执行无关」
+    // 对它们恰好成立；收口判据是「危险且可重试」而不是无差别打标。
+    fetchMock.mockImplementationOnce(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 14001, message: 'appKey not exists' }),
+      { status: 200, headers: { 'content-type': 'application/json' } })))
+    const authErr = await call(byId('message.send'), { uid: 1 }, { credentials: CREDS, noRetry: true }).catch((e) => e)
+    expect(authErr).toMatchObject({ kind: 'auth', retryable: false })
+    expect(authErr.mayHaveApplied).toBeUndefined()
+  })
+
+  it('错误 code 字段也过凭证脱敏（2026-12-18 审计 P3：code 与 message 同为服务端可控串）', async () => {
+    // envelope 的 code 来自 `String(o.code ?? 'unknown')` —— 服务端可控任意串；此前只有
+    // message 过外层 redact，code 只过控制字符净化。夹具把 40 位 checksum 与非 hex 凭证
+    // 值放进 code（redactInternal 覆盖不到的形态，带病实现下断言必红）。
+    const checksum = 'e'.repeat(40)
+    const secretVal = 'secret-value-abc'
+    fetchMock.mockImplementationOnce(() => Promise.resolve(new Response(
+      JSON.stringify({ code: `weird-${checksum}-${secretVal}`, message: 'gateway echoed url' }),
+      { status: 200, headers: { 'content-type': 'application/json' } })))
+    const err = await call(byId('message.send'), { uid: 1 },
+      { credentials: { appKey: 'k'.repeat(32), appSecret: secretVal }, noRetry: true }).catch((e) => e)
+    expect(String(err.code), '40 位 checksum 签名必须从 code 里清掉').not.toContain(checksum)
+    expect(String(err.code), '凭证值必须从 code 里清掉').not.toContain(secretVal)
+    expect(String(err.code)).toContain('<已隐藏>')
   })
 
   it('限流 hint 三态：显式登记「无限频」的接口不得被说成「未登记」', async () => {
@@ -512,6 +562,10 @@ describe('call', () => {
       const err = await call(byId('message.send'), { uid: 1 }, { credentials: CREDS }).catch((e) => e)
       expect(attempts, '危险接口的 5xx 只该发一次请求').toBe(1)
       expect(err).toMatchObject({ kind: 'network', retryable: true })
+      // 执行标记（2026-12-18 复审 P2）：这一支此前只断言 kind/retryable/hint —— 删掉
+      // `mayHaveApplied` 测试照样绿，等于没有防线。两载体（HTML→http.ts 的 transient
+      // 危险分支、Spring JSON→classify 的 dangerous+network 分支）都必须带。
+      expect(err.mayHaveApplied, '危险接口 5xx 两载体必须带执行标记').toBe(true)
       // 必须与另外两支同源：不会被自动重试 + 先确认状态
       expect(err.hint, '危险接口 5xx 仍在对 Agent 说「退避重试」').toMatch(/不会.*重试/)
       expect(err.hint).toMatch(/确认当前状态/)
@@ -701,6 +755,24 @@ describe('call', () => {
       .rejects.toMatchObject({ kind: 'network', retryable: true })
     // 读接口必须真的重试（与 fetch 抛错那条分支同样走满预算）
     expect(attempts, 'body 读取失败也必须走网络重试预算').toBe(3)
+  })
+
+  it('危险接口的 body 读取失败：只发一次 + mayHaveApplied（2026-12-18 复审 P2 补断言）', async () => {
+    // 同一次故障的危险侧：响应头已到、body 读不完 —— 请求已发出，执行状态未知。
+    // 此前该分支（http.ts 的 isReadFailure && spec.dangerous）只断言过 kind 侧，
+    // 删掉 mayHaveApplied 不会有测试变红。
+    const bodyReadError = new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+    const fakeRes = {
+      status: 200,
+      text: () => Promise.reject(bodyReadError),
+    } as unknown as Response
+    let attempts = 0
+    fetchMock.mockImplementation(() => { attempts++; return Promise.resolve(fakeRes) })
+    const err = await call(byId('message.send'), { uid: 1 }, { credentials: CREDS }).catch((e) => e)
+    expect(attempts, '危险接口的 body 读取失败不自动重试').toBe(1)
+    expect(err).toMatchObject({ kind: 'network', retryable: true })
+    expect(err.mayHaveApplied, '危险接口 body 读取失败必须带执行标记').toBe(true)
+    expect(err.hint).toMatch(/确认当前状态/)
   })
 
   it('读体只用 res.text()，不再调用 res.json() —— 分类仍按异常类型', async () => {

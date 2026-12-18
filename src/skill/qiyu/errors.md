@@ -29,7 +29,7 @@
 | `kind: not_in_queue` | 业务状态，不是故障。按业务语义处理，不重试 |
 | `kind: pending` | 异步任务未完成（如会话导出轮询）。这是正常中间态——稍后再次轮询，不要判成失败 |
 | `kind: route_not_found` | 服务端没有这条路由。接口 id 写错，或 CLI 的接口注册表有误；重试无用，报告人类 |
-| `kind: internal` | 看 `retryable`：true 才退避重试；false 时按 message 的两种已知成因查参数（无效参数、翻页越界），重试无用 |
+| `kind: internal` | 看 `retryable`：false 时按 message 的两种已知成因查参数（无效参数、翻页越界），重试无用。⚠️ true 时**先看 `may_have_applied`**：它出现 = 这条来自危险接口（写操作）—— 服务端在处理中失败（如 `14500 Internal Error, retry later`），请求可能已被执行或部分执行，**不要重试**：先按 `error.endpoint` 用只读命令确认状态，确认没生效再走完整人工确认重发。`may_have_applied` 不出现才可退避重试（读接口，或执行前拒绝的失败） |
 | `kind: network` | 网络层故障（退出码 3）。检查网络后退避重试。⚠️ **先看 `may_have_applied`**：它是 `true` 时这条错误来自**危险接口**（写操作），请求**可能已被服务端执行**——重发会再执行一次（`kb add` 会产生重复条目；`edit` 族会覆盖；`delete` 会先因 getDetail 读空而拒发）。此时**不要重试**：先按 `error.endpoint` 用只读命令确认当前状态（kb 写族用 `qiyu kb search`/`kb detail`，工单写族用 `qiyu ticket get`），确认没生效再决定是否重发，且重发仍须走完整人工确认。`may_have_applied` 不出现 = 本次错误与请求执行无关（读接口的网络错误、或构造阶段失败），按本行正常退避重试 |
 | `kind: unknown` | 未分类错误。按 message 判断，不要盲目重试 |
 | `kind: needs_confirmation` | 危险操作等待确认（退出码 4）。**停下**，向人类复述该操作及其目标；**绝不自动追加 `--yes`**。工单写族（`qiyu ticket create` 等 10 条子命令）在本错误里带 `error.preview`——那是**将要发送**的完整请求体，显式给了 `--profile` 时另带 `error.profile`（本次选中的凭证档位；未出现时档位由 `QIYU_PROFILE`/默认档或环境凭证决定，确认前先核对当前环境）——复述它们并得到人类许可后才可重试；拿到 `ok:true` 后也要用只读接口复核工单状态（写端点信封从未实测）。知识库写族（`qiyu kb add` 等 5 条子命令）同样带 `error.preview`，显式给了 `--profile` 时另带 `error.profile`；`edit` / `edit-nosim` 另带 `error.snapshot` 与 `error.changes`（只列显式点名字段的旧→新），`channel-answer` 也带 `error.snapshot`（无 `changes`），`delete` 带 `error.snapshot` 与 `error.snapshot_hash`（`add` 没有写前读取，无 `snapshot`）——`delete` 的 `--yes` 重跑必须同时带 `--confirm-snapshot <hash>`（取上一轮 `error.snapshot_hash`），内容变化会再退出 4 给出新 hash、需重新确认；知识库成功输出里的 `meta.snapshot` 已净化、`meta.snapshot_file` 的快照文件是原值；`meta.result.status: unknown` 不得当作全部成功。知识库写端点信封同样从未实测，`ok:true` 后也必须用只读命令复核 |
@@ -64,4 +64,4 @@
 
 只在 `retryable` 为 true、`may_have_applied` 不出现、且动作本身安全（只读或幂等）时退避重试；
 `needs_confirmation`、`usage`、`param`、`auth` 类错误重试是浪费，危险操作重试是事故。
-`may_have_applied: true` 时「重试」这个词不安全：先只读确认，再走人工确认流程（见 `kind: network` 与 `kind: rate_limit` 行——两者都可能带这个标记）。
+`may_have_applied: true` 时「重试」这个词不安全：先只读确认，再走人工确认流程（见 `kind: network`、`kind: rate_limit` 与 `kind: internal` 行——三者都可能带这个标记）。

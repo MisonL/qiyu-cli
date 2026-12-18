@@ -135,6 +135,19 @@ describe('ticket —— 门禁与 preview', () => {
     expect(meta().endpoint).toBe('ticket.reply')
     expect(meta().applied).toEqual({ ticketId: 42, staffId: 1001, comment: '已处理', attachments: [] })
   })
+
+  it('发送后网络错误 → 退出 3，错误信封带 may_have_applied 与 endpoint（2026-12-18 审计 P2）', async () => {
+    // 事故形态：工单写族外层 catch 调 mapThrownToExit(e) 没传 spec —— 信封缺
+    // error.endpoint，而 SKILL ⑤/errors.md 的复核第一步是「按 error.endpoint 选只读
+    // 命令」。kb 写族（failTagged）有该字段，同一协议两族两种信封。
+    vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new Error('fetch failed', { cause: new Error('read ECONNRESET') }))))
+    expect(await ticketCommand(['reply', '--ticket-id', '42', '--staff', '1001', '--comment', 'x', '--yes'])).toBe(3)
+    const e = errorOf()
+    expect(e.kind).toBe('network')
+    expect(e.may_have_applied, '危险写族网络错误必须标 may_have_applied').toBe(true)
+    expect(e.endpoint, '复核指引按 error.endpoint 选命令，写族必须给').toBe('ticket.reply')
+    expect(e.unverified_endpoint).toBe(true)
+  })
 })
 
 describe('ticket —— 本地校验（触网前）', () => {

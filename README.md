@@ -550,7 +550,8 @@ qiyu query --custom-field '<问题类型字段名>' --month 2026-10 --timeout 30
 更不是解析失败。
 
 `meta.warnings` 是**全命令共用**的软告警通道（各命令 `field_notes` 不再逐条重复解释它）：
-只在非空时出现，数组，条目是字符串，或 `{kind, message}` 对象（`kind: "skill_drift"` = 本机
+多数命令只在非空时出现（查询命令族例外——它的 `meta` 恒含该键、可为空数组，见下文
+「查询命令的输出」），数组，条目是字符串，或 `{kind, message}` 对象（`kind: "skill_drift"` = 本机
 装的 skill 正文与当前 CLI 不配套，含义与动作见上文「兜底提示」）。它**不改变退出码、不影响
 `data`**；未知条目也要如实转述给人类，不要丢弃。
 
