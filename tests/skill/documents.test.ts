@@ -183,9 +183,9 @@ describe('skill 文档', () => {
       },
       {
         since: 14,
-        name: 'may_have_applied 载体扩到 store_locked：sync run 次生 Store 失败替换带标记主失败时信封仍带它',
+        name: 'may_have_applied 载体扩到 store_locked：sync run 次生 Store 失败替换带标记主失败时信封仍带它（kind 取次生失败归类）',
         file: 'errors.md',
-        pattern: /上抛的仍是 `kind: store_locked`，但信封带 `may_have_applied: true`/,
+        pattern: /上抛的信封带 `may_have_applied: true`——它的 `kind` 取\*\*顶掉它的那个\*\* Store 失败的归类/,
       },
       {
         since: 14,

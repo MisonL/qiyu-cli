@@ -39,7 +39,7 @@
   任务层与引擎层会各自再放一次（一次确认可能变成两次导出任务创建）。现在带
   `mayHaveApplied: true` 的失败在两层都不进自动重试（任务层仍写远程限频的冷却证据，但不等待、
   不重放）；回归测试钉住「只发一次请求且标记保留」（14009 与 14500，任务层、流水线、引擎三层）。
-- **同步引擎补齐「一次确认 = 一次副作用」缺口**（2026-12-18 第四轮复评 recheck8 P1×4 + recheck9 + recheck10 × CR 复审）：
+- **同步引擎补齐「一次确认 = 一次副作用」缺口**（2026-12-18 第四轮复评 recheck8 P1×4 + recheck9 + recheck10 + recheck11 × CR 复审）：
   ① 假空重试对「合法的空窗」重跑整段 fetch —— 危险端点任务（`sessions.export` 的 fetch 每次
   发起 `export.session` create）空窗会建出第二个服务端导出任务；判据从注册表 `dangerous` 派生
   （`taskHasDangerousEndpoint`），危险端点任务不做假空重试。② `callPaced` 在带标记的失败上仍
@@ -59,13 +59,27 @@
   `gateEndpoints ?? [endpoint ?? id]` 二选一 —— 任务声明了 `gateEndpoints` 却没把危险端点写进
   去时会整段忽略 `endpoint`；改为取并集（`taskEndpointIds`）。⑦ recheck10 P1/CR major ①：
   rotated 的批次级清锁只查**本 plan** 的 gaps —— A 任务的清锁失败顶掉整批结果时，B 任务
-  已记入的标记缺口照样丢；改为按整批取证据（`firstMarkedEvidence`）。⑧ recheck10 CR major ②：
+  已记入的标记缺口照样丢；改为按整批取证据（`markedEvidence`）。⑧ recheck10 CR major ②：
   早先窗已记下标记缺口、随后主流程又抛别的无标记错误（后续窗撞锁重试耗尽、gapHint 落库
   失败）而清锁成功时，标记仍会随结果一起消失 —— catch 级 `carryRecordedMark` 把已记录的
   证据并进后来的错误（分类仍是后来的错误）。⑨ recheck10 P1：命令层 `sync run` 在结果已
   产出之后的两处读库失败（后续任务抛错、汇总阶段逐任务读水位）同样会顶掉已完成结果里的
   `gaps[].may_have_applied` —— 经引擎导出的同一实现点 `carryMarkedGapInto` 合入顶层。
   包装只留一份同句提示（缺口 detail 尾部的 `GAP_MAYBE_APPLIED_NOTE` 先剥掉，不叠两套话）。
+  ⑩ recheck11 CR major：只取第一条标记缺口、且不带窗口边界 —— 两个窗各自记下一条标记缺口
+  时，替换错误只报一条，恢复者不知道该按哪个区间去只读核对；改为聚合**全部**标记缺口，
+  每条带 taskId、上海 ISO 区间两端（与 `sync run` 输出 `gaps[].range` 同形）与诊断
+  （`markedEvidence` / `evidenceText`）；正文最多列 5 条，超出如实报剩余条数并指回
+  `qiyu sync status` 的 gaps（`sync_gaps` 的 detail 已带同句提示）。⑪ recheck11 CR major：后来的错误**自己已带标记**
+  （后一窗的补记缺口失败，正文只描述那一次请求）时原样返回，早先窗已记入的证据整段丢失；
+  改为把独立证据并入正文（`mergeRecordedEvidence`，分类/cause 沿用后来的错误）。
+  ⑫ recheck11 CR minor：rotated 批次清锁的 `for` 循环遇第一个失败即中止，后面任务的锁
+  留在库里（`sync status` 永远显示「有人在写」）；改为逐个尝试、全部 attempt 完再抛第一条。
+  ⑬ recheck11 CR minor：hint 在嵌套包装（catch 合入过证据、finally 清锁又失败）时会把同句
+  标准提示叠两遍，改为逐段去重只留一份（`markedHint`）。⑭ recheck11 CR minor：`errors.md`
+  的 `store_locked` 例外句此前写成「上抛的仍是 `kind: store_locked`」并断言重跑「会把那次
+  写请求再发一次」—— 包装的 `kind` 取的是**顶掉它的那个** Store 失败的归类（也可能是
+  `internal` 等），重跑也只是**可能**再发；措辞按实况收敛，结构标记同步改锚。
   skill 正文契约 13→14：`errors.md` 的 `store_locked` 行补写该例外（覆盖补记缺口 / 清写者锁 /
   汇总读库三处顶掉路径）、重试总则的标记载体枚举由三者改四者（旧正文把 `store_locked`
   写成无条件「退避后重试」）。

@@ -1521,8 +1521,9 @@ describe('执行标记不得被次生 Store 失败顶掉（Codex recheck9 P1 / C
   /** 前 pass 次放行、之后一直撞锁。 */
   const lockAfter = (store: Store, pass: number): (() => void) => lockSpan(store, pass + 1)
 
-  const markedFailure = (): Error => Object.assign(
-    new Error('接口 export.session 触发限流（14009）'),
+  /** label 用于区分同一任务里的不同窗口（多条标记证据必须各自可辨）。 */
+  const markedFailure = (label = ''): Error => Object.assign(
+    new Error(`接口 export.session 触发限流（14009）${label}`),
     {
       code: '14009', kind: 'rate_limit', retryable: true, mayHaveApplied: true as const,
       hint: '先按 error.endpoint 只读确认',
@@ -1675,6 +1676,13 @@ describe('执行标记不得被次生 Store 失败顶掉（Codex recheck9 P1 / C
       expect(e!.kind, '分类仍是后来的 store_locked').toBe('store_locked')
       expect(e!.mayHaveApplied, '早先任务记下的标记不得被后来的错误顶掉').toBe(true)
       expect(e!.message, '主文本指向带标记的那个任务').toMatch(/reports\.a/)
+      // CR recheck11 minor：证明错误来自 catch 级合入（后续步骤）而不是 finally 的清锁包装，
+      // 并且两把写者锁真的都清掉了（清锁成功不是碰巧被锁失败掩盖的）。
+      expect(e!.message, 'stage 必须是后续步骤').toMatch(/后续步骤/)
+      expect(e!.message, '不得是清锁失败的包装').not.toMatch(/清写者锁/)
+      const locks = await listWatermarks(store)
+      expect(locks.get('reports.a')?.lockedBy ?? null, 'A 的写者锁必须已清空').toBeNull()
+      expect(locks.get('reports.b')?.lockedBy ?? null, 'B 的写者锁必须已清空').toBeNull()
     } finally {
       restore()
       await store.close()
@@ -1710,6 +1718,185 @@ describe('执行标记不得被次生 Store 失败顶掉（Codex recheck9 P1 / C
       expect(e!.message, '主文本带早先的标记缺口原文').toMatch(/14009/)
       expect(e!.message).toMatch(/撞锁注入/)
       expect(e!.hint).toMatch(/may_have_applied/)
+    } finally {
+      restore()
+      await store.close()
+    }
+  })
+
+  it('后一窗自己带标记的错误顶上来时，早先窗已记入的标记缺口不得丢（CR recheck11 major）', async () => {
+    // 事务序：#1 markPending、#2 首窗缺口落库（带标记）；次窗 fetch 同样带标记失败，
+    // #3..#5 它的补记缺口撞锁耗尽 → storeGapOrPrimary 抛出**已带标记**的错误，正文只描述
+    // 次窗那一次请求。旧实现 carryRecordedMark 见 e 已带标记便原样 return，首窗（已落在
+    // sync_gaps、水位冻结在它身上）的证据从错误里消失，恢复者只核对次窗的写请求。
+    // 清锁 #6 放行（失败来自 catch，不是 finally）。
+    const store = await fresh()
+    const restore = lockSpan(store, 3, 3)
+    try {
+      let n = 0
+      const t = fakeTask({
+        endpoint: 'export.session', maxWindowDays: 1,
+        fetch: async () => { n++; throw markedFailure(`窗口${n}`) },
+      })
+      const e = await runTask(t, ctx(store, {
+        rangeOverride: { start: 0, end: 2 * DAY }, sleep: async () => {},
+      })).then(() => null,
+        (x: unknown) => x as Error & { kind?: string; hint?: string; mayHaveApplied?: boolean })
+      expect(e, '补记缺口持续失败必须以错误收尾').not.toBeNull()
+      expect(e!.kind, '分类仍是后来那个 Store 失败').toBe('store_locked')
+      expect(e!.mayHaveApplied).toBe(true)
+      expect(e!.message, '后来那次（次窗）的诊断要在').toMatch(/窗口2/)
+      expect(e!.message, '早先窗已记入的标记缺口不得因 e 已带标记而被丢掉').toMatch(/窗口1/)
+      expect(e!.message, '两段事实要点名各自来源，别看起来像同一次失败').toMatch(/本轮已记入的标记缺口/)
+      expect((e!.message.match(/may_have_applied/g) ?? []).length, '标准提示在正文只出现一份').toBe(1)
+      expect((e!.hint ?? '').match(/may_have_applied/g)?.length ?? 0, '标准提示在 hint 只出现一份').toBe(1)
+      expect(e!.hint, '原始请求的恢复指令要留住').toMatch(/error\.endpoint/)
+      expect(n, '带标记的失败每窗只发一次请求').toBe(2)
+    } finally {
+      restore()
+      await store.close()
+    }
+  })
+
+  it('多条标记缺口时每条都要进替换错误，并带上各自的窗口区间（CR recheck11 major）', async () => {
+    // 事务序：#1 markPending、#2 首窗缺口、#3 次窗缺口（两者都带标记）、#4 第三窗数据窗、
+    // #5..#7 第三窗 gapHint 落库耗尽 → 上抛；#8 清锁放行。
+    // 旧实现 firstMarkedEvidence 只取第一条、且不带窗口边界：第三窗那次请求的证据整段
+    // 消失，恢复者也不知道该按哪个区间去只读核对。
+    const store = await fresh()
+    const restore = lockSpan(store, 5, 3)
+    try {
+      let n = 0
+      const t = fakeTask({
+        endpoint: 'export.session', maxWindowDays: 1,
+        fetch: async () => {
+          n++
+          if (n <= 2) throw markedFailure(`窗口${n}`)
+          return {
+            rows: [{ id: '3', name: 'C', color: '#333333' }], apiCount: 1,
+            gapHint: { reason: 'filter_matched_no_staff' as const, detail: '筛选未命中任何客服' },
+          }
+        },
+      })
+      const e = await runTask(t, ctx(store, {
+        rangeOverride: { start: 0, end: 3 * DAY }, sleep: async () => {},
+      })).then(() => null,
+        (x: unknown) => x as Error & { kind?: string; mayHaveApplied?: boolean })
+      expect(e, 'gapHint 写不进去必须以错误收尾').not.toBeNull()
+      expect(e!.kind).toBe('store_locked')
+      expect(e!.mayHaveApplied, '标记必须升到顶层').toBe(true)
+      expect(e!.message, '第一条标记缺口的诊断要在').toMatch(/窗口1/)
+      expect(e!.message, '第二条标记缺口不得被「只取第一条」丢掉').toMatch(/窗口2/)
+      expect(e!.message, '每条证据带自己的窗口边界（上海 ISO 两端，与 sync run 的 gaps[].range 同形）')
+        .toMatch(/1970-01-01T08:00:00\+08:00 ~ 1970-01-02T08:00:00\+08:00/)
+      expect(e!.message, '第二条的区间同样要点名').toMatch(/1970-01-02T08:00:00\+08:00 ~ 1970-01-03T08:00:00\+08:00/)
+      expect((e!.message.match(/may_have_applied/g) ?? []).length, '标准提示仍只一份').toBe(1)
+      expect(n, '三窗各发一次').toBe(3)
+    } finally {
+      restore()
+      await store.close()
+    }
+  })
+
+  it('rotated 清锁：第一个任务清锁失败后，其余任务的锁仍要逐个尝试清（CR recheck11 minor）', async () => {
+    const { runRotated } = await import('../../src/sync/engine.js')
+    const store = await fresh()
+    // 事务序：#1 A markPending、#2 B markPending、#3 A 数据窗、#4 B 数据窗、
+    // #5..#7 A 的清锁（withStoreRetries 耗尽）、#8 B 的清锁放行。
+    // 旧实现 for 循环里 `await` 直接上抛 → B 的锁留在库里，status 永远显示「有人在写」。
+    const restore = lockSpan(store, 5, 3)
+    try {
+      const a = fakeTask({
+        id: 'reports.a', reportDayRotation: true, maxWindowDays: 1,
+        fetch: async () => ({ rows: [{ id: '1', name: 'A', color: '#111111' }], apiCount: 1 }),
+      })
+      const b = fakeTask({
+        id: 'reports.b', reportDayRotation: true, maxWindowDays: 1,
+        fetch: async () => ({ rows: [{ id: '2', name: 'B', color: '#222222' }], apiCount: 1 }),
+      })
+      const e = await runRotated([a, b], ctx(store, { sleep: async () => {} })).then(() => null,
+        (x: unknown) => x as Error & { kind?: string; mayHaveApplied?: boolean })
+      expect(e, '清锁失败仍要以错误收尾').not.toBeNull()
+      expect(e!.kind, '上抛的是 A 的清锁失败').toBe('store_locked')
+      const locks = await listWatermarks(store)
+      expect(locks.get('reports.b')?.lockedBy ?? null, 'A 的清锁失败不得跳过 B 的清锁').toBeNull()
+      expect(locks.get('reports.a')?.lockedBy, 'A 的锁确实没清成（错误与实况一致）').not.toBeNull()
+      expect(e!.mayHaveApplied, '本轮没有任何标记，不得凭空带标记').not.toBe(true)
+    } finally {
+      restore()
+      await store.close()
+    }
+  })
+
+  it('catch 合入 + finally 清锁失败（嵌套包装）→ 标准提示在 hint 与 message 都只一份（CR recheck11 minor）', async () => {
+    // 事务序：#1 markPending、#2 首窗缺口、#3 次窗数据窗、#4 起一直撞锁（次窗 gapHint 落库
+    // 耗尽 + 清锁耗尽）→ 同一条标记提示先被 catch 加一次、再被 finally 的包装加一次。
+    const store = await fresh()
+    const restore = lockSpan(store, 4)
+    try {
+      let n = 0
+      const t = fakeTask({
+        maxWindowDays: 1, endpoint: 'export.session',
+        fetch: async () => {
+          n++
+          if (n === 1) throw markedFailure()
+          return {
+            rows: [{ id: '2', name: 'B', color: '#222222' }], apiCount: 1,
+            gapHint: { reason: 'filter_matched_no_staff' as const, detail: '筛选未命中任何客服' },
+          }
+        },
+      })
+      const e = await runTask(t, ctx(store, {
+        rangeOverride: { start: 0, end: 2 * DAY }, sleep: async () => {},
+      })).then(() => null,
+        (x: unknown) => x as Error & { kind?: string; hint?: string; mayHaveApplied?: boolean })
+      expect(e, '清锁同样失败时必须以错误收尾').not.toBeNull()
+      expect(e!.kind).toBe('store_locked')
+      expect(e!.mayHaveApplied).toBe(true)
+      expect(e!.message, '两层事实都在（catch 合入过、finally 又失败）')
+        .toMatch(/后续步骤/)
+      expect(e!.message).toMatch(/清写者锁/)
+      expect((e!.message.match(/may_have_applied/g) ?? []).length,
+        '嵌套包装后正文不得叠两套话').toBe(1)
+      expect((e!.hint ?? '').match(/may_have_applied/g)?.length ?? 0,
+        'hint 同样只留一份标准提示，其余诊断提示照旧').toBe(1)
+      expect(e!.hint, 'Store 侧的提示不能被去重去掉').toMatch(/等它退出后重试/)
+      expect((e!.hint ?? '').match(/等它退出后重试/g)?.length ?? 0,
+        '两侧相同的诊断片段合一次，不叠两遍').toBe(1)
+    } finally {
+      restore()
+      await store.close()
+    }
+  })
+
+  it('标记缺口多于上限时：正文列前 5 条 + 如实报剩余条数并指回 sync status', async () => {
+    // 事务序：#1 markPending、#2..#8 七个窗各记一条标记缺口、#9 第八窗数据窗、
+    // #10..#12 第八窗 gapHint 落库耗尽 → 上抛、#13 清锁放行。
+    // 不设上限会让一条错误带上整段回补的每条缺口（几十条 × 每条约 150 字），读不动。
+    const store = await fresh()
+    const restore = lockSpan(store, 10, 3)
+    try {
+      let n = 0
+      const t = fakeTask({
+        endpoint: 'export.session', maxWindowDays: 1,
+        fetch: async () => {
+          n++
+          if (n <= 7) throw markedFailure(`窗口${n}`)
+          return {
+            rows: [{ id: '8', name: 'H', color: '#888888' }], apiCount: 1,
+            gapHint: { reason: 'filter_matched_no_staff' as const, detail: '筛选未命中任何客服' },
+          }
+        },
+      })
+      const e = await runTask(t, ctx(store, {
+        rangeOverride: { start: 0, end: 8 * DAY }, sleep: async () => {},
+      })).then(() => null,
+        (x: unknown) => x as Error & { kind?: string; mayHaveApplied?: boolean })
+      expect(e, 'gapHint 写不进去必须以错误收尾').not.toBeNull()
+      expect(e!.mayHaveApplied, '顶层标记不受截断影响').toBe(true)
+      expect((e!.message.match(/窗口\d/g) ?? []).length, '正文最多列 5 条证据').toBe(5)
+      expect(e!.message, '剩余条数必须如实报出，不能静默丢').toMatch(/另有 2 条带执行标记的缺口/)
+      expect(e!.message, '并指到完整清单的去处').toMatch(/qiyu sync status/)
     } finally {
       restore()
       await store.close()

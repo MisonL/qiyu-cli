@@ -39,6 +39,7 @@ import { isLockError } from '../store/retry.js'
 import { storeInitCommand, syncRunCommand } from '../output.js'
 import { clampGateWait } from './rate-gate.js'
 import { byIdOrUndefined } from '../core/registry/index.js'
+import { msToShanghaiIso } from '../core/time.js'
 import { shanghaiDayIso, shanghaiDayStart, shanghaiYesterdayStart } from './day.js'
 import type {
   SyncTask, RunCtx, TaskRunResult, GapInfo, WindowRef, FetchCtx, FetchResult, TaskGapReason,
@@ -409,6 +410,24 @@ const isStoreRetired = (e: unknown): boolean => safeCodeOf(e) === 'store_retired
 const SECONDARY_MARKED_HINT = '本轮有请求已发出、可能已被服务端执行（may_have_applied）：'
   + '重跑前先只读确认该请求是否已生效，别按普通 Store 错误直接重试'
 
+/**
+ * 组装带标记错误的 hint：两侧各自的诊断提示原样保留（逐段去重），标准提示句只留一份 ——
+ * 嵌套包装（catch 已合入过标记证据、finally 清锁又失败）时旧实现会把同句提示叠两遍
+ *（CR recheck11 minor）。分段按 `；`（本文件所有 hint 合成/拆分的统一分隔符）。
+ */
+function markedHint(...parts: Array<string | undefined>): string {
+  const segs: string[] = []
+  for (const p of parts) {
+    if (typeof p !== 'string') continue
+    for (const seg of p.split('；')) {
+      if (seg.length === 0 || seg === SECONDARY_MARKED_HINT || segs.includes(seg)) continue
+      segs.push(seg)
+    }
+  }
+  segs.push(SECONDARY_MARKED_HINT)
+  return segs.join('；')
+}
+
 function markedSecondaryFailure(e: unknown, primary: unknown, stage: string, primaryText?: string): Error {
   const raw = primaryText ?? (primary === undefined || primary === null ? null : textOf(primary))
   // 主文本可能本身就是本包装的产物（catch 合入过标记证据、随后 finally 清锁又失败）——
@@ -425,9 +444,8 @@ function markedSecondaryFailure(e: unknown, primary: unknown, stage: string, pri
   const rt = safeBoolField(e, 'retryable')
   if (rt !== undefined) (wrapped as { retryable?: boolean }).retryable = rt
   ;(wrapped as { mayHaveApplied?: true }).mayHaveApplied = true
-  const hints = [safeStringField(primary, 'hint'), safeStringField(e, 'hint'), SECONDARY_MARKED_HINT]
-    .filter((h): h is string => typeof h === 'string')
-  ;(wrapped as { hint?: string }).hint = hints.join('；')
+  ;(wrapped as { hint?: string }).hint =
+    markedHint(safeStringField(primary, 'hint'), safeStringField(e, 'hint'))
   return wrapped
 }
 
@@ -435,12 +453,13 @@ function markedSecondaryFailure(e: unknown, primary: unknown, stage: string, pri
 type MarkedEvidence = { taskId: string; gap: GapInfo }
 type GapSource = { taskId: string; gaps: GapInfo[] }
 
-const firstMarkedEvidence = (sources: GapSource[]): MarkedEvidence | undefined => {
+/** 本轮已记入的**全部**带执行标记缺口：多窗/多任务各自一条，都要进错误正文（CR recheck11 major）。 */
+const markedEvidence = (sources: GapSource[]): MarkedEvidence[] => {
+  const out: MarkedEvidence[] = []
   for (const s of sources) {
-    const gap = s.gaps.find((g) => g.mayHaveApplied === true)
-    if (gap !== undefined) return { taskId: s.taskId, gap }
+    for (const gap of s.gaps) if (gap.mayHaveApplied === true) out.push({ taskId: s.taskId, gap })
   }
-  return undefined
+  return out
 }
 
 /**
@@ -453,17 +472,61 @@ const gapPrimaryText = (gap: GapInfo): string =>
     : gap.detail
 
 /**
+ * 证据列表 → 错误正文里的主文本：**每条**都带 taskId、窗口区间（上海 ISO，与 `sync run`
+ * 输出里 `gaps[].range` 同形的两端）与诊断 —— 只报第一条或漏掉窗口边界时，恢复者无法
+ * 知道该按哪个区间去只读核对该次请求（CR recheck11 major）。
+ * ⚠️ 条数有上限（`EVIDENCE_MAX`）：全历史回补可能逐窗记入几十条标记缺口，全列会把错误
+ * 撑到没法读；超出部分如实报条数并指到已落库的完整清单（`sync_gaps` 的 detail 带同句提示）。
+ */
+const EVIDENCE_MAX = 5
+
+const evidenceText = (list: MarkedEvidence[]): string => {
+  const parts = list.slice(0, EVIDENCE_MAX).map(({ taskId, gap }) =>
+    `[${taskId}] ${msToShanghaiIso(gap.rangeStart)} ~ ${msToShanghaiIso(gap.rangeEnd)} `
+    + gapPrimaryText(gap),
+  )
+  const rest = list.length - EVIDENCE_MAX
+  if (rest > 0) {
+    parts.push(`另有 ${rest} 条带执行标记的缺口（同批，逐条见 qiyu sync status 的 gaps）`)
+  }
+  return parts.join('；')
+}
+
+/**
  * 本轮**已经记入过带执行标记的缺口**、随后主流程又抛出别的错误（后续窗口撞锁重试耗尽、
  * gapHint 落库失败等）：那条 `return` 本来会把 gaps 一起交回，但异常把它整个顶掉 ——
  * 直接上抛时信封没有 `may_have_applied`，而水位冻结在标记缺口那一窗，重跑必然再发一次
  * 同一写请求（CR 第五轮 recheck10 major）。把已记录的标记证据合进后来的错误：分类
  * （`kind`/`code`/`retryable`）仍是后来那个错误，没有标记证据时原样返回。
+ * ⚠️ 后来的错误**自己也带标记**（如后一窗的补记缺口失败：它的正文只描述了那一次请求）
+ * 时不得直接返回它 —— 本轮其它已记入的标记缺口（都在 sync_gaps 里）同样要说出来
+ *（CR recheck11 major）。
  */
 function carryRecordedMark(e: unknown, sources: GapSource[], stage: string): unknown {
-  if (safeBoolField(e, 'mayHaveApplied') === true) return e
-  const evidence = firstMarkedEvidence(sources)
-  if (evidence === undefined) return e
-  return markedSecondaryFailure(e, null, stage, `[${evidence.taskId}] ${gapPrimaryText(evidence.gap)}`)
+  const list = markedEvidence(sources)
+  if (list.length === 0) return e
+  const text = evidenceText(list)
+  if (safeBoolField(e, 'mayHaveApplied') === true) return mergeRecordedEvidence(e, text)
+  return markedSecondaryFailure(e, null, stage, text)
+}
+
+/**
+ * 已带标记的后来错误 + 本轮其它已记入的标记缺口：分类、正文、cause 沿用后来那个错误，
+ * 只把缺口证据附在正文（尾部同句提示仍只一份），hint 去重后同样只留一份标准提示。
+ */
+function mergeRecordedEvidence(e: unknown, evidence: string): Error {
+  const tail = ` —— ${SECONDARY_MARKED_HINT}`
+  const raw = textOf(e)
+  const base = raw.endsWith(tail) ? raw.slice(0, -tail.length) : raw
+  const wrapped = new Error(`${base} —— 本轮已记入的标记缺口：${evidence}${tail}`, { cause: e })
+  ;(wrapped as { kind?: string }).kind = safeKindOf(e) ?? 'internal'
+  const code = safeCodeOf(e)
+  if (code !== undefined) (wrapped as { code?: string }).code = code
+  const rt = safeBoolField(e, 'retryable')
+  if (rt !== undefined) (wrapped as { retryable?: boolean }).retryable = rt
+  ;(wrapped as { mayHaveApplied?: true }).mayHaveApplied = true
+  ;(wrapped as { hint?: string }).hint = markedHint(safeStringField(e, 'hint'))
+  return wrapped
 }
 
 /**
@@ -483,20 +546,21 @@ export function carryMarkedGapInto(
  * 报成 complete），但本轮主结果已带执行标记时（正在传播的主失败带标记，或本轮/本批次
  * 已记入带标记的缺口），替换上去的清锁错误必须同样带走标记（Codex recheck9 P1）——
  * 否则 `return` 的 `gaps[].may_have_applied` 或带标记的主失败会被无标记的 store_locked
- * 顶掉。`evidence` 由调用点给出：rotated 必须给**整批**的证据，A 任务的清锁失败
- * 顶掉的是整批结果，B 任务的标记不能丢（CR recheck10 major ①）。
+ * 顶掉。`sources` 由调用点给出：rotated 必须给**整批**的证据，A 任务的清锁失败
+ * 顶掉的是整批结果，B 任务的标记不能丢（CR recheck10 major ①）；证据有多条标记缺口
+ * 时全部进正文（CR recheck11 major）。
  */
 async function releaseLockPreservingMarker(ctx: RunCtx, task: SyncTask,
-  evidence: MarkedEvidence | undefined, propagating: unknown): Promise<void> {
+  sources: GapSource[], propagating: unknown): Promise<void> {
   try {
     await releaseLock(ctx, task)
   } catch (e) {
     if (safeBoolField(propagating, 'mayHaveApplied') === true) {
       throw markedSecondaryFailure(e, propagating, `清写者锁（${task.id}）`)
     }
-    if (evidence !== undefined) {
-      throw markedSecondaryFailure(e, null, `清写者锁（${task.id}）`,
-        `[${evidence.taskId}] ${gapPrimaryText(evidence.gap)}`)
+    const list = markedEvidence(sources)
+    if (list.length > 0) {
+      throw markedSecondaryFailure(e, null, `清写者锁（${task.id}）`, evidenceText(list))
     }
     throw e
   }
@@ -1060,7 +1124,7 @@ async function runWindowed(task: SyncTask, ctx: RunCtx): Promise<TaskRunResult> 
     // 写者锁清空（E 中-1）：成功、失败、异常三条路径都要清 —— 锁残留会让 status
     // 永远显示「有人在写」。清章只清锁列，水位/状态按最新值回写。
     await releaseLockPreservingMarker(ctx, task,
-      firstMarkedEvidence([{ taskId: task.id, gaps }]), propagating)
+      [{ taskId: task.id, gaps }], propagating)
   }
 }
 
@@ -1163,7 +1227,7 @@ async function runSnapshot(task: SyncTask, ctx: RunCtx): Promise<TaskRunResult> 
     throw propagating
   } finally {
     await releaseLockPreservingMarker(ctx, task,
-      firstMarkedEvidence([{ taskId: task.id, gaps }]), propagating)
+      [{ taskId: task.id, gaps }], propagating)
   }
 }
 
@@ -1435,8 +1499,19 @@ export async function runRotated(tasks: SyncTask[], ctx: RunCtx): Promise<TaskRu
     // 批次结束（含异常）统一清章：每个任务的锁都由本函数盖上，也必须由本函数清掉。
     // 标记证据给**整批**的：任一任务的清锁失败都把整批结果顶掉，别处的标记不能丢
     //（CR recheck10 major）。
-    const evidence = firstMarkedEvidence(plans.map((p) => ({ taskId: p.task.id, gaps: p.gaps })))
-    for (const plan of plans) await releaseLockPreservingMarker(ctx, plan.task, evidence, propagating)
+    // ⚠️ 逐个尝试、不短路（CR recheck11 minor）：前一个任务的清锁失败不得让后面任务的
+    // 锁留在库里；失败照旧上抛（第一条），其余 attempt 完再抛。
+    const sources = plans.map((p) => ({ taskId: p.task.id, gaps: p.gaps }))
+    let cleanupFailed = false
+    let firstCleanupFailure: unknown
+    for (const plan of plans) {
+      try {
+        await releaseLockPreservingMarker(ctx, plan.task, sources, propagating)
+      } catch (e) {
+        if (!cleanupFailed) { cleanupFailed = true; firstCleanupFailure = e }
+      }
+    }
+    if (cleanupFailed) throw firstCleanupFailure
   }
 
   // —— 汇总（空窗任务 total=0、complete，与 runWindowed 空跑语义一致）——
