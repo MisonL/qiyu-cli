@@ -887,7 +887,7 @@ export function mapThrownToExit(e: unknown, spec?: EndpointSpec): number {
       ...(retryStrategy !== undefined ? { retryStrategy } : {}),
       ...(fallback !== undefined ? { fallback } : {}),
       ...(unverifiedEndpoint !== undefined ? { unverifiedEndpoint } : {}),
-      // 「可能已执行」只由 core 的四条危险出口设置（见 QiyuError.mayHaveApplied）；
+      // 「可能已执行」只由 core 对危险接口的已发出后可重试失败设置（见 QiyuError.mayHaveApplied）；
       // 这里如实透传 —— 吞掉它，Agent 就只剩 `retryable:true` 与一句 hint 可看。
       ...(err.mayHaveApplied === true ? { mayHaveApplied: true as const } : {}),
     })

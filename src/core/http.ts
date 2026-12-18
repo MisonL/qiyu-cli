@@ -548,8 +548,10 @@ export async function call(
           `响应不是合法 JSON（HTTP ${status}）` +
             (transient ? '。这通常是网关/代理的瞬时故障，可退避重试' : ''),
         ),
-        // 瞬时故障归为 `network`（退出码 3），与 fetch 抛错同一类 ——
-        // 两者都是"请求没到达业务层"，而不是"业务层拒绝了请求"。
+        // 瞬时故障归为 `network`（退出码 3），与 fetch 抛错同一类：分类依据是「故障在
+        // 传输/响应层、响应不是业务信封」—— 不是断言业务层没处理过（502/504 的典型
+        // 形态就是上游收到请求后失败）。危险接口的瞬时 5xx 已在上面的分支带执行标记
+        // 提前抛出、不走重试预算；走到本分支的瞬时 5xx 只剩读接口，退避重试安全。
         transient
           ? { code: String(status), kind: 'network', retryable: true,
               hint: `网关瞬时故障（HTTP ${status}），请退避后重试` }

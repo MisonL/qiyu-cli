@@ -113,8 +113,12 @@ export interface QiyuError {
   /**
    * 请求**可能已被服务端执行**（终止型、不可自动重发）。
    *
-   * 只在危险接口的四条「可能已执行」出口上为 true：fetch 抛错、响应体读取失败、
-   * 网关 HTML 5xx、Spring JSON 网络类错误（合流成 `DANGEROUS_NETWORK_HINT`）。
+   * 危险接口**请求已发出后**的可重试失败都为 true —— 判据在 `http.ts` 的 `call()` 按
+   * 「危险且可重试」收口（`spec.dangerous && err.retryable`，不按 kind 枚举）：network
+   * 类（fetch 抛错、响应体读取失败、网关 HTML 5xx、Spring JSON 网络类错误，合流成
+   * `DANGEROUS_NETWORK_HINT`）、rate_limit 类（网关合成 429 与业务限频码如 14009，
+   * 均经 classify 归 `rate_limit`）与 internal 的 14500 都在列。发送前被本地令牌桶
+   * 挡下的 `local_rate_limit` 不带（请求未发出）。
    *
    * ⚠️ 它存在的理由（2026-12-17 审计 P1）：同一条错误上 `retryable` 仍是 true
    * （该错误**本身**是可恢复的——换个时间重来网络可能好），而 hint 说的是

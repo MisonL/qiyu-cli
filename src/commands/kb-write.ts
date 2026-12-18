@@ -276,7 +276,7 @@ function failTagged(
       ...(extra.changes !== undefined ? { changes: extra.changes } : {}),
       ...(extra.snapshotHash !== undefined ? { snapshotHash: extra.snapshotHash } : {}),
       ...(extra.snapshotFile !== undefined ? { snapshotFile: extra.snapshotFile } : {}),
-      // 「可能已执行」只由 core 的四条危险出口设置（QiyuError.mayHaveApplied）；
+      // 「可能已执行」只由 core 对危险接口的已发出后可重试失败设置（QiyuError.mayHaveApplied）；
       // 写族的错误出口必须如实透传 —— 写族正是它唯一有意义的场景。
       ...(err.mayHaveApplied === true ? { mayHaveApplied: true as const } : {}),
     })

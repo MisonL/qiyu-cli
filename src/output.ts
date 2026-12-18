@@ -73,8 +73,9 @@ export interface ErrorInput {
   /** 写前落盘的快照文件路径（spec §4.4）。出口净化同文本字段。 */
   snapshotFile?: string
   /**
-   * 请求**可能已被服务端执行**（见 `QiyuError.mayHaveApplied`）：危险接口的四条网络类
-   * 出口（fetch 抛错 / 响应体读取失败 / 网关 HTML 5xx / Spring JSON 网络错误）为 true。
+   * 请求**可能已被服务端执行**（见 `QiyuError.mayHaveApplied`）：危险接口**请求已发出后**
+   * 的可重试失败为 true（network 类四出口、rate_limit 类含 429 与业务限频码如 14009、
+   * internal 的 14500 等 —— 判据是「危险且可重试」）。
    * 渲染为 `may_have_applied: true`，只有 true 才出现键。
    *
    * ⚠️ 它与 `retryable: true` **并存**是刻意的：`retryable` 说的是「这个错误本身可重试」，

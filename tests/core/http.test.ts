@@ -435,6 +435,25 @@ describe('call', () => {
     expect(read.mayHaveApplied).toBeUndefined()
   })
 
+  it('危险接口收到业务限频码（HTTP 200 信封 14009）：同样带 may_have_applied —— 标记不限于 429', async () => {
+    // 第三轮审计 P2 的实况锚点：危险接口的 rate_limit 标记来源不只有 HTTP 429 —— 业务
+    // 信封的限频码（14009 等，classify 按码/按措辞归 rate_limit）同走 `spec.dangerous &&
+    // err.kind === 'rate_limit'` 分支带标记。文档只写「429 带标记」会把范围说小。
+    fetchMock.mockImplementationOnce(() => Promise.resolve(new Response(JSON.stringify(
+      { code: 14009, message: 'api call too frequent' }),
+      { status: 200, headers: { 'content-type': 'application/json' } })))
+    const err = await call(byId('message.send'), { uid: 1 }, { credentials: CREDS, noRetry: true }).catch((e) => e)
+    expect(err).toMatchObject({ kind: 'rate_limit', retryable: true, mayHaveApplied: true })
+    expect(err.retryAfter, '限流必须给等待建议').toMatchObject({ seconds: expect.any(Number) })
+    // 对照：读接口的同一 14009 信封不带标记（重发最多多读一次）。
+    fetchMock.mockImplementationOnce(() => Promise.resolve(new Response(JSON.stringify(
+      { code: 14009, message: 'api call too frequent' }),
+      { status: 200, headers: { 'content-type': 'application/json' } })))
+    const read = await call(byId('ticket.search'), {}, { credentials: CREDS, noRetry: true }).catch((e) => e)
+    expect(read).toMatchObject({ kind: 'rate_limit', retryable: true })
+    expect(read.mayHaveApplied).toBeUndefined()
+  })
+
   it('危险接口收到 14500 可重试内部错误：带 may_have_applied + 复核指引（2026-12-18 审计 P1）', async () => {
     // 事故形态：写请求发出后服务端返回 HTTP 200 + {code:14500, message:'Internal Error,
     // retry later'} —— classify 归 internal/retryable:true。上一轮按 kind 枚举补 429 的
