@@ -36,7 +36,7 @@ import {
 import type { WatermarkState } from './state.js'
 import { sliceByMaxWindow } from './windowing.js'
 import { isLockError } from '../store/retry.js'
-import { storeInitCommand, syncRunCommand } from '../output.js'
+import { storeInitCommand, syncRunCommand, syncStatusCommand, withDbArgContract } from '../output.js'
 import { clampGateWait } from './rate-gate.js'
 import { byIdOrUndefined } from '../core/registry/index.js'
 import { msToShanghaiIso } from '../core/time.js'
@@ -480,14 +480,33 @@ const gapPrimaryText = (gap: GapInfo): string =>
  */
 const EVIDENCE_MAX = 5
 
-const evidenceText = (list: MarkedEvidence[]): string => {
+/**
+ * 截断后的指路命令：必须复现本次的库选择（`--db`/`--profile`/`--backend`）—— 裸
+ * `qiyu sync status` 在新进程里只按自己的 argv/环境/配置重解析，`--db` 是自定义路径时
+ * 会去读默认库，Agent 照做后会断定「缺口不存在」（CR recheck12）。`loc` 缺省（测试/未
+ * 接线）时仍是裸命令；`dbArg` 是占位符（含密码连接串）时随文附上替换契约。
+ */
+function statusCommandFor(loc?: RunCtx['storeLocation']): string {
+  const cmd = syncStatusCommand(loc === undefined
+    ? undefined
+    : {
+        db: loc.db,
+        ...(loc.dbArg !== undefined ? { dbArg: loc.dbArg } : {}),
+        ...(loc.profileFlag !== undefined ? { profile: loc.profileFlag } : {}),
+        ...(loc.backendFlag !== undefined ? { backend: loc.backendFlag } : {}),
+      })
+  return cmd
+}
+
+const evidenceText = (list: MarkedEvidence[], loc?: RunCtx['storeLocation']): string => {
   const parts = list.slice(0, EVIDENCE_MAX).map(({ taskId, gap }) =>
     `[${taskId}] ${msToShanghaiIso(gap.rangeStart)} ~ ${msToShanghaiIso(gap.rangeEnd)} `
     + gapPrimaryText(gap),
   )
   const rest = list.length - EVIDENCE_MAX
   if (rest > 0) {
-    parts.push(`另有 ${rest} 条带执行标记的缺口（同批，逐条见 qiyu sync status 的 gaps）`)
+    parts.push(withDbArgContract(
+      `另有 ${rest} 条带执行标记的缺口（同批，逐条见 ${statusCommandFor(loc)} 的 gaps）`))
   }
   return parts.join('；')
 }
@@ -502,10 +521,12 @@ const evidenceText = (list: MarkedEvidence[]): string => {
  * 时不得直接返回它 —— 本轮其它已记入的标记缺口（都在 sync_gaps 里）同样要说出来
  *（CR recheck11 major）。
  */
-function carryRecordedMark(e: unknown, sources: GapSource[], stage: string): unknown {
+function carryRecordedMark(
+  e: unknown, sources: GapSource[], stage: string, loc?: RunCtx['storeLocation'],
+): unknown {
   const list = markedEvidence(sources)
   if (list.length === 0) return e
-  const text = evidenceText(list)
+  const text = evidenceText(list, loc)
   if (safeBoolField(e, 'mayHaveApplied') === true) return mergeRecordedEvidence(e, text)
   return markedSecondaryFailure(e, null, stage, text)
 }
@@ -537,8 +558,9 @@ function mergeRecordedEvidence(e: unknown, evidence: string): Error {
  */
 export function carryMarkedGapInto(
   e: unknown, results: Array<{ taskId: string; gaps: GapInfo[] }>, stage: string,
+  loc?: RunCtx['storeLocation'],
 ): unknown {
-  return carryRecordedMark(e, results, stage)
+  return carryRecordedMark(e, results, stage, loc)
 }
 
 /**
@@ -560,7 +582,7 @@ async function releaseLockPreservingMarker(ctx: RunCtx, task: SyncTask,
     }
     const list = markedEvidence(sources)
     if (list.length > 0) {
-      throw markedSecondaryFailure(e, null, `清写者锁（${task.id}）`, evidenceText(list))
+      throw markedSecondaryFailure(e, null, `清写者锁（${task.id}）`, evidenceText(list, ctx.storeLocation))
     }
     throw e
   }
@@ -1118,7 +1140,7 @@ async function runWindowed(task: SyncTask, ctx: RunCtx): Promise<TaskRunResult> 
       status: failed === 0 ? 'complete' : 'partial',
     }
   } catch (e) {
-    propagating = carryRecordedMark(e, [{ taskId: task.id, gaps }], '后续步骤')
+    propagating = carryRecordedMark(e, [{ taskId: task.id, gaps }], '后续步骤', ctx.storeLocation)
     throw propagating
   } finally {
     // 写者锁清空（E 中-1）：成功、失败、异常三条路径都要清 —— 锁残留会让 status
@@ -1223,7 +1245,7 @@ async function runSnapshot(task: SyncTask, ctx: RunCtx): Promise<TaskRunResult> 
     return snapshotResult(task, resolvedRange, gaps, fetchRes.rows.length, written, 1, 0,
       'complete')
   } catch (e) {
-    propagating = carryRecordedMark(e, [{ taskId: task.id, gaps }], '后续步骤')
+    propagating = carryRecordedMark(e, [{ taskId: task.id, gaps }], '后续步骤', ctx.storeLocation)
     throw propagating
   } finally {
     await releaseLockPreservingMarker(ctx, task,
@@ -1493,7 +1515,7 @@ export async function runRotated(tasks: SyncTask[], ctx: RunCtx): Promise<TaskRu
       }
     }
   } catch (e) {
-    propagating = carryRecordedMark(e, plans.map((p) => ({ taskId: p.task.id, gaps: p.gaps })), '后续步骤')
+    propagating = carryRecordedMark(e, plans.map((p) => ({ taskId: p.task.id, gaps: p.gaps })), '后续步骤', ctx.storeLocation)
     throw propagating
   } finally {
     // 批次结束（含异常）统一清章：每个任务的锁都由本函数盖上，也必须由本函数清掉。

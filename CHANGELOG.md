@@ -70,7 +70,9 @@
   时，替换错误只报一条，恢复者不知道该按哪个区间去只读核对；改为聚合**全部**标记缺口，
   每条带 taskId、上海 ISO 区间两端（与 `sync run` 输出 `gaps[].range` 同形）与诊断
   （`markedEvidence` / `evidenceText`）；正文最多列 5 条，超出如实报剩余条数并指回
-  `qiyu sync status` 的 gaps（`sync_gaps` 的 detail 已带同句提示）。⑪ recheck11 CR major：后来的错误**自己已带标记**
+  同一次库选择的 sync status（`syncStatusCommand`：带本次 `--db`/`--profile`/`--backend`，
+  裸命令会去读默认库、查不到这些缺口；含密码连接串按占位符 + 替换契约渲染）的 gaps
+  （`sync_gaps` 的 detail 已带同句提示）。⑪ recheck11 CR major：后来的错误**自己已带标记**
   （后一窗的补记缺口失败，正文只描述那一次请求）时原样返回，早先窗已记入的证据整段丢失；
   改为把独立证据并入正文（`mergeRecordedEvidence`，分类/cause 沿用后来的错误）。
   ⑫ recheck11 CR minor：rotated 批次清锁的 `for` 循环遇第一个失败即中止，后面任务的锁

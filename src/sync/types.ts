@@ -320,10 +320,12 @@ export interface RunCtx {
   /** 限频等待注入点（中-2①）：gate 冷却等待的 sleep 实现；缺省真实 setTimeout，测试注入假时钟推进。 */
   sleep?: (ms: number) => Promise<void>
   /**
-   * 本次运行的库定位（已解析的绝对路径 + 显式档名），命令层透传。
+   * 本次运行的库定位（已解析的绝对路径 + 显式档名/后端），命令层透传。
    * 只用于**恢复动作**的渲染：gap detail 里点名 `store init` / `sync run` 时必须复现
    * 本次选择（裸命令会去操作默认库，照做后原命令仍报同一句 —— 见 `output.ts` 的
    * `storeInitCommand` 注释）。缺省（测试/未接线）时 detail 退回不含具体路径的说法。
+   * `db` 是脱敏后的展示形态；原值被脱敏过（含密码连接串）时 `dbArg` 记占位符 —— 引擎
+   * 不得把 `db` 原样拼进可执行命令（`***` 假密码跑不通，与 `StoreLocation.dbArg` 同源）。
    */
-  storeLocation?: { db: string; profileFlag?: string }
+  storeLocation?: { db: string; dbArg?: string; profileFlag?: string; backendFlag?: string }
 }

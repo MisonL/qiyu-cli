@@ -708,6 +708,48 @@ describe('sync run —— 生产接线（fetchZip / 任务排序 / robotId 注�
       }
     })
 
+  it('截断指路命令复现本次 --db：命令层必须把 storeLocation 传进 carryMarkedGapInto（CR recheck12 minor）',
+    { timeout: 120000 }, async () => {
+      // 任务结果带 7 条标记缺口（>5 → 正文截断并给指路），汇总阶段读水位撞锁 →
+      // 上抛错误的指路命令必须是本次 --db 的 `qiyu sync status --db <path>`；裸命令在
+      // 新进程里会按默认库解析，Agent 照做后查不到这些缺口。
+      const engineMod = await import('../../src/sync/engine.js')
+      const markedGaps = Array.from({ length: 7 }, (_, i) => ({
+        rangeStart: String(i * 86_400_000), rangeEnd: String((i + 1) * 86_400_000),
+        reason: 'fetch_failed',
+        detail: `取数失败（底层：接口 export.session 触发限流（14009）窗口${i + 1}）`,
+        mayHaveApplied: true as const,
+      }))
+      const spyRun = vi.spyOn(engineMod, 'runTask').mockImplementation(async (t) => ({
+        taskId: t.id,
+        windows: { total: 7, succeeded: 0, failed: 7, skipped: 0 },
+        rows: { fetched: 0, written: 0 },
+        resolvedRange: { start: 0, end: 7 * 86_400_000 },
+        gaps: markedGaps,
+        status: 'partial' as const,
+      }))
+      const stateMod = await import('../../src/sync/state.js')
+      const spyRead = vi.spyOn(stateMod, 'readWatermark').mockImplementation(async () => {
+        throw Object.assign(new Error('数据库被其他进程占用：撞锁注入'), {
+          kind: 'store_locked', retryable: true, hint: '请等它退出后重试',
+        })
+      })
+      try {
+        await fresh().then((s) => s.close())
+        const code = await syncCommand(['run', 'sessions.export', '--db', dbPath(),
+          '--since', '1d', '--quiet'])
+        expect(code).toBe(1)
+        const e = JSON.parse(out).error
+        expect(e.may_have_applied, '已完成结果里的执行标记必须升到信封').toBe(true)
+        expect(e.message, '指路命令必须复现本次 --db').toContain(`qiyu sync status --db ${dbPath()}`)
+        expect(e.message, '截断的剩余条数如实报出').toMatch(/另有 2 条带执行标记的缺口/)
+        expect(e.message, '不得给裸 sync status').not.toMatch(/见 qiyu sync status 的 gaps/)
+      } finally {
+        spyRun.mockRestore()
+        spyRead.mockRestore()
+      }
+    })
+
   it('修复批 4 #9：下载超时（AbortError）→ 显式失败、写锁释放（不永久挂住）', { timeout: 120000 }, async () => {
     // 签名 URL 挂起：生产 fetchZip 带 AbortSignal.timeout(120s)；这里 mock 直接抛
     // TimeoutError 等价模拟（真实等待 120 秒不可测）——断言中文可读消息 + 锁释放。

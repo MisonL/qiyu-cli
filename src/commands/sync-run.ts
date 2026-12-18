@@ -29,7 +29,7 @@ import { readWatermark } from '../sync/state.js'
 import { callPaced } from '../sync/tasks/pace.js'
 import { DAY_MS, parseTimeArg, msToShanghaiIso, shanghaiIso, shanghaiDayStart, shanghaiYesterdayStart } from '../core/time.js'
 import { resolveMonthFlags } from '../core/month.js'
-import { ok, fail, usageFail, failFromTagged, describeArgs, setPretty } from '../output.js'
+import { ok, fail, usageFail, failFromTagged, describeArgs, setPretty, DB_ARG_PLACEHOLDER } from '../output.js'
 import { thrownToExit } from './store.js'
 import { classifyOpenFailure, openFailureHint } from '../store/retry.js'
 import { redactConnString } from '../core/db-uri.js'
@@ -466,6 +466,7 @@ export async function runSyncRun(argv: string[]): Promise<number> {
       // 调用已经查过），这里只读不再裁决。
       : robotsFromConfig(resolved.configPath, flags['--profile'])
 
+    const dbShown = redactConnString(resolved.config.path)
     const ctxBase = {
       store,
       credentials: creds,
@@ -474,8 +475,12 @@ export async function runSyncRun(argv: string[]): Promise<number> {
       // gap detail 的恢复动作要复现本次库选择（裸命令会去操作默认库）。
       // ⚠️ db 只存脱敏形态：该字段当前只读 profileFlag/backendFlag，但原始连接串
       // 放进「可能被渲染」的结构是下一次泄露的种子（2026-12-04 自查）。
+      // dbArg：被脱敏改过的那一类（含密码连接串）额外记占位符 —— 渲染命令时不能把
+      // `user:***@host/db` 当参数写出去（`***` 会覆盖 PGPASSWORD、认证必失败），
+      // 口径同 `output.ts` 的 `storeLocationOf`。
       storeLocation: {
-        db: redactConnString(resolved.config.path),
+        db: dbShown,
+        ...(dbShown !== resolved.config.path ? { dbArg: DB_ARG_PLACEHOLDER } : {}),
         ...(resolved.profileFlag !== undefined ? { profileFlag: resolved.profileFlag } : {}),
         ...(resolved.backendFlag !== undefined ? { backendFlag: resolved.backendFlag } : {}),
       },
@@ -584,7 +589,7 @@ export async function runSyncRun(argv: string[]): Promise<number> {
       // 后续任务抛出的无标记错误同样会顶掉已完成的整批结果（如 rank 1 的
       // sessions.export 记了带标记的缺口，rank 2 的任务在 markPending 撞锁耗尽）——
       // 已完成结果里的 `gaps[].may_have_applied` 必须升到这个错误上（recheck10 同款判据）。
-      throw carryMarkedGapInto(e, results, '后续任务')
+      throw carryMarkedGapInto(e, results, '后续任务', ctxBase.storeLocation)
     }
 
     // —— 输出（spec §七）——
@@ -600,7 +605,7 @@ export async function runSyncRun(argv: string[]): Promise<number> {
       // 结果顶掉，命令出口只剩一条无标记的 Store 错误 —— 已记入的
       // `gaps[].may_have_applied` 就此消失（Codex recheck10 P1）。标记必须升到这个
       // 错误上（判据与包装的实现点唯一，在引擎里：`carryMarkedGapInto`）。
-      throw carryMarkedGapInto(e, results, '汇总阶段读水位')
+      throw carryMarkedGapInto(e, results, '汇总阶段读水位', ctxBase.storeLocation)
     }
     // 全失败判定（T13 fix 中-1）：引擎对 windowed 全窗失败权威产出 partial（'failed'
     // 只留给快照 gate 拦截路径）——「全失败」必须补判窗口级：succeeded=0 且 failed>0

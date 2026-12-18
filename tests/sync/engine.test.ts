@@ -1903,6 +1903,56 @@ describe('执行标记不得被次生 Store 失败顶掉（Codex recheck9 P1 / C
     }
   })
 
+  it('截断的指路命令复现本次库选择，脱敏连接串走占位符 + 替换契约（CR recheck12 minor）', async () => {
+    // 两个形态：普通文件库——定位三件套原样进命令；含密码连接串——--db 用占位符
+    // （`***` 假密码跑不通）并随文附上替换契约（output.ts 的 withDbArgContract）。
+    const { DB_ARG_REPLACE_NOTE } = await import('../../src/output.js')
+    const cases: Array<{
+      loc: NonNullable<RunCtx['storeLocation']>; want: string; extra?: string
+    }> = [
+      {
+        loc: { db: '/tmp/qiyu-ev/q.duckdb', profileFlag: 'work', backendFlag: 'duckdb' },
+        want: 'qiyu sync status --db /tmp/qiyu-ev/q.duckdb --profile work --backend duckdb 的 gaps',
+      },
+      {
+        loc: { db: 'postgres://u:***@h/db', dbArg: '<连接串>', backendFlag: 'postgres' },
+        want: "qiyu sync status --db '<连接串>' --backend postgres 的 gaps",
+        extra: DB_ARG_REPLACE_NOTE,
+      },
+    ]
+    for (const { loc, want, extra } of cases) {
+      const store = await fresh()
+      const restore = lockSpan(store, 10, 3)
+      try {
+        let n = 0
+        const t = fakeTask({
+          endpoint: 'export.session', maxWindowDays: 1,
+          fetch: async () => {
+            n++
+            if (n <= 7) throw markedFailure(`窗口${n}`)
+            return {
+              rows: [{ id: '8', name: 'H', color: '#888888' }], apiCount: 1,
+              gapHint: { reason: 'filter_matched_no_staff' as const, detail: '筛选未命中任何客服' },
+            }
+          },
+        })
+        const e = await runTask(t, ctx(store, {
+          rangeOverride: { start: 0, end: 8 * DAY }, sleep: async () => {}, storeLocation: loc,
+        })).then(() => null,
+          (x: unknown) => x as Error & { mayHaveApplied?: boolean })
+        expect(e, 'gapHint 写不进去必须以错误收尾').not.toBeNull()
+        expect(e!.message, '指路命令必须复现本次库选择（裸 sync status 会读默认库）').toContain(want)
+        expect(e!.message, '不得给裸命令').not.toMatch(/见 qiyu sync status 的 gaps/)
+        if (extra !== undefined) {
+          expect(e!.message, '占位符必须带替换契约').toContain(extra)
+        }
+      } finally {
+        restore()
+        await store.close()
+      }
+    }
+  })
+
   it('对照：主失败无执行标记 → 次生失败照旧上抛，不凭空带 mayHaveApplied', async () => {
     const store = await fresh()
     const restore = lockAfter(store, 2)
