@@ -285,6 +285,13 @@ export interface GapInfo {
   rangeEnd: string
   reason: string
   detail: string
+  /**
+   * 该缺口的**底层失败请求可能已被服务端执行**（危险接口请求已发出后的可重试失败，
+   * 判据同 `QiyuError.mayHaveApplied`）：重跑该窗会再发一次同一写请求。
+   * ⚠️ 只在本次 `sync run` 的输出里出现 —— `sync_gaps` 没有这一列（迁移之外的既有库也读得到），
+   * 所以同一事实同时写在 `detail` 文本里（`fetchGapDetail` 的后缀），`sync status` 按文本判。
+   */
+  mayHaveApplied?: true
 }
 
 /** 引擎运行上下文（runTask 的入参）。 */

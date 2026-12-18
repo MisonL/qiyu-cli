@@ -121,20 +121,23 @@ qiyu auth login --profile staging    # 写入指定 profile
   `export QIYU_PROFILE=staging`，或把配置顶层的 `defaultProfile` 改成 `staging`。
 
 **写入非 default 档 + 要装定时同步**：这两条要一起写，因为调度条目既不会「继承刚才写入的
-那一档」，也不会继承你交互 shell 的环境变量。最短可复制路径是在 **install 上就固定档位**：
+那一档」，也不会继承你交互 shell 的环境变量。最短可复制路径是在 **install 上就固定档位**，
+凭证**写进该档的配置文件**（环境凭证与 `--profile` 同时出现是用法错误，退出码 2 —— 见下）：
 
 ```bash
+qiyu auth login --profile staging                      # 先把凭证写进该档（只从环境变量读）
 qiyu sync install --profile staging --schedule "*/30 * * * *"
 ```
 
-`--profile` 会原样进入调度命令（launchd/cron/schtasks 每次都带它）。安装时不给它、也没在
-安装环境里设 `QIYU_PROFILE=staging`（设了则被固化进调度命令），已装任务就按原顺序选档
+`--profile` 会原样进入调度命令（launchd/cron/schtasks 每次都带它），调度任务按该档的
+配置文件凭证执行（读得到 HOME 下的 config.json）。安装时不给它、也没在安装环境里设
+`QIYU_PROFILE=staging`（设了则被固化进调度命令），已装任务就按原顺序选档
 （`QIYU_PROFILE` > `defaultProfile` > 内置 `default`）—— 在调度上下文里通常落到内置
 `default`，而 `default` 档没写凭证时任务以 `auth_missing` 失败（任务装得上、每次跑都报错）。
 ⚠️ 环境凭证（`QIYU_APP_KEY`/`QIYU_APP_SECRET`）**不会**被写进 plist/unit/cron 条目（秘密
-进调度定义是安全红线），launchd 也不继承交互 shell 的变量 —— 要让定时任务拿到凭证，就
-用本节的做法**把凭证写进配置文件**（调度任务读得到 HOME 下的配置文件），或让调度器自己在
-其上下文里注入（见下方「`sync install` 与调度环境」）。
+进调度定义是安全红线），launchd 也不继承交互 shell 的变量；而且**环境凭证与 `--profile`
+不能并用**（退出码 2）—— 固定了档位的调度任务只能用配置文件凭证；想让调度器注入环境凭证，
+调度命令就不能带 `--profile`（也不设 `QIYU_PROFILE`），见下方「`sync install` 与调度环境」。
 
 `auth login` 只从**环境变量**读凭证——不接受 `--app-key`/`--app-secret`（命令行参数会留在
 shell 历史与 `ps` 输出里）。它把配置写到 `~/.config/qiyu/config.json`（**新建**的目录 `0700`、文件 `0600`；
@@ -782,6 +785,12 @@ SQLite 后端上读者不被写者挡住，本命令可以在一次写入进行�
 （可能只是筛选没命中、或空窗本来就空，按 `detail` 判断）。
 新增 reason 必须同时更新本表与源码枚举（`tests/sync-enums.test.ts` 双向核对）。
 
+⚠️ `sync run` 的缺口条目还可能带 `may_have_applied: true`：仅当该缺口的底层失败是**危险
+接口（写操作）请求已发出后**的可重试失败时出现（判据同错误信封的 `error.may_have_applied`；
+缺席 = 与请求执行无关）。此时该写请求**可能已被服务端执行**（如会话导出可能已建出导出
+任务），重跑该窗会再发一次同一写请求 —— 先只读确认再决定。同一句话也写在该缺口的
+`detail` 文本里（`sync_gaps` 没有这一列，`sync status` 的历史缺口按 `detail` 判断）。
+
 **`drift[].kind` 的全部取值**（`sync verify`）：`not_synced`（从未同步 → 先 `sync run`）、
 `state_pending`（上次运行未完成或中断 → 重跑 `sync run` 补全后再 verify）、
 `count_mismatch`（本地行数 ≠ 上游行数，仅快照任务 → 重跑覆盖，持续不符报告人类）、
@@ -859,8 +868,10 @@ shell rc 变量。存储定位走环境变量（`QIYU_DB_PATH` 等）时，insta
 同理：**解析结果不固化**——否则等于把"当时读到的配置文件值"悄悄升级成一个显式 flag，
 之后改配置文件对已装的调度任务永远不生效。若凭证走
 `QIYU_APP_KEY`/`QIYU_APP_SECRET`，请确认其对该调度上下文可用——调度条目**不写入任何
-凭证**（秘密进 plist/unit 文件是安全红线），launchd 也不继承你交互 shell 里的变量；
-没把握就用上一节的做法：凭证写进配置文件、档位在 install 上用 `--profile` 固定。
+凭证**（秘密进 plist/unit 文件是安全红线），launchd 也不继承你交互 shell 里的变量。
+⚠️ 环境凭证与 `--profile`/`QIYU_PROFILE` 并用是用法错误（退出码 2）：调度命令带了
+`--profile <档>` 的，凭证只能来自该档的配置文件（上一节的做法）；要用调度器注入的环境
+凭证，调度命令就不能带 `--profile`。
 ⚠️ 上面说的是**环境变量**的空串。**显式 flag** 的空白取值是用法错误、不是「没给」：
 `sync run --since ''` / `--until ''` 退出码 2（不传这个 flag 才是「不给区间」），
 `sync install --schedule ''` 同样退出码 2，且消息把取值渲染成 `''` / `'   '`

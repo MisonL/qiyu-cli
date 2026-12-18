@@ -57,7 +57,9 @@ ${DB_PATH_HELP}
 // 恢复命令 hint，否则 `--backend sqlite` 的会话会收到一条按 duckdb 建库的恢复命令
 // （Codex 2026-12-01 评审 major）。
 export function thrownToExit(e: unknown, profileFlag?: string, backendFlag?: string): number {
-  const err = e as { kind?: string; message?: string; hint?: string; retryable?: boolean }
+  const err = e as {
+    kind?: string; message?: string; hint?: string; retryable?: boolean; mayHaveApplied?: boolean
+  }
   // usage 类错误（store 层预检抛出，如未知列/缺列/连接已关闭）：归 usageFail 双通道、
   // 退出码 2 —— 这是用法错误不是环境故障（M1 修：此前被下方排除条件挡住后落 internal）。
   if (err.kind === 'usage') {
@@ -65,7 +67,10 @@ export function thrownToExit(e: unknown, profileFlag?: string, backendFlag?: str
   }
   if (err.kind) {
     return fail({ code: err.kind, kind: err.kind, retryable: err.retryable ?? false,
-      message: err.message ?? String(e), hint: err.hint })
+      message: err.message ?? String(e), hint: err.hint,
+      // 执行标记必须跟着信封走（audit4 复评 P1）：`sync run` 的顶层出口就是本函数 ——
+      // 丢掉后 Agent 只看到「执行期失败」，会把可能已执行的写请求当普通失败重跑。
+      ...(err.mayHaveApplied === true ? { mayHaveApplied: true as const } : {}) })
   }
   // ⚠️ 无 kind 的错误分两类（spec §8.2 验收 41/54）：
   // ① DuckDB 拒绝打开非 DuckDB 文件 / 执行期错误 → 环境/数据问题，退出码 1、internal；

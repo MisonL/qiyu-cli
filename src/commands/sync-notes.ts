@@ -199,6 +199,11 @@ export function runFieldNotes(): Record<string, string> {
       + `其中 ${TASK_GAP_LOSSY_REASONS.join(' / ')} 描述的行确实没落库（detail 是丢失规模，`
       + '报告人类核对接口形态）；其余可能只是筛选没命中或空窗本来为空，未必缺数据',
     'tasks[].gaps[].reason': '缺口成因（取值与动作见 README 的 gaps 图例）',
+    'tasks[].gaps[].may_have_applied': '仅当出现为 `true`：该缺口底层是一次危险接口'
+      + '（写操作）请求已发出后的可重试失败，服务端可能已执行（判据同错误信封的 '
+      + '`error.may_have_applied`）；缺席 = 与请求执行无关。为 true 时重跑该窗会再发一次'
+      + '同一写请求（如会话导出会再建一个导出任务），先只读确认再决定。⚠️ 只在本次 `sync run` '
+      + '的输出里 —— `sync_gaps` 无此列（`sync status` 的缺口看 `detail` 文本里的同句提示）',
     'tasks[].gaps[].detail': '给人读的说明（本命令是引擎产出的原文）。⚠️ 对丢失档的 reason，'
       + '这里给出的是丢失规模；其余 reason 下它只是描述，不代表数据缺失。'
       + '⚠️ `write_failed` 的 detail 若点名「库里的同名对象不是基表（view 等）」，'

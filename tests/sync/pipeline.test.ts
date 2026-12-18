@@ -803,17 +803,19 @@ describe('C-8：尾部标记行（导出窗口声明）与请求窗口核对', (
     }
   })
 
-  it('② 空会话 + 无尾标记 → gap 落 sync_gaps（reason=export_fixture_unreported，中文说明可见）', async () => {
+  it('② 空会话 + 无尾标记 → gap 落 sync_gaps（reason=export_fixture_unreported，中文说明可见）；危险端点不走假空重试（只 create 一次）', async () => {
     // 空窗且导出流没有窗口声明：可能是真空、也可能被截断 —— 不判失败，但绝不静默
     const m = stubCreateCheck()
     try {
       const store = await fresh()
-      // 空窗会触发引擎的假空重试一次（fetch 再来一遍）—— zip 内容恒为空窗形态
       const t = withContent(sessionsById('sessions.export')!, '')
       const r = await runTask(t, ctx(store, { rangeOverride: { start: 0, end: DAY } }))
       expect(r.status).toBe('complete')          // gapHint 不把窗口打成失败（提示 ≠ 失败）
       expect(r.windows).toEqual({ total: 1, succeeded: 1, failed: 0, skipped: 0 })
-      expect(m.mock.calls.length).toBe(4)        // create+check × 2（假空重试）
+      // audit4 复评 P1：sessions.export 的 fetch 每次都会发起危险的 export.session create ——
+      // 假空重试对空窗再跑一遍 fetch 会建出两个服务端导出任务。危险端点任务不做假空重试：
+      // create+check 各一次（此前是 ×2）。
+      expect(m.mock.calls.length).toBe(2)        // create+check × 1（危险端点跳过假空重试）
       expect(r.gaps.length).toBe(1)
       expect(r.gaps[0]!.reason).toBe('export_fixture_unreported')
       expect(r.gaps[0]!.detail).toMatch(/未上报尾部标记行/)

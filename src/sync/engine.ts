@@ -38,6 +38,7 @@ import { sliceByMaxWindow } from './windowing.js'
 import { isLockError } from '../store/retry.js'
 import { storeInitCommand, syncRunCommand } from '../output.js'
 import { clampGateWait } from './rate-gate.js'
+import { byIdOrUndefined } from '../core/registry/index.js'
 import { shanghaiDayIso, shanghaiDayStart, shanghaiYesterdayStart } from './day.js'
 import type {
   SyncTask, RunCtx, TaskRunResult, GapInfo, WindowRef, FetchCtx, FetchResult, TaskGapReason,
@@ -156,10 +157,22 @@ function fetchGapReason(e: unknown): 'fetch_failed' | 'rate_limit_local' {
   return safeKindOf(e) === 'rate_limit_local' ? 'rate_limit_local' : 'fetch_failed'
 }
 
+/**
+ * 带执行标记的取数失败（危险接口请求已发出后，`QiyuError.mayHaveApplied`）：gap 是运行层
+ * 唯一可见的失败通道（`sync run` 的 `gaps[].detail` 与 `sync_gaps` 落库原文）—— 不把
+ * 「可能已被服务端执行」写在明处，Agent 只读到「取数失败」就会把可能已执行的写请求当
+ * 普通失败重跑，而重跑该窗会再发一次同一写请求（audit4 复评 P1 / CR 第四轮）。
+ * 后缀锚在 `may_have_applied` 这个词上（与错误信封同词）：Agent 按它分支。
+ */
+const GAP_MAYBE_APPLIED_NOTE =
+  ' —— ⚠️ 该请求已发出，可能已被服务端执行（may_have_applied）：'
+  + '重跑该窗会再发一次同一写请求，先只读确认再决定'
+
 function fetchGapDetail(e: unknown): string {
-  return fetchGapReason(e) === 'rate_limit_local'
+  const base = fetchGapReason(e) === 'rate_limit_local'
     ? textOf(e)
     : failDetail('取数失败', e)
+  return safeBoolField(e, 'mayHaveApplied') === true ? base + GAP_MAYBE_APPLIED_NOTE : base
 }
 
 /**
@@ -361,8 +374,12 @@ const withStoreRetries = <T>(ctx: RunCtx, op: () => Promise<T>): Promise<T> =>
 
 /** 本窗 gap 落库 + 收集（独立事务：本窗已回滚，gap 不能混进失败事务）。 */
 async function storeGap(ctx: RunCtx, task: SyncTask, w: Range,
-  reason: WindowGapReason, detail: string, gaps: GapInfo[]): Promise<void> {
-  const info: GapInfo = { rangeStart: String(w.start), rangeEnd: String(w.end), reason, detail }
+  reason: WindowGapReason, detail: string, gaps: GapInfo[],
+  marked = false): Promise<void> {
+  const info: GapInfo = {
+    rangeStart: String(w.start), rangeEnd: String(w.end), reason, detail,
+    ...(marked ? { mayHaveApplied: true as const } : {}),
+  }
   await withStoreRetries(ctx, () => ctx.store.transaction(async (tx) => {
     await recordGap(tx, task.id, info.rangeStart, info.rangeEnd, reason, detail, { now: ctx.clock })
   }))
@@ -387,7 +404,8 @@ const isStoreRetired = (e: unknown): boolean => safeCodeOf(e) === 'store_retired
 async function storeGapOrPrimary(ctx: RunCtx, task: SyncTask, w: Range,
   reason: WindowGapReason, detail: string, gaps: GapInfo[], primary: unknown): Promise<void> {
   try {
-    await storeGap(ctx, task, w, reason, detail, gaps)
+    await storeGap(ctx, task, w, reason, detail, gaps,
+      safeBoolField(primary, 'mayHaveApplied') === true)
   } catch (e) {
     if (!isStoreRetired(e)) throw e
     // 主失败本身已让实例退役（它先退役、gap 写是次生）→ 原样交回主失败（它带着恢复指令）。
@@ -404,6 +422,12 @@ async function storeGapOrPrimary(ctx: RunCtx, task: SyncTask, w: Range,
     ;(wrapped as { kind?: string }).kind = safeKindOf(e) ?? 'internal'
     ;(wrapped as { retryable?: boolean }).retryable = false
     ;(wrapped as { code?: string }).code = 'store_retired'
+    // 主失败带执行标记（危险接口请求已发出后的可重试失败）时包装必须原样带走它
+    // （audit4 复评 P1）：`thrownToExit` 只读顶层字段、不沿 `cause` 找 —— 丢掉后信封
+    // 没有 `may_have_applied`，恢复者会以为重建后重跑是安全的。
+    if (safeBoolField(primary, 'mayHaveApplied') === true) {
+      ;(wrapped as { mayHaveApplied?: true }).mayHaveApplied = true
+    }
     const eh = safeStringField(e, 'hint')
     const ph = safeStringField(primary, 'hint')
     const hints = [eh, ph].filter((h): h is string => typeof h === 'string')
@@ -499,10 +523,25 @@ async function commitWindow(ctx: RunCtx, task: SyncTask, w: Range,
   return withStoreRetries(ctx, commit)
 }
 
-/** 假空重试（spec §5.2）：空结果重试一次再判空；判空推进 complete（空数据 ≠ 未同步）。 */
+/**
+ * 该任务的取数路径里是否有**危险端点**（判据从注册表的 `dangerous` 事实派生，不给任务
+ * 声明再加一个可漏写的布尔 —— 与 gateEndpoints 同一取值源）。
+ * ⚠️ 用途：假空重试（spec §5.2）会对「合法的空窗」再跑一遍 `task.fetch` —— 读接口只是
+ * 多一次请求；`sessions.export` 的 fetch 每次都会发起危险的 `export.session` create，
+ * 空窗会因此建出**两个**服务端导出任务并烧两次限频配额（audit4 复评 P1：一次同步确认
+ * 变成两次副作用）。危险端点任务不做假空重试；空窗真伪由导出流的尾标记 fixture 核对
+ * 承担（C-8：`export_fixture_unreported` 等提示照常走 gapHint）。
+ */
+const taskHasDangerousEndpoint = (task: SyncTask): boolean =>
+  (task.gateEndpoints ?? [task.endpoint ?? task.id])
+    .some((id) => byIdOrUndefined(id)?.dangerous === true)
+
+/** 假空重试（spec §5.2）：空结果重试一次再判空；判空推进 complete（空数据 ≠ 未同步）。
+ *  危险端点任务**只取一次**（见 taskHasDangerousEndpoint 的说明）。 */
 async function fetchWithFakeEmptyRetry(task: SyncTask, ref: WindowRef, ctx: RunCtx): Promise<FetchResult> {
   const first = await task.fetch(ref, fetchCtx(ctx))
   if (first.rows.length > 0) return first
+  if (taskHasDangerousEndpoint(task)) return first
   return task.fetch(ref, fetchCtx(ctx))
 }
 

@@ -100,7 +100,13 @@ export async function callPaced(endpointId: string, body: unknown, ctx: PaceCtx,
     // 自动重放 = 可能建出两个导出任务）。远端限频的证据仍要落闸门（冷却行拦下一次
     // acquire，「宁可慢」），但只去掉等待与重放；同步的 14500（internal）没有冷却可写。
     if (err.mayHaveApplied === true) {
-      if (isRemote && ctx.gate) await ctx.gate.penalize(endpointId, seconds)
+      if (isRemote && ctx.gate) {
+        // ⚠️ 冷却写失败（store.transaction 可抛 store_locked / store_retired）**不能顶掉**
+        // 带标记的原始失败（CR 第四轮 major 问句）：顶掉后外层拿到的是无标记的 store 错误，
+        // 引擎的 `isTransient` 对 store_locked 判可重试 → 整窗重放 → 重复写。冷却行是
+        // 尽力而为的证据，写不进去就放弃它，原始失败照抛。
+        try { await ctx.gate.penalize(endpointId, seconds) } catch { /* 见上：丢证据保标记 */ }
+      }
       throw e
     }
     if ((!isLocal && !isRemote) || attempt >= MAX_PACE_ATTEMPTS) throw e

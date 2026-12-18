@@ -661,6 +661,33 @@ describe('两条反直觉事实的真库实测（图例的字面结论靠它成�
     expect(para, 'README 必须点破 status 的 gaps[].range 形态不同').toContain('gaps[].range')
   })
 
+  it('gaps[].may_have_applied：只在底层失败带执行标记时出现（audit4 复评 P1 的运行层通道）', () => {
+    // 单窗 fetch 失败不会把错误上抛给运行层（引擎记 gap 后继续）—— gap 是 Agent 能看到
+    // 「请求可能已被服务端执行」的唯一结构化通道；缺席 = 与执行无关（协议同错误信封）。
+    const marked = taskOut({
+      taskId: 'sessions.export', status: 'partial',
+      windows: { total: 1, succeeded: 0, failed: 1, skipped: 0 },
+      rows: { fetched: 0, written: 0 }, resolvedRange: { start: 0, end: DAY },
+      gaps: [{
+        rangeStart: '0', rangeEnd: String(DAY), reason: 'fetch_failed', detail: '取数失败（底层：x）',
+        mayHaveApplied: true,
+      }],
+    }, null, null)
+    const gap = (marked.gaps as unknown as Array<Record<string, unknown>>)[0]!
+    expect(gap.may_have_applied, '标记必须落成下划线键').toBe(true)
+    // 对照：普通失败不得出现该键（二值协议：缺席 = 与请求执行无关）
+    const plain = taskOut({
+      taskId: 'reports.overview', status: 'partial',
+      windows: { total: 1, succeeded: 0, failed: 1, skipped: 0 },
+      rows: { fetched: 0, written: 0 }, resolvedRange: { start: 0, end: DAY },
+      gaps: [{ rangeStart: '0', rangeEnd: String(DAY), reason: 'fetch_failed', detail: 'x' }],
+    }, null, null)
+    expect((plain.gaps as unknown as Array<Record<string, unknown>>)[0]!).not.toHaveProperty('may_have_applied')
+    // 图例（field_notes）必须解释该键，且声明它只在 run 输出里（sync_gaps 无此列）
+    expect(runFieldNotes()['tasks[].gaps[].may_have_applied']).toContain('may_have_applied')
+    expect(runFieldNotes()['tasks[].gaps[].may_have_applied']).toContain('sync status')
+  })
+
   it('残留写者章 → locked:true，而 verify 仍报一致（「不是正在同步中」的实证）', async () => {
     const store = await fresh()
     await store.transaction(async (tx) => {

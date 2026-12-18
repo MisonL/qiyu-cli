@@ -871,6 +871,23 @@ describe('store 命令面与 help', () => {
     expect(e.hint, '不得退回普通撞锁的「稍后重试」指引').not.toMatch(/稍后重试/)
   })
 
+  it('命令出口：带执行标记的失败经 thrownToExit 透传为 may_have_applied: true（audit4 复评 P1）', async () => {
+    // `sync run` 的顶层出口就是 `thrownToExit`（`store status` 族与它共用）：引擎把带标记的
+    // 危险失败交给它（如补记缺口时实例退役的包装）时，标记必须落进错误信封 —— 否则恢复者
+    // 只看到「执行期失败」，会把可能已执行的写请求当普通失败重跑。
+    const { thrownToExit } = await import('../../src/commands/store.js')
+    const marked = Object.assign(new Error('接口 export.session 触发限流（14009）'), {
+      code: '14009', kind: 'rate_limit', retryable: true, mayHaveApplied: true as const,
+      hint: '先只读确认',
+    })
+    expect(thrownToExit(marked)).toBe(1)
+    expect(JSON.parse(out).error.may_have_applied, '执行标记必须随信封到顶层').toBe(true)
+    out = ''
+    const plain = Object.assign(new Error('上游抖动'), { kind: 'internal', retryable: true })
+    expect(thrownToExit(plain)).toBe(1)
+    expect(JSON.parse(out).error).not.toHaveProperty('may_have_applied')
+  })
+
   // —— 权限错误（errno）分流：判据必须匹配**真实到达该函数的报文形态** ——
   // ⚠️ 2026-10-31 实测修缺陷：原判据是 `/^(EACCES|EPERM|EROFS)/`，按 Node `fs` 的报文
   // 前缀写成 —— 但 store 链路**零 `node:fs`**（lstat/stat/mkdir 的 errno 分流都在命令层

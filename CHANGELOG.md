@@ -39,9 +39,20 @@
   任务层与引擎层会各自再放一次（一次确认可能变成两次导出任务创建）。现在带
   `mayHaveApplied: true` 的失败在两层都不进自动重试（任务层仍写远程限频的冷却证据，但不等待、
   不重放）；回归测试钉住「只发一次请求且标记保留」（14009 与 14500，任务层、流水线、引擎三层）。
+- **同步引擎补上四个「一次确认 = 一次副作用」缺口**（2026-12-18 第四轮复评 recheck8 P1×4）：
+  ① 假空重试对「合法的空窗」重跑整段 fetch —— 危险端点任务（`sessions.export` 的 fetch 每次
+  发起 `export.session` create）空窗会建出第二个服务端导出任务；判据从注册表 `dangerous` 派生
+  （`taskHasDangerousEndpoint`），危险端点任务不做假空重试。② `callPaced` 在带标记的失败上仍
+  尽力写冷却行，但 `penalize` 的事务失败（`store_locked`/退役）会顶掉带标记的原始失败并把引擎
+  引向整窗重放 —— 改为失败隔离：写不进冷却就丢证据、原样抛出带标记的失败。③ sync gap 消费
+  丢执行标记 —— `sync run` 的 `gaps[]` 增加 `may_have_applied: true`（仅 true 时出现；缺席 =
+  与执行无关），`detail` 文本同时写入同句提示（`sync_gaps` 无此列，`sync status` 按文本判）。
+  ④ 补记缺口时实例退役的包装（`storeGapOrPrimary`）与 `thrownToExit` 都丢掉 `mayHaveApplied`
+  —— 包装原样带走标记，`thrownToExit` 透传为信封的 `error.may_have_applied`。
 - **README 补齐「写入非 default 档 + 定时同步」的可复制路径**（2026-12-18 第四轮审计 P2）：
   `sync install --profile <档>` 显式固定档位（写进调度命令），并写明环境凭证不写进
-  plist/unit、launchd 不继承交互 shell 变量——凭证要写进配置文件或由调度器注入；
+  plist/unit、launchd 不继承交互 shell 变量，且环境凭证与 `--profile`/`QIYU_PROFILE` 并用是
+  用法错误（退出码 2）—— 固定档位的调度任务只能用配置文件凭证；
   契约 13 的结构标记补上 SKILL.md 知识库写族与工单写族两个载体（此前只锚 errors.md，
   删掉 SKILL.md 的标签纪律仍全绿）。
 - **危险接口的执行不确定性标记收口为「危险且可重试」判据**（2026-12-17/18 双路审计）：

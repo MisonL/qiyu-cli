@@ -216,6 +216,9 @@ export function taskOut(r: TaskRunResult, watermark: string | null, lastSyncedAt
     gaps: r.gaps.map((g) => ({
       range: [msToShanghaiIso(g.rangeStart), msToShanghaiIso(g.rangeEnd)],
       reason: g.reason, detail: g.detail,
+      // 危险接口请求已发出后的失败：底层请求可能已被服务端执行（判据同错误信封）——
+      // 只出现 true；缺席 = 与执行无关（audit4 复评 P1：运行层要看得到这个事实）。
+      ...(g.mayHaveApplied === true ? { may_have_applied: true as const } : {}),
     })),
     // 命令层的按任务说明（恒在，可为空数组）：当前唯一生产者是「请求区间早于接口下界」
     //（见 runSyncRun 的 floorNote）——把「区间不可得」与「同步故障」在输出里分开。

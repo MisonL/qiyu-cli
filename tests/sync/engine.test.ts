@@ -624,8 +624,9 @@ describe('失败窗有界重试（B 中-3）', () => {
 
   // audit4 P1（引擎侧）：`isTransient` 对 `retryable:true` 的 internal（14500）原本直接
   // 放行，引擎包裹的整窗重放（fetchWithFakeEmptyRetry）会把包含 export.session create
-  // 的流水线整段再跑一遍 —— 会话任务假空重试还会再翻一倍。带 `mayHaveApplied: true`
-  // 的失败必须一次都不重试，且标记要透到 gap 之外、原样上抛给运行层。
+  // 的流水线整段再跑一遍。带 `mayHaveApplied: true` 的失败必须一次都不重试；标记也不能
+  // 停在引擎内部 —— 单窗失败**不上抛**（runTask 记 gap 后继续），运行层唯一的通道是 gap，
+  // 所以结构化位（GapInfo.mayHaveApplied）与 detail 文本都要带上它。
   it('执行标记（mayHaveApplied）终止引擎重试：internal/14500 只发一次（audit4 P1）', async () => {
     const store = await fresh()
     let calls = 0
@@ -641,6 +642,26 @@ describe('失败窗有界重试（B 中-3）', () => {
     expect(r.status).toBe('partial')
     expect(calls, '标记优先于 retryable 判据：绝不第二次执行（可能建出第二个导出任务）').toBe(1)
     expect(r.gaps.map((g) => g.reason)).toEqual(['fetch_failed'])
+    // 运行层通道：结构化位 + detail 文本（sync_gaps 无此列，跨命令只剩文本）
+    expect(r.gaps[0]).toMatchObject({ mayHaveApplied: true })
+    expect(r.gaps[0]!.detail, 'gap 正文必须把「可能已执行」写在明处').toContain('may_have_applied')
+    expect(r.gaps[0]!.detail).toContain('可能已被服务端执行')
+    // 落库的 detail 与内存 gap 同文（sync status 读的是这一份）
+    const stored = await store.query('SELECT detail FROM sync_gaps')
+    expect(String(stored.rows[0]!.detail)).toContain('may_have_applied')
+    await store.close()
+  })
+
+  it('不带执行标记的取数失败：gap 既无结构化位也不加提示句（判据是标记，不是「凡是失败」）', async () => {
+    const store = await fresh()
+    const t = fakeTask({
+      fetch: async () => {
+        throw Object.assign(new Error('系统繁忙'), { code: '14500', kind: 'internal', retryable: true })
+      },
+    })
+    const r = await runTask(t, ctx(store, { sleep: async () => {} }))
+    expect(r.gaps[0]).not.toHaveProperty('mayHaveApplied')
+    expect(r.gaps[0]!.detail, '未标记 = 与请求执行无关，不得谎报「可能已执行」').not.toContain('may_have_applied')
     await store.close()
   })
 
@@ -660,6 +681,29 @@ describe('失败窗有界重试（B 中-3）', () => {
     expect(r.status).toBe('partial')
     expect(calls).toBe(2)   // 假空重试一次 + 标记失败后不再进 withRetries 预算
     expect(r.gaps.map((g) => g.reason)).toEqual(['fetch_failed'])
+    await store.close()
+  })
+
+  // audit4 复评 P1：假空重试是「空结果再取一次」的整段 fetch 重放 —— 对读端点只是多一次
+  // 请求，对危险端点（sessions.export 的 fetch 每次都发起 export.session create）则是
+  // 建出第二个服务端导出任务。判据从注册表的 dangerous 事实派生（taskHasDangerousEndpoint），
+  // 危险端点任务空窗只取一次；空窗真伪由导出流的尾标记 fixture 核对承担。
+  it('危险端点任务不做假空重试：空窗只取一次（不二次触发 export.session create）；读端点照旧', async () => {
+    const store = await fresh()
+    let calls = 0
+    const dangerous = fakeTask({
+      endpoint: 'export.session',   // sessions.export 声明的端点（registry dangerous=true）
+      fetch: async () => { calls++; return { rows: [], apiCount: 0 } },
+    })
+    const r = await runTask(dangerous, ctx(store, { sleep: async () => {} }))
+    expect(r.status).toBe('complete')
+    expect(calls, '危险端点：空结果不二次 fetch（第二次 create 会再建一个导出任务）').toBe(1)
+    calls = 0
+    const readTask = fakeTask({
+      fetch: async () => { calls++; return { rows: [], apiCount: 0 } },
+    })
+    await runTask(readTask, ctx(store, { sleep: async () => {} }))
+    expect(calls, '读端点空窗照旧二次 fetch（spec §5.2 假空重试）').toBe(2)
     await store.close()
   })
 })
@@ -1311,6 +1355,29 @@ describe('COMMIT 结果未知 → 引擎交回主失败（不换成退役文案�
       expect(e!.message, '取数原始失败必须保留').toMatch(/注入：取数失败/)
       expect(e!.message, '缺口事务退役的事实也要在').toMatch(/补记缺口时实例退役|退役/)
       expect(e!.code, '编排层要能识别退役').toBe('store_retired')
+    } finally {
+      await store.close()
+    }
+  })
+
+  it('主失败带执行标记 + 补记缺口时实例退役 → 退役包装必须原样带走 mayHaveApplied（audit4 复评 P1）', async () => {
+    // 复现路径（recheck8 P1）：带标记的危险失败 → gap 事务首次让 Store 退役 →
+    // `storeGapOrPrimary` 造 wrapped（code=store_retired）。包装若只拼 message/hint、
+    // 不复制 mayHaveApplied，`thrownToExit` 只读顶层字段 → 信封没有 may_have_applied，
+    // 恢复者会以为「重建后重跑是安全的」。标记必须像 hint 一样被包装带走。
+    const { store } = await storeWithCommitFailureAt(2)
+    try {
+      const marked = Object.assign(new Error('接口 export.session 触发限流（14009）'), {
+        code: '14009', kind: 'rate_limit', retryable: true, mayHaveApplied: true as const,
+        hint: '先只读确认',
+      })
+      const t = fakeTask({ fetch: async () => { throw marked } })
+      const e = await runTask(t, ctx(store, { sleep: async () => {} })).then(() => null,
+        (x: unknown) => x as Error & { code?: string; mayHaveApplied?: boolean })
+      expect(e, '必须以错误收尾').not.toBeNull()
+      expect(e!.code, '编排层要能识别退役').toBe('store_retired')
+      expect(e!.message, '主失败原文保留').toMatch(/export\.session/)
+      expect(e!.mayHaveApplied, '执行标记必须随包装到顶层（thrownToExit 只看顶层）').toBe(true)
     } finally {
       await store.close()
     }

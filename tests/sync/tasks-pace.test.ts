@@ -172,4 +172,25 @@ describe('任务层 callPaced —— 带执行标记的失败不进自动重试�
     expect(callMock).toHaveBeenCalledTimes(2)   // 未标记 = 执行独立，重放安全
     expect(waits).toEqual([6_000])
   })
+
+  // audit4 复评 P1 / CR 第四轮 major 问句：penalize 是一次真实的 store.transaction ——
+  // 并发写者可以让它抛 store_locked（引擎的 isTransient 对 store_locked 判可重试）。
+  // 若 penalize 的拒绝顶掉带标记的原始失败，外层看到的将是「可重试的 store 错误」→
+  // 整窗重放 → 重复写 / 重复建导出任务。冷却行是尽力而为的证据：写不进去就丢证据保标记。
+  it('gate.penalize 写冷却失败（store_locked）→ 原始带标记失败不被动摇、不重放、不等待', async () => {
+    penalize = vi.fn(async () => {
+      throw Object.assign(new Error('Conflicting lock'), { kind: 'store_locked', retryable: true })
+    })
+    callMock.mockRejectedValueOnce(Object.assign(new Error('接口 export.session 触发限流（14009）'), {
+      code: '14009', kind: 'rate_limit', retryable: true, mayHaveApplied: true,
+      retryAfter: { seconds: 5, source: 'observed' },
+    }))
+    const err = await callPaced('export.session', { start: 0, end: 1 }, paceCtx(fakeGate()))
+      .then(() => null, (e) => e)
+    expect(err, '交回的必须是带标记的原始限流，而不是 penalize 抛出的 store_locked')
+      .toMatchObject({ code: '14009', kind: 'rate_limit', mayHaveApplied: true })
+    expect(callMock).toHaveBeenCalledTimes(1)
+    expect(waits).toEqual([])
+    expect(penalize).toHaveBeenCalledTimes(1)   // 尽力写过一次，失败了就放弃
+  })
 })
