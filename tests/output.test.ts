@@ -120,6 +120,24 @@ describe('失败输出', () => {
     expect(code).toBe(1)
   })
 
+  it('mayHaveApplied 序列化为 error.may_have_applied: true；不给/false 都不出键（CodeRabbit 问句的可执行答案）', () => {
+    // fail() 是唯一的错误信封出口：调用方传驼峰 `mayHaveApplied`，出参必须落成下划线
+    // `may_have_applied`（output.ts:707）。序列化丢了它，Agent 只剩 retryable:true 可看 ——
+    // 正是 2026-12-17 审计里最贵的那条路径（危险写重发 = 二次执行）。
+    const code = fail({ code: '14500', kind: 'internal', retryable: true, message: 'x', mayHaveApplied: true })
+    const e = JSON.parse(out).error
+    expect(e.may_have_applied, 'true 必须落成下划线键').toBe(true)
+    expect(code, 'internal 走默认业务退出码').toBe(1)
+    // 不给 → 键整个不出现（二值协议：缺席 = 与请求执行无关，不能输出 false 冒充真话）。
+    out = ''
+    fail({ code: '14009', kind: 'rate_limit', retryable: true, message: 'x' })
+    expect(JSON.parse(out).error).not.toHaveProperty('may_have_applied')
+    // 只认 true：falsy 值不输出（与 ErrorInput.mayHaveApplied?: true 的类型声明一致）。
+    out = ''
+    fail({ code: '14500', kind: 'internal', retryable: true, message: 'x', mayHaveApplied: undefined })
+    expect(JSON.parse(out).error).not.toHaveProperty('may_have_applied')
+  })
+
   it('危险操作未确认时退出码为 4，并携带确认所需字段', () => {
     // ⚠️ 调用方只给 confirmRequired 一个字段。原先这里传了 confirmArg/risk 并加
     // `as never` 绕过类型检查 —— 那两个键 ErrorInput 根本不认，fail() 也从不读，

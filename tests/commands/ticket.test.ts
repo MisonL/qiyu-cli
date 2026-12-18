@@ -160,6 +160,17 @@ describe('ticket —— 门禁与 preview', () => {
     expect(e.may_have_applied).toBe(true)
     expect(e.endpoint).toBe('ticket.reply')
   })
+
+  it('ticket finish 发送后响应失败（网络类）同样带 may_have_applied 与 endpoint（CodeRabbit 点名的 finish 路径）', async () => {
+    // 第二轮复评点名的路径：批准的 finish 响应失败后 http.ts 的 fetch 抛错出口带执行
+    // 标记；runTicket 外层 catch 的 sendSpec 必须把 ticket.finish 的 spec 传下去。
+    vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new Error('fetch failed', { cause: new Error('read ECONNRESET') }))))
+    expect(await ticketCommand(['finish', '--ticket-id', '42', '--staff', '1001', '--yes'])).toBe(3)
+    const e = errorOf()
+    expect(e.kind).toBe('network')
+    expect(e.may_have_applied).toBe(true)
+    expect(e.endpoint).toBe('ticket.finish')
+  })
 })
 
 describe('ticket —— 本地校验（触网前）', () => {

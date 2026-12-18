@@ -2060,6 +2060,9 @@ describe('限流 → 本地 fallback 建议（G1）', () => {
     expect(e.kind).toBe('rate_limit')
     expect(e).not.toHaveProperty('retry_strategy')
     expect(e).not.toHaveProperty('fallback')
+    // api call 适配器也走 mapThrownToExit（api.ts:806 → 892）：危险的 14009 必须把
+    // 执行标记透到最终信封（CodeRabbit 问句点名检查的 api call 适配器）。
+    expect(e.may_have_applied, '危险接口限流的执行标记必须到信封').toBe(true)
   })
 
   it('探测抛异常 → 原始限流错误原样返回，不变成内部错误', async () => {
