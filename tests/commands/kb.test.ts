@@ -643,6 +643,27 @@ describe('kb edit', () => {
     expect(e.kind).toBe('network')
     expect(e).not.toHaveProperty('may_have_applied')
   })
+
+  it('写端点返回 14500 internal/retryable：failTagged 透传 may_have_applied 与 endpoint（2026-12-18 审计 P1 命令层）', async () => {
+    // 命令层的序列化答案（CodeRabbit 问句）：classify 的 14500 分支产出 kind internal/
+    // retryable:true，http.ts 的「危险且可重试」收口带 mayHaveApplied —— failTagged 必须
+    // 原样透传到信封（不能因 kind 不是 network/rate_limit 而丢标记或丢 endpoint）。
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname
+      if (path === WRITE_PATHS.detail) {
+        return Promise.resolve(new Response(JSON.stringify({ code: 200, data: DETAIL }),
+          { status: 200, headers: { 'content-type': 'application/json' } }))
+      }
+      return Promise.resolve(new Response(JSON.stringify({ code: 14500, message: 'Internal Error, retry later' }),
+        { status: 200, headers: { 'content-type': 'application/json' } }))
+    }))
+    expect(await kbCommand([...editBase, '--question', 'x', '--yes'])).toBe(1)
+    const e = errorOf()
+    expect(e.kind).toBe('internal')
+    expect(e.retryable).toBe(true)
+    expect(e.may_have_applied, '危险写族的 internal/retryable 必须带执行标记').toBe(true)
+    expect(e.endpoint, '复核指引按 error.endpoint 选只读命令').toBe('ai.knowledge.editKnowledge')
+  })
 })
 
 const NOSIM_OK = { code: 200, data: true }

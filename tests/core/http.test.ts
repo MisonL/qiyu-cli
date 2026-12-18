@@ -612,8 +612,7 @@ describe('call', () => {
   // 2026-11-14（历史审查 PR#58 复核）：令牌只在进入重试循环前取一次，而每条重试分支都
   // 会再发一个真实请求 —— `limit:1` 的接口一次逻辑调用能发出 3 个请求。修法是把「取令牌」
   // 收敛成唯一出口 `acquireToken()`，**每次出站请求**都过它。
-  it('每条网络重试都重新取令牌：limit=1 的接口第二次请求前被本地预算拦住', async () => {
-    // `ai.knowledge.getCategoryTree` 是限频表里 1 次/1 秒的接口：首次请求耗尽窗口，
+  it('每条网络重试都重新取令牌：limit=1 的接口第二次请求前被本地预算拦住', async () => {    // `ai.knowledge.getCategoryTree` 是限频表里 1 次/1 秒的接口：首次请求耗尽窗口，
     // 5xx 想重试时必须再取一次令牌 —— 现在取不到，报 local_rate_limit（可重试、带等待），
     // 而不是照常发出第 2、3 个请求。
     let attempts = 0
@@ -637,6 +636,24 @@ describe('call', () => {
     await expect(call(byId('ai.knowledge.getCategoryTree'), {}, { credentials: CREDS }))
       .resolves.toBeTruthy()
     expect(attempts).toBe(1)
+  })
+
+  it('危险接口被本地令牌桶挡下（local_rate_limit）：可重试但不得带 mayHaveApplied（请求还没发出）', async () => {
+    // 2026-12-18 复审 P3 的边界：判据是「危险且可重试」，但**发送前**的本地限频是
+    // 执行无关错误（fetch 都没发生）—— 标记缺席在这里是真话，不能一刀切成「危险接口
+    // 一切可重试都带」。addKnowledge 是 1 次/秒的 dangerous 接口：首呼耗尽窗口，二呼
+    // 在 acquireToken 处就抛出。
+    fetchMock.mockImplementation(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, data: { id: 1 } }),
+      { status: 200, headers: { 'content-type': 'application/json' } })))
+    await expect(call(byId('ai.knowledge.addKnowledge'), { robotId: 1 }, { credentials: CREDS }))
+      .resolves.toBeTruthy()
+    let attempts = 0
+    fetchMock.mockImplementation(() => { attempts++; return Promise.resolve(new Response('{}', { status: 200 })) })
+    const err = await call(byId('ai.knowledge.addKnowledge'), { robotId: 1 }, { credentials: CREDS }).catch((e) => e)
+    expect(attempts, '本地限频在 fetch 之前挡下').toBe(0)
+    expect(err).toMatchObject({ code: 'local_rate_limit', kind: 'rate_limit', retryable: true })
+    expect(err.mayHaveApplied, '请求没发出，执行标记必须缺席').toBeUndefined()
   })
 
   it('404 且响应不是 JSON（nginx HTML）→ route_not_found，不是 internal', async () => {

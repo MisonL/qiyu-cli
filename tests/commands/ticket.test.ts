@@ -148,6 +148,18 @@ describe('ticket —— 门禁与 preview', () => {
     expect(e.endpoint, '复核指引按 error.endpoint 选命令，写族必须给').toBe('ticket.reply')
     expect(e.unverified_endpoint).toBe(true)
   })
+
+  it('发送后 14500 internal/retryable：mapThrownToExit 透传 may_have_applied 与 endpoint（CodeRabbit 问句的可执行答案）', async () => {
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 14500, message: 'Internal Error, retry later' }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    expect(await ticketCommand(['reply', '--ticket-id', '42', '--staff', '1001', '--comment', 'x', '--yes'])).toBe(1)
+    const e = errorOf()
+    expect(e.kind).toBe('internal')
+    expect(e.retryable).toBe(true)
+    expect(e.may_have_applied).toBe(true)
+    expect(e.endpoint).toBe('ticket.reply')
+  })
 })
 
 describe('ticket —— 本地校验（触网前）', () => {
