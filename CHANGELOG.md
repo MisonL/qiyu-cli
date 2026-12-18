@@ -39,7 +39,7 @@
   任务层与引擎层会各自再放一次（一次确认可能变成两次导出任务创建）。现在带
   `mayHaveApplied: true` 的失败在两层都不进自动重试（任务层仍写远程限频的冷却证据，但不等待、
   不重放）；回归测试钉住「只发一次请求且标记保留」（14009 与 14500，任务层、流水线、引擎三层）。
-- **同步引擎补上六个「一次确认 = 一次副作用」缺口**（2026-12-18 第四轮复评 recheck8 P1×4 + recheck9 P1/CR 复审）：
+- **同步引擎补齐「一次确认 = 一次副作用」缺口**（2026-12-18 第四轮复评 recheck8 P1×4 + recheck9 + recheck10 × CR 复审）：
   ① 假空重试对「合法的空窗」重跑整段 fetch —— 危险端点任务（`sessions.export` 的 fetch 每次
   发起 `export.session` create）空窗会建出第二个服务端导出任务；判据从注册表 `dangerous` 派生
   （`taskHasDangerousEndpoint`），危险端点任务不做假空重试。② `callPaced` 在带标记的失败上仍
@@ -57,9 +57,18 @@
   （`markedSecondaryFailure` / `releaseLockPreservingMarker`，windowed/snapshot/rotated
   三处清锁统一走后者）。⑥ 危险端点判据的推导原先按
   `gateEndpoints ?? [endpoint ?? id]` 二选一 —— 任务声明了 `gateEndpoints` 却没把危险端点写进
-  去时会整段忽略 `endpoint`；改为取并集（`taskEndpointIds`）。skill 正文契约 13→14：
-  `errors.md` 的 `store_locked` 行补写该例外、重试总则的标记载体枚举由三者改四者（旧正文把
-  `store_locked` 写成无条件「退避后重试」）。
+  去时会整段忽略 `endpoint`；改为取并集（`taskEndpointIds`）。⑦ recheck10 P1/CR major ①：
+  rotated 的批次级清锁只查**本 plan** 的 gaps —— A 任务的清锁失败顶掉整批结果时，B 任务
+  已记入的标记缺口照样丢；改为按整批取证据（`firstMarkedEvidence`）。⑧ recheck10 CR major ②：
+  早先窗已记下标记缺口、随后主流程又抛别的无标记错误（后续窗撞锁重试耗尽、gapHint 落库
+  失败）而清锁成功时，标记仍会随结果一起消失 —— catch 级 `carryRecordedMark` 把已记录的
+  证据并进后来的错误（分类仍是后来的错误）。⑨ recheck10 P1：命令层 `sync run` 在结果已
+  产出之后的两处读库失败（后续任务抛错、汇总阶段逐任务读水位）同样会顶掉已完成结果里的
+  `gaps[].may_have_applied` —— 经引擎导出的同一实现点 `carryMarkedGapInto` 合入顶层。
+  包装只留一份同句提示（缺口 detail 尾部的 `GAP_MAYBE_APPLIED_NOTE` 先剥掉，不叠两套话）。
+  skill 正文契约 13→14：`errors.md` 的 `store_locked` 行补写该例外（覆盖补记缺口 / 清写者锁 /
+  汇总读库三处顶掉路径）、重试总则的标记载体枚举由三者改四者（旧正文把 `store_locked`
+  写成无条件「退避后重试」）。
 - **README 补齐「写入非 default 档 + 定时同步」的可复制路径**（2026-12-18 第四轮审计 P2）：
   `sync install --profile <档>` 显式固定档位（写进调度命令），并写明环境凭证不写进
   plist/unit、launchd 不继承交互 shell 变量，且环境凭证与 `--profile`/`QIYU_PROFILE` 并用是

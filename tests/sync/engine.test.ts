@@ -1502,14 +1502,14 @@ describe('COMMIT 结果未知 → 引擎交回主失败（不换成退役文案�
 })
 
 describe('执行标记不得被次生 Store 失败顶掉（Codex recheck9 P1 / CR recheck9 第二条）', () => {
-  /** 前 pass 次 store.transaction 放行，之后全部抛 store_locked（带 store 层同款文案与 hint）。 */
-  function lockAfter(store: Store, pass: number): () => void {
+  /** 只在 [failFrom, failFrom+span) 号事务上抛 store_locked（带 store 层同款文案与 hint）。 */
+  function lockSpan(store: Store, failFrom: number, span = Number.POSITIVE_INFINITY): () => void {
     const realTx = store.transaction.bind(store)
     let calls = 0
     const patched = store as unknown as { transaction: unknown }
     patched.transaction = (fn: Parameters<typeof store.transaction>[0]): Promise<unknown> => {
       calls++
-      if (calls > pass) {
+      if (calls >= failFrom && calls < failFrom + span) {
         throw Object.assign(new Error('数据库被其他进程占用：撞锁注入'), {
           kind: 'store_locked', retryable: true, hint: '请等它退出后重试',
         })
@@ -1518,6 +1518,8 @@ describe('执行标记不得被次生 Store 失败顶掉（Codex recheck9 P1 / C
     }
     return () => { patched.transaction = realTx }
   }
+  /** 前 pass 次放行、之后一直撞锁。 */
+  const lockAfter = (store: Store, pass: number): (() => void) => lockSpan(store, pass + 1)
 
   const markedFailure = (): Error => Object.assign(
     new Error('接口 export.session 触发限流（14009）'),
@@ -1572,6 +1574,8 @@ describe('执行标记不得被次生 Store 失败顶掉（Codex recheck9 P1 / C
       expect(e!.mayHaveApplied, '已记入的标记缺口被清锁失败顶掉 → 顶层必须仍是 true').toBe(true)
       expect(e!.message, '主文本必须是缺口 detail（含原始失败原文），不是凭空造的说明').toMatch(/14009/)
       expect(e!.message, '次生失败原文也要在').toMatch(/撞锁注入/)
+      expect((e!.message.match(/may_have_applied/g) ?? []).length,
+        '同一句提示只出现一次：缺口原文里的提示要剥掉，不叠两套话').toBe(1)
       expect(e!.hint).toMatch(/may_have_applied/)
     } finally {
       restore()
@@ -1612,6 +1616,100 @@ describe('执行标记不得被次生 Store 失败顶掉（Codex recheck9 P1 / C
       expect(e, 'snapshot 清锁失败必须以错误收尾').not.toBeNull()
       expect(e!.kind).toBe('store_locked')
       expect(e!.mayHaveApplied, 'snapshot 的清锁失败同样不得丢标记').toBe(true)
+    } finally {
+      restore()
+      await store.close()
+    }
+  })
+
+  it('rotated 两任务：A 的清锁失败必须带走 B 已记入的标记缺口（CR recheck10 major ①）', async () => {
+    const { runRotated } = await import('../../src/sync/engine.js')
+    const store = await fresh()
+    // 事务序：#1 A markPending、#2 B markPending、#3 A 数据窗、#4 B 缺口；#5 起 A 的清锁撞锁。
+    // 旧实现按 plan 取证据：A 自己的 gaps 无标记、propagating 为空 → 上抛无标记 store_locked，
+    // 整批结果（含 B 的 gaps[].may_have_applied）被顶掉。
+    const restore = lockSpan(store, 5)
+    try {
+      const a = fakeTask({
+        id: 'reports.a', reportDayRotation: true, maxWindowDays: 1,
+        fetch: async () => ({ rows: [{ id: '1', name: 'A', color: '#111111' }], apiCount: 1 }),
+      })
+      const b = fakeTask({
+        id: 'reports.b', reportDayRotation: true, maxWindowDays: 1, endpoint: 'export.session',
+        fetch: async () => { throw markedFailure() },
+      })
+      const e = await runRotated([a, b], ctx(store, { sleep: async () => {} })).then(() => null,
+        (x: unknown) => x as Error & { kind?: string; mayHaveApplied?: boolean })
+      expect(e, '清锁失败必须以错误收尾').not.toBeNull()
+      expect(e!.kind).toBe('store_locked')
+      expect(e!.mayHaveApplied, 'A 的清锁失败顶掉整批结果 → B 的标记必须升到顶层').toBe(true)
+      expect(e!.message, '主文本要指到带标记的那个任务').toMatch(/reports\.b/)
+      expect(e!.message).toMatch(/14009/)
+    } finally {
+      restore()
+      await store.close()
+    }
+  })
+
+  it('rotated：早先任务记下标记缺口、后续任务撞锁耗尽（清锁成功）→ 标记并进后来的错误（CR recheck10 major ②）', async () => {
+    const { runRotated } = await import('../../src/sync/engine.js')
+    const store = await fresh()
+    // 事务序：#1 A markPending、#2 B markPending、#3 A 缺口；
+    // #4..#12 B 数据窗（外层 withRetries(isTransient) × commitWindow 内层 withStoreRetries，
+    // 3×3 次）、#13..#15 B 的补记缺口（withStoreRetries 耗尽，随后无标记上抛）、
+    // #16/#17 两把清锁放行 —— 清锁成功时 finally 包装不触发，只有 catch 级合入能让信封
+    // 带上 A 的标记。
+    const restore = lockSpan(store, 4, 12)
+    try {
+      const a = fakeTask({
+        id: 'reports.a', reportDayRotation: true, maxWindowDays: 1, endpoint: 'export.session',
+        fetch: async () => { throw markedFailure() },
+      })
+      const b = fakeTask({
+        id: 'reports.b', reportDayRotation: true, maxWindowDays: 1,
+        fetch: async () => ({ rows: [{ id: '1', name: 'B', color: '#222222' }], apiCount: 1 }),
+      })
+      const e = await runRotated([a, b], ctx(store, { sleep: async () => {} })).then(() => null,
+        (x: unknown) => x as Error & { kind?: string; mayHaveApplied?: boolean })
+      expect(e, '后续任务失败必须以错误收尾').not.toBeNull()
+      expect(e!.kind, '分类仍是后来的 store_locked').toBe('store_locked')
+      expect(e!.mayHaveApplied, '早先任务记下的标记不得被后来的错误顶掉').toBe(true)
+      expect(e!.message, '主文本指向带标记的那个任务').toMatch(/reports\.a/)
+    } finally {
+      restore()
+      await store.close()
+    }
+  })
+
+  it('后续步骤持续撞锁而清锁成功 → 早先已记入的标记缺口必须并进后来的错误（CR recheck10 major ②）', async () => {
+    // 事务序：#1 markPending、#2 首窗缺口、#3 次窗数据窗、#4..#6 次窗 gapHint 落库（重试耗尽）、
+    // #7 清锁放行。清锁成功 → finally 的包装不会触发，上抛的只有主流程这个后来的错误；
+    // 不做 catch 级合入的话信封没有 may_have_applied（水位冻结在首窗，重跑会再发一次写）。
+    const store = await fresh()
+    const restore = lockSpan(store, 4, 3)
+    try {
+      let n = 0
+      const t = fakeTask({
+        maxWindowDays: 1, // 2 天区间 → 2 个 1 天窗
+        fetch: async () => {
+          n++
+          if (n === 1) throw markedFailure()
+          return {
+            rows: [{ id: '2', name: 'B', color: '#222222' }], apiCount: 1,
+            gapHint: { reason: 'filter_matched_no_staff' as const, detail: '筛选未命中任何客服' },
+          }
+        },
+      })
+      const e = await runTask(t, ctx(store, {
+        rangeOverride: { start: 0, end: 2 * DAY }, sleep: async () => {},
+      })).then(() => null,
+        (x: unknown) => x as Error & { kind?: string; hint?: string; mayHaveApplied?: boolean })
+      expect(e, 'gapHint 写不进去必须以错误收尾').not.toBeNull()
+      expect(e!.kind, '分类仍是后来的 store_locked').toBe('store_locked')
+      expect(e!.mayHaveApplied, '已记入的标记不得被后来的错误顶掉').toBe(true)
+      expect(e!.message, '主文本带早先的标记缺口原文').toMatch(/14009/)
+      expect(e!.message).toMatch(/撞锁注入/)
+      expect(e!.hint).toMatch(/may_have_applied/)
     } finally {
       restore()
       await store.close()

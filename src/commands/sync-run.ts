@@ -20,7 +20,7 @@ import { resolveStoreConfig, currentStoreEnv } from '../store/config.js'
 import { fileProfile } from '../core/config.js'
 import { resolveCredentialsUsingFile, currentCredentialEnv } from './credentials-source.js'
 import { RateGate } from '../sync/rate-gate.js'
-import { runTask, runRotated } from '../sync/engine.js'
+import { runTask, runRotated, carryMarkedGapInto } from '../sync/engine.js'
 import { SYNC_TASKS, taskById } from '../sync/registry.js'
 import type { SyncTask, RunCtx, TaskRunResult } from '../sync/types.js'
 import { readWatermark } from '../sync/state.js'
@@ -565,27 +565,42 @@ export async function runSyncRun(argv: string[]): Promise<number> {
       }
     }
     const ranks = [...new Set(selected.map((t) => taskRank(t)))].sort((a, b) => a - b)
-    for (const rank of ranks) {
-      const layer = selected.filter((t) => taskRank(t) === rank)
-      const rotated = layer.filter((t) => t.reportDayRotation)
-      const plain = layer.filter((t) => !t.reportDayRotation)
-        .map((t) => wireCategories(wireSessions(t, {}), robotIds, clock))
-      if (rotated.length > 0) {
-        results.push(...await runRotated(rotated, {
-          ...ctxBase, rangeOverride, onProgress,
-        }))
+    try {
+      for (const rank of ranks) {
+        const layer = selected.filter((t) => taskRank(t) === rank)
+        const rotated = layer.filter((t) => t.reportDayRotation)
+        const plain = layer.filter((t) => !t.reportDayRotation)
+          .map((t) => wireCategories(wireSessions(t, {}), robotIds, clock))
+        if (rotated.length > 0) {
+          results.push(...await runRotated(rotated, {
+            ...ctxBase, rangeOverride, onProgress,
+          }))
+        }
+        for (const t of plain) {
+          results.push(await runTask(t, { ...ctxBase, rangeOverride, onProgress }))
+        }
       }
-      for (const t of plain) {
-        results.push(await runTask(t, { ...ctxBase, rangeOverride, onProgress }))
-      }
+    } catch (e) {
+      // 后续任务抛出的无标记错误同样会顶掉已完成的整批结果（如 rank 1 的
+      // sessions.export 记了带标记的缺口，rank 2 的任务在 markPending 撞锁耗尽）——
+      // 已完成结果里的 `gaps[].may_have_applied` 必须升到这个错误上（recheck10 同款判据）。
+      throw carryMarkedGapInto(e, results, '后续任务')
     }
 
     // —— 输出（spec §七）——
     const tasksOut = []
-    for (const r of results) {
-      const st = await readWatermark(store, r.taskId)
-      tasksOut.push(taskOut(r, st.watermark, st.lastSyncedAt,
-        [...(floorNotes.get(r.taskId) ?? []), ...(untilNotes.get(r.taskId) ?? [])]))
+    try {
+      for (const r of results) {
+        const st = await readWatermark(store, r.taskId)
+        tasksOut.push(taskOut(r, st.watermark, st.lastSyncedAt,
+          [...(floorNotes.get(r.taskId) ?? []), ...(untilNotes.get(r.taskId) ?? [])]))
+      }
+    } catch (e) {
+      // 汇总阶段逐任务读水位失败（撞锁 / 退役 / 其它 Store 错误）会把**已经跑完的**整批
+      // 结果顶掉，命令出口只剩一条无标记的 Store 错误 —— 已记入的
+      // `gaps[].may_have_applied` 就此消失（Codex recheck10 P1）。标记必须升到这个
+      // 错误上（判据与包装的实现点唯一，在引擎里：`carryMarkedGapInto`）。
+      throw carryMarkedGapInto(e, results, '汇总阶段读水位')
     }
     // 全失败判定（T13 fix 中-1）：引擎对 windowed 全窗失败权威产出 partial（'failed'
     // 只留给快照 gate 拦截路径）——「全失败」必须补判窗口级：succeeded=0 且 failed>0

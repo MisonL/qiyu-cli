@@ -627,6 +627,87 @@ describe('sync run —— 生产接线（fetchZip / 任务排序 / robotId 注�
     }
   })
 
+  it('汇总阶段读水位失败 → 已完成结果里的执行标记必须升到信封顶层（Codex recheck10 P1）',
+    { timeout: 120000 }, async () => {
+      // 复现：sessions.export 的 create 被业务限频 14009 挡下（危险接口、请求已发出 →
+      // 引擎记一条带 may_have_applied 的缺口，落库与清锁都成功），任务结果已经产出；
+      // 随后 `sync run` 为渲染 taskOut 逐任务读水位时撞锁。旧实现整批结果被这条无标记的
+      // store_locked 顶掉，thrownToExit 只看顶层 → 信封没有 may_have_applied，Agent 按
+      // 「等锁释放后重试」重跑，会把那次 create 再发一次。
+      const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(new Response(
+        JSON.stringify({ code: 14009, message: 'server said no' }),
+        { status: 200, headers: { 'content-type': 'application/json' } })))
+      vi.stubGlobal('fetch', fetchMock)
+      const stateMod = await import('../../src/sync/state.js')
+      const realRead = stateMod.readWatermark
+      let reads = 0
+      const spy = vi.spyOn(stateMod, 'readWatermark').mockImplementation(async (s, id) => {
+        reads++
+        // 前两次放行：① 引擎开窗读水位 ② finally 清锁读水位；第三次是汇总阶段的渲染读。
+        if (reads >= 3) {
+          throw Object.assign(new Error('数据库被其他进程占用：撞锁注入'), {
+            kind: 'store_locked', retryable: true, hint: '请等它退出后重试',
+          })
+        }
+        return realRead(s, id)
+      })
+      try {
+        await fresh().then((s) => s.close())
+        const code = await syncCommand(['run', 'sessions.export', '--db', dbPath(),
+          '--since', '1d', '--quiet'])
+        expect(code).toBe(1)
+        const e = JSON.parse(out).error
+        expect(e.kind, '分类仍是后来的存储错误').toBe('store_locked')
+        expect(e.may_have_applied, '已完成结果里的执行标记必须升到信封').toBe(true)
+        expect(e.message, '主文本点名带标记的那个任务与原始失败').toMatch(/sessions\.export/)
+        expect(e.message).toMatch(/server said no/)
+        expect(e.message).toMatch(/汇总阶段读水位/)
+        expect(e.hint).toMatch(/may_have_applied/)
+        expect(reads).toBe(3)
+        expect(fetchMock.mock.calls.length, '带标记的 create 失败只发一次请求').toBe(1)
+      } finally {
+        spy.mockRestore()
+        vi.unstubAllGlobals()
+      }
+    })
+
+  it('后续任务抛出无标记错误 → 已完成任务结果里的标记必须升到信封顶层（recheck10 P1 同款判据）',
+    { timeout: 120000 }, async () => {
+      // sessions.export（rank 1）记下带标记的缺口并正常返回；随后的 knowledge.items（rank 2）
+      // 在进入引擎后抛一个无标记的 store_locked（模拟 markPending 撞锁重试耗尽）。
+      // 旧实现：整批 results 被这条错误顶掉，thrownToExit 只看顶层 → 信封无 may_have_applied。
+      const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(new Response(
+        JSON.stringify({ code: 14009, message: 'server said no' }),
+        { status: 200, headers: { 'content-type': 'application/json' } })))
+      vi.stubGlobal('fetch', fetchMock)
+      const engineMod = await import('../../src/sync/engine.js')
+      const realRunTask = engineMod.runTask
+      const spy = vi.spyOn(engineMod, 'runTask').mockImplementation(async (t, c) => {
+        if (t.id === 'knowledge.items') {
+          throw Object.assign(new Error('数据库被其他进程占用：撞锁注入'), {
+            kind: 'store_locked', retryable: true, hint: '请等它退出后重试',
+          })
+        }
+        return realRunTask(t, c)
+      })
+      try {
+        await fresh().then((s) => s.close())
+        const code = await syncCommand(['run', 'sessions.export', 'knowledge.items',
+          '--db', dbPath(), '--since', '1d', '--quiet'])
+        expect(code).toBe(1)
+        const e = JSON.parse(out).error
+        expect(e.kind, '分类仍是后来的存储错误').toBe('store_locked')
+        expect(e.may_have_applied, '已完成任务结果里的执行标记必须升到信封').toBe(true)
+        expect(e.message, '主文本点名已完成任务里的标记缺口').toMatch(/sessions\.export/)
+        expect(e.message).toMatch(/server said no/)
+        expect(e.message).toMatch(/后续任务/)
+        expect(e.hint).toMatch(/may_have_applied/)
+      } finally {
+        spy.mockRestore()
+        vi.unstubAllGlobals()
+      }
+    })
+
   it('修复批 4 #9：下载超时（AbortError）→ 显式失败、写锁释放（不永久挂住）', { timeout: 120000 }, async () => {
     // 签名 URL 挂起：生产 fetchZip 带 AbortSignal.timeout(120s)；这里 mock 直接抛
     // TimeoutError 等价模拟（真实等待 120 秒不可测）——断言中文可读消息 + 锁释放。
