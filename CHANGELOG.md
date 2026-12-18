@@ -39,7 +39,7 @@
   任务层与引擎层会各自再放一次（一次确认可能变成两次导出任务创建）。现在带
   `mayHaveApplied: true` 的失败在两层都不进自动重试（任务层仍写远程限频的冷却证据，但不等待、
   不重放）；回归测试钉住「只发一次请求且标记保留」（14009 与 14500，任务层、流水线、引擎三层）。
-- **同步引擎补上四个「一次确认 = 一次副作用」缺口**（2026-12-18 第四轮复评 recheck8 P1×4）：
+- **同步引擎补上六个「一次确认 = 一次副作用」缺口**（2026-12-18 第四轮复评 recheck8 P1×4 + recheck9 P1/CR 复审）：
   ① 假空重试对「合法的空窗」重跑整段 fetch —— 危险端点任务（`sessions.export` 的 fetch 每次
   发起 `export.session` create）空窗会建出第二个服务端导出任务；判据从注册表 `dangerous` 派生
   （`taskHasDangerousEndpoint`），危险端点任务不做假空重试。② `callPaced` 在带标记的失败上仍
@@ -49,6 +49,17 @@
   与执行无关），`detail` 文本同时写入同句提示（`sync_gaps` 无此列，`sync status` 按文本判）。
   ④ 补记缺口时实例退役的包装（`storeGapOrPrimary`）与 `thrownToExit` 都丢掉 `mayHaveApplied`
   —— 包装原样带走标记，`thrownToExit` 透传为信封的 `error.may_have_applied`。
+  ⑤ recheck9 P1：主失败带执行标记时，**非退役**的 Store 次生失败仍会顶掉标记 —— 补记缺口的
+  事务持续撞锁（`store_locked` 重试耗尽）或在 `finally` 清写者锁时持续撞锁，上抛的是无标记的
+  Store 错误，`return` 的 `gaps[].may_have_applied` 或带标记的主失败整个消失，hint 还只剩
+  「等锁释放后重试」。现在次生失败照旧上抛（`kind` 与诊断文案不改写），但顶层带走
+  `mayHaveApplied`，message 合并主失败/缺口原文与次生失败原文，hint 追加同句恢复提示
+  （`markedSecondaryFailure` / `releaseLockPreservingMarker`，windowed/snapshot/rotated
+  三处清锁统一走后者）。⑥ 危险端点判据的推导原先按
+  `gateEndpoints ?? [endpoint ?? id]` 二选一 —— 任务声明了 `gateEndpoints` 却没把危险端点写进
+  去时会整段忽略 `endpoint`；改为取并集（`taskEndpointIds`）。skill 正文契约 13→14：
+  `errors.md` 的 `store_locked` 行补写该例外、重试总则的标记载体枚举由三者改四者（旧正文把
+  `store_locked` 写成无条件「退避后重试」）。
 - **README 补齐「写入非 default 档 + 定时同步」的可复制路径**（2026-12-18 第四轮审计 P2）：
   `sync install --profile <档>` 显式固定档位（写进调度命令），并写明环境凭证不写进
   plist/unit、launchd 不继承交互 shell 变量，且环境凭证与 `--profile`/`QIYU_PROFILE` 并用是

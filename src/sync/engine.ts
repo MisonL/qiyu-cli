@@ -398,8 +398,64 @@ async function storeGap(ctx: RunCtx, task: SyncTask, w: Range,
 const isStoreRetired = (e: unknown): boolean => safeCodeOf(e) === 'store_retired'
 
 /**
+ * 次生 Store 失败（gap 落库 / `finally` 清锁）替换掉带执行标记的主结果时的统一包装
+ *（Codex recheck9 P1 / CR recheck9 第二条）：次生失败照常上交（那是真写入失败，不能吞），
+ * 但顶层必须带走 `mayHaveApplied` 与主结果的恢复指令 —— `thrownToExit` 只读**顶层**
+ * 字段，丢掉标记后信封没有 `may_have_applied`，恢复者按「等锁释放后重试」的 Store
+ * 提示重跑，会把可能已执行的写请求再发一次。`kind` 沿用次生失败（分类不改写），
+ * 两侧原文与 hint 一并合进正文，两条事实都可见。`primaryText` 供「主结果不是错误」的
+ * 场合（本轮成功返回、标记在已记入的 gap 上）直接给出主文本，此时 `cause` 仍是次生失败。
+ */
+const SECONDARY_MARKED_HINT = '本轮有请求已发出、可能已被服务端执行（may_have_applied）：'
+  + '重跑前先只读确认该请求是否已生效，别按普通 Store 错误直接重试'
+
+function markedSecondaryFailure(e: unknown, primary: unknown, stage: string, primaryText?: string): Error {
+  const primaryMsg = primaryText ?? (primary === undefined || primary === null ? null : textOf(primary))
+  const head = primaryMsg === null
+    ? `${stage}失败（${textOf(e)}）`
+    : `${primaryMsg} —— ${stage}失败（${textOf(e)}）`
+  const wrapped = new Error(`${head} —— ${SECONDARY_MARKED_HINT}`, { cause: primary ?? e })
+  ;(wrapped as { kind?: string }).kind = safeKindOf(e) ?? 'internal'
+  const code = safeCodeOf(e)
+  if (code !== undefined) (wrapped as { code?: string }).code = code
+  const rt = safeBoolField(e, 'retryable')
+  if (rt !== undefined) (wrapped as { retryable?: boolean }).retryable = rt
+  ;(wrapped as { mayHaveApplied?: true }).mayHaveApplied = true
+  const hints = [safeStringField(primary, 'hint'), safeStringField(e, 'hint'), SECONDARY_MARKED_HINT]
+    .filter((h): h is string => typeof h === 'string')
+  ;(wrapped as { hint?: string }).hint = hints.join('；')
+  return wrapped
+}
+
+/**
+ * `finally` 里的清锁（三处调用点统一走这里）：清锁失败照旧上抛（锁没清成不得把本轮
+ * 报成 complete），但本轮主结果已带执行标记时（正在传播的主失败带标记，或 gaps 里
+ * 已记入带标记的缺口），替换上去的清锁错误必须同样带走标记（Codex recheck9 P1）——
+ * 否则 `return` 的 `gaps[].may_have_applied` 或带标记的主失败会被无标记的
+ * store_locked 顶掉。
+ */
+async function releaseLockPreservingMarker(ctx: RunCtx, task: SyncTask,
+  gaps: GapInfo[], propagating: unknown): Promise<void> {
+  try {
+    await releaseLock(ctx, task)
+  } catch (e) {
+    if (safeBoolField(propagating, 'mayHaveApplied') === true) {
+      throw markedSecondaryFailure(e, propagating, '清写者锁')
+    }
+    // 本轮**成功返回**（带标记的缺口已记入 gaps）后被清锁失败顶掉：没有正在传播的错误，
+    // 用该缺口的 detail（含原始失败原文与同句提示）当主文本，两条事实同样都在。
+    const markedGap = gaps.find((g) => g.mayHaveApplied === true)
+    if (markedGap !== undefined) {
+      throw markedSecondaryFailure(e, null, '清写者锁', markedGap.detail)
+    }
+    throw e
+  }
+}
+
+/**
  * 记本窗 gap；连接已退役时 gap 写不进去，**把本窗的原始失败原样交回**（它带着恢复指令）。
- * 其它 error 照旧上抛 —— 那是 gap 真正的写入失败，不能吞。
+ * 其它 error 照旧上抛 —— 那是 gap 真正的写入失败，不能吞；但主失败带执行标记时，
+ * 上抛的次生错误必须同样带走标记（见 markedSecondaryFailure）。
  */
 async function storeGapOrPrimary(ctx: RunCtx, task: SyncTask, w: Range,
   reason: WindowGapReason, detail: string, gaps: GapInfo[], primary: unknown): Promise<void> {
@@ -407,7 +463,12 @@ async function storeGapOrPrimary(ctx: RunCtx, task: SyncTask, w: Range,
     await storeGap(ctx, task, w, reason, detail, gaps,
       safeBoolField(primary, 'mayHaveApplied') === true)
   } catch (e) {
-    if (!isStoreRetired(e)) throw e
+    if (!isStoreRetired(e)) {
+      if (safeBoolField(primary, 'mayHaveApplied') === true) {
+        throw markedSecondaryFailure(e, primary, '补记缺口')
+      }
+      throw e
+    }
     // 主失败本身已让实例退役（它先退役、gap 写是次生）→ 原样交回主失败（它带着恢复指令）。
     if (isStoreRetired(primary)) throw primary
     // ⚠️ 否则是**补记缺口这次事务首次**让实例退役（COMMIT 结果未知，CR 第五十一轮 major #2）：
@@ -532,9 +593,17 @@ async function commitWindow(ctx: RunCtx, task: SyncTask, w: Range,
  * 变成两次副作用）。危险端点任务不做假空重试；空窗真伪由导出流的尾标记 fixture 核对
  * 承担（C-8：`export_fixture_unreported` 等提示照常走 gapHint）。
  */
+const taskEndpointIds = (task: SyncTask): string[] => {
+  // 并集：`endpoint`（引擎取数前预检的主端点）**加上** `gateEndpoints`（fetch 实际调用的全部
+  // 端点）。只取 `gateEndpoints` 的话，一个「声明了 gateEndpoints 但没把危险端点写进去」的
+  // 任务会绕过判据（CR 第五轮 major 问句：结构上留了口子，虽然现有任务恰好都写全）。
+  const ids = new Set<string>([task.endpoint ?? task.id])
+  for (const id of task.gateEndpoints ?? []) ids.add(id)
+  return [...ids]
+}
+
 const taskHasDangerousEndpoint = (task: SyncTask): boolean =>
-  (task.gateEndpoints ?? [task.endpoint ?? task.id])
-    .some((id) => byIdOrUndefined(id)?.dangerous === true)
+  taskEndpointIds(task).some((id) => byIdOrUndefined(id)?.dangerous === true)
 
 /** 假空重试（spec §5.2）：空结果重试一次再判空；判空推进 complete（空数据 ≠ 未同步）。
  *  危险端点任务**只取一次**（见 taskHasDangerousEndpoint 的说明）。 */
@@ -793,6 +862,7 @@ async function runWindowed(task: SyncTask, ctx: RunCtx): Promise<TaskRunResult> 
     await markPending(tx, task.id, state, lock)
   }))
 
+  let propagating: unknown
   try {
     let succeeded = 0
     let failed = 0
@@ -933,10 +1003,13 @@ async function runWindowed(task: SyncTask, ctx: RunCtx): Promise<TaskRunResult> 
       // 'failed' 留给连窗口循环都无法进入的异常路径（见 runSnapshot 的 gate 拦截分支）。
       status: failed === 0 ? 'complete' : 'partial',
     }
+  } catch (e) {
+    propagating = e
+    throw e
   } finally {
     // 写者锁清空（E 中-1）：成功、失败、异常三条路径都要清 —— 锁残留会让 status
     // 永远显示「有人在写」。清章只清锁列，水位/状态按最新值回写。
-    await releaseLock(ctx, task)
+    await releaseLockPreservingMarker(ctx, task, gaps, propagating)
   }
 }
 
@@ -983,6 +1056,7 @@ async function runSnapshot(task: SyncTask, ctx: RunCtx): Promise<TaskRunResult> 
   await withStoreRetries(ctx, () => store.transaction(async (tx) => {
     await markPending(tx, task.id, state, lock)
   }))
+  let propagating: unknown
   try {
     let fetchRes: FetchResult
     try {
@@ -1033,8 +1107,11 @@ async function runSnapshot(task: SyncTask, ctx: RunCtx): Promise<TaskRunResult> 
     progress(`[${task.id}] 快照完成：拉取 ${fetchRes.rows.length} 行，写入 ${written} 行`)
     return snapshotResult(task, resolvedRange, gaps, fetchRes.rows.length, written, 1, 0,
       'complete')
+  } catch (e) {
+    propagating = e
+    throw e
   } finally {
-    await releaseLock(ctx, task)
+    await releaseLockPreservingMarker(ctx, task, gaps, propagating)
   }
 }
 
@@ -1228,6 +1305,7 @@ export async function runRotated(tasks: SyncTask[], ctx: RunCtx): Promise<TaskRu
   for (const task of tasks) plans.push(await planRotation(task, ctx, now))
 
 
+  let propagating: unknown
   try {
     const maxRounds = plans.reduce((m, p) => Math.max(m, p.windows.length), 0)
 
@@ -1298,9 +1376,12 @@ export async function runRotated(tasks: SyncTask[], ctx: RunCtx): Promise<TaskRu
         progress(`[${task.id}] 轮转 round ${round + 1}/${maxRounds} 完成：拉取 ${fetchRes.rows.length} 行，写入 ${kept.length} 行`)
       }
     }
+  } catch (e) {
+    propagating = e
+    throw e
   } finally {
     // 批次结束（含异常）统一清章：每个任务的锁都由本函数盖上，也必须由本函数清掉。
-    for (const plan of plans) await releaseLock(ctx, plan.task)
+    for (const plan of plans) await releaseLockPreservingMarker(ctx, plan.task, plan.gaps, propagating)
   }
 
   // —— 汇总（空窗任务 total=0、complete，与 runWindowed 空跑语义一致）——

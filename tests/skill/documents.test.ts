@@ -181,6 +181,18 @@ describe('skill 文档', () => {
         file: 'SKILL.md',
         pattern: /先按 `error\.endpoint` 用只读命令确认状态/,
       },
+      {
+        since: 14,
+        name: 'may_have_applied 载体扩到 store_locked：sync run 次生 Store 失败替换带标记主失败时信封仍带它',
+        file: 'errors.md',
+        pattern: /上抛的仍是 `kind: store_locked`，但信封带 `may_have_applied: true`/,
+      },
+      {
+        since: 14,
+        name: 'may_have_applied 载体枚举改为四者（加 kind: store_locked）',
+        file: 'errors.md',
+        pattern: /与 `kind: store_locked` 行——四者都可能带这个标记/,
+      },
     ]
 
     it('每个契约版本（2..当前）至少有一条结构标记，且不出现越界版本号', () => {

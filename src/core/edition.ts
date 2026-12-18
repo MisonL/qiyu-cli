@@ -71,8 +71,13 @@
  *     `kb common`/`associate` 的 not_found 口径、新 `kind: snapshot_write_failed` 一并入正文。
  *     **必须递增**：旧 CLI 不产出 `may_have_applied`，新正文教 Agent 按它分流 ——
  *     字段不出现会被旧正文式地读成「与请求执行无关」，把危险写的重发当成安全动作。
+ *   · 14 —— 2026-12-18：执行标记的载体扩展到 `kind: store_locked`。`errors.md` 的
+ *     `store_locked` 行补写「`sync run` 里带标记的主失败被补记缺口/清写者锁的次生
+ *     Store 失败替换时，信封仍是 store_locked 但带 `may_have_applied: true`」，重试总则
+ *     的载体枚举由「三者」改成「四者」。**必须递增**：13 的正文把该 kind 的动作写成
+ *     无条件的「退避后重试」，旧正文配新 CLI 会按它重跑一条可能已被服务端执行的写请求。
  */
-export const SKILL_CONTRACT_VERSION = 13
+export const SKILL_CONTRACT_VERSION = 14
 
 /** 包版本占位值；构建期被 copy-assets.mjs 替换为 package.json 的 version。 */
 export const PACKAGE_VERSION = '0.0.0-dev'

@@ -706,6 +706,22 @@ describe('失败窗有界重试（B 中-3）', () => {
     expect(calls, '读端点空窗照旧二次 fetch（spec §5.2 假空重试）').toBe(2)
     await store.close()
   })
+
+  it('危险端点只写在 endpoint、gateEndpoints 未包含它 → 仍判危险（并集，CR recheck9 第一条）', async () => {
+    // 旧推导 `task.gateEndpoints ?? [task.endpoint ?? task.id]` 在任务声明了 gateEndpoints
+    // 却没把危险端点写进去时，会整段忽略 endpoint —— 合法空窗被二次 fetch，再建一个导出任务。
+    const store = await fresh()
+    let calls = 0
+    const t = fakeTask({
+      endpoint: 'export.session',              // 危险（registry dangerous=true）
+      gateEndpoints: ['export.session.check'], // 次要端点，非危险
+      fetch: async () => { calls++; return { rows: [], apiCount: 0 } },
+    })
+    const r = await runTask(t, ctx(store, { sleep: async () => {} }))
+    expect(r.status).toBe('complete')
+    expect(calls, 'endpoint 与 gateEndpoints 取并集 → 危险端点照样命中，空窗只取一次').toBe(1)
+    await store.close()
+  })
 })
 
 describe('store_locked 撞锁重试（B 中-4，spec §6.3）', () => {
@@ -1480,6 +1496,141 @@ describe('COMMIT 结果未知 → 引擎交回主失败（不换成退役文案�
       expect(e!.message).not.toMatch(/Store 已退役/)
       expect(e!.hint).toMatch(/核对/)
     } finally {
+      await store.close()
+    }
+  })
+})
+
+describe('执行标记不得被次生 Store 失败顶掉（Codex recheck9 P1 / CR recheck9 第二条）', () => {
+  /** 前 pass 次 store.transaction 放行，之后全部抛 store_locked（带 store 层同款文案与 hint）。 */
+  function lockAfter(store: Store, pass: number): () => void {
+    const realTx = store.transaction.bind(store)
+    let calls = 0
+    const patched = store as unknown as { transaction: unknown }
+    patched.transaction = (fn: Parameters<typeof store.transaction>[0]): Promise<unknown> => {
+      calls++
+      if (calls > pass) {
+        throw Object.assign(new Error('数据库被其他进程占用：撞锁注入'), {
+          kind: 'store_locked', retryable: true, hint: '请等它退出后重试',
+        })
+      }
+      return realTx(fn)
+    }
+    return () => { patched.transaction = realTx }
+  }
+
+  const markedFailure = (): Error => Object.assign(
+    new Error('接口 export.session 触发限流（14009）'),
+    {
+      code: '14009', kind: 'rate_limit', retryable: true, mayHaveApplied: true as const,
+      hint: '先按 error.endpoint 只读确认',
+    },
+  )
+
+  it('gap 事务持续撞锁（非退役）→ 上抛的 store_locked 必须带走主失败的 mayHaveApplied', async () => {
+    // 事务序：#1 markPending 放行；#2 起 gap 落库持续 store_locked（withStoreRetries 耗尽）。
+    // 旧实现非 store_retired 分支直接 `throw e` → 顶层无标记 → thrownToExit 只看到
+    // store_locked（hint 还是「等它退出后重试」）→ 恢复者重跑会再发一次危险写请求。
+    const store = await fresh()
+    const restore = lockAfter(store, 1)
+    try {
+      let calls = 0
+      const t = fakeTask({
+        endpoint: 'export.session',
+        fetch: async () => { calls++; throw markedFailure() },
+      })
+      const e = await runTask(t, ctx(store, { sleep: async () => {} })).then(() => null,
+        (x: unknown) => x as Error & { kind?: string; hint?: string; mayHaveApplied?: boolean })
+      expect(e, 'gap 写不进去必须以错误收尾').not.toBeNull()
+      expect(e!.kind, '次生失败仍是 store_locked（分类不改写）').toBe('store_locked')
+      expect(e!.mayHaveApplied, '主失败带执行标记 → 次生 Store 失败必须带走它').toBe(true)
+      expect(e!.message, '主失败原文保留（否则不知道哪一次写要核对）').toMatch(/export\.session/)
+      expect(e!.message, '次生失败原文也要在（存储侧怎么坏的）').toMatch(/撞锁注入/)
+      expect(e!.hint, '主失败的恢复指令不得被换掉').toMatch(/error\.endpoint/)
+      expect(e!.hint, '恢复指令不得只剩「等锁后重试」，要点名 may_have_applied').toMatch(/may_have_applied/)
+      expect(calls, '带标记的失败只发一次请求').toBe(1)
+    } finally {
+      restore()
+      await store.close()
+    }
+  })
+
+  it('gap 已落库、清锁持续撞锁（非退役）→ finally 上抛的 store_locked 必须带走 gaps 里的标记', async () => {
+    // 事务序：#1 markPending、#2 gap 放行；#3 起清锁事务持续 store_locked。
+    // 旧实现 return 的 TaskRunResult 被 finally 的清锁错误整个顶掉 → 输出里没有 gaps。
+    const store = await fresh()
+    const restore = lockAfter(store, 2)
+    try {
+      const t = fakeTask({
+        endpoint: 'export.session',
+        fetch: async () => { throw markedFailure() },
+      })
+      const e = await runTask(t, ctx(store, { sleep: async () => {} })).then(() => null,
+        (x: unknown) => x as Error & { kind?: string; hint?: string; mayHaveApplied?: boolean })
+      expect(e, '清锁失败必须以错误收尾（结果被顶掉）').not.toBeNull()
+      expect(e!.kind).toBe('store_locked')
+      expect(e!.mayHaveApplied, '已记入的标记缺口被清锁失败顶掉 → 顶层必须仍是 true').toBe(true)
+      expect(e!.message, '主文本必须是缺口 detail（含原始失败原文），不是凭空造的说明').toMatch(/14009/)
+      expect(e!.message, '次生失败原文也要在').toMatch(/撞锁注入/)
+      expect(e!.hint).toMatch(/may_have_applied/)
+    } finally {
+      restore()
+      await store.close()
+    }
+  })
+
+  it('rotated：清锁持续撞锁 → 同样带走 plan.gaps 的执行标记', async () => {
+    const { runRotated } = await import('../../src/sync/engine.js')
+    const store = await fresh()
+    const restore = lockAfter(store, 2)
+    try {
+      const t = fakeTask({
+        reportDayRotation: true, maxWindowDays: 1, endpoint: 'export.session',
+        fetch: async () => { throw markedFailure() },
+      })
+      const e = await runRotated([t], ctx(store, { sleep: async () => {} })).then(() => null,
+        (x: unknown) => x as Error & { kind?: string; mayHaveApplied?: boolean })
+      expect(e, 'rotated 清锁失败必须以错误收尾').not.toBeNull()
+      expect(e!.kind).toBe('store_locked')
+      expect(e!.mayHaveApplied, 'rotated 的清锁失败同样不得丢标记').toBe(true)
+    } finally {
+      restore()
+      await store.close()
+    }
+  })
+
+  it('snapshot：清锁持续撞锁 → 同样带走 gaps 的执行标记', async () => {
+    const store = await fresh()
+    const restore = lockAfter(store, 2)
+    try {
+      const t = fakeTask({
+        kind: 'snapshot', table: 'tags', endpoint: 'export.session',
+        fetch: async () => { throw markedFailure() },
+      })
+      const e = await runTask(t, ctx(store, { sleep: async () => {} })).then(() => null,
+        (x: unknown) => x as Error & { kind?: string; mayHaveApplied?: boolean })
+      expect(e, 'snapshot 清锁失败必须以错误收尾').not.toBeNull()
+      expect(e!.kind).toBe('store_locked')
+      expect(e!.mayHaveApplied, 'snapshot 的清锁失败同样不得丢标记').toBe(true)
+    } finally {
+      restore()
+      await store.close()
+    }
+  })
+
+  it('对照：主失败无执行标记 → 次生失败照旧上抛，不凭空带 mayHaveApplied', async () => {
+    const store = await fresh()
+    const restore = lockAfter(store, 2)
+    try {
+      const t = fakeTask({ fetch: async () => { throw new Error('注入：普通取数失败') } })
+      const e = await runTask(t, ctx(store, { sleep: async () => {} })).then(() => null,
+        (x: unknown) => x as Error & { kind?: string; mayHaveApplied?: boolean; hint?: string })
+      expect(e).not.toBeNull()
+      expect(e!.kind).toBe('store_locked')
+      expect(e!.mayHaveApplied, '无标记主失败不得凭空带标记').not.toBe(true)
+      expect(e!.hint ?? '', 'hint 不得凭空出现 may_have_applied 提示').not.toMatch(/may_have_applied/)
+    } finally {
+      restore()
       await store.close()
     }
   })
