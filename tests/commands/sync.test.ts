@@ -1986,6 +1986,29 @@ describe('修复批 2 · C-12/E 中-4：hint 口径统一 + status 的 resolved_
     expect(t.gaps_count).toBe(1)
   })
 
+  it('sync status 逐条输出全部缺口（无上限、无过滤）—— 截断指路的去处成立（CR recheck12 major 问句）',
+    async () => {
+      // 截断提示把被省略的标记缺口指到 `sync status` 的 gaps：必须确认那里一条不少、
+      // detail 原样带 may_have_applied 文本（listGaps 的 SELECT 无 LIMIT，状态输出逐条
+      // 进 tasks[].gaps）。7 条正是「超过 EVIDENCE_MAX=5」的形态。
+      const s = await fresh()
+      const note = '；本轮有请求已发出、可能已被服务端执行（may_have_applied）：重跑前先只读确认'
+      await s.transaction(async (tx) => {
+        for (let i = 0; i < 7; i++) {
+          await recordGap(tx, 'sessions.export', String(i * 86_400_000), String((i + 1) * 86_400_000),
+            'fetch_failed', `取数失败（窗口${i + 1}）${note}`, { now: () => i })
+        }
+      })
+      await s.close()
+      expect(await syncCommand(['status', 'sessions.export', '--db', dbPath()])).toBe(0)
+      const t = (data().tasks as Array<Record<string, unknown>>)[0]!
+      const gaps = t.gaps as Array<Record<string, unknown>>
+      expect(gaps.length, '无上限、无过滤：7 条全在').toBe(7)
+      expect(t.gaps_count).toBe(7)
+      expect(gaps.every((g) => String(g.detail).includes('may_have_applied')),
+        'detail 原样透出，标记文本仍在').toBe(true)
+    })
+
   it('失败重跑（markPending）不清掉上次覆盖区间（G2 保形回写）', async () => {
     const okFetch = vi.fn().mockImplementation(() => okC({ total: 0, tickets: [] }))
     vi.stubGlobal('fetch', okFetch)
