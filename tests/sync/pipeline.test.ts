@@ -311,6 +311,18 @@ describe('zip 解压（密码 = appKey 前 12 字符）', () => {
     // 错密码仍显式失败（校验字节是时间字节时同样拦得住）
     await expect(unzipPasswordZip(zip, 'wrong-password-xx')).rejects.toThrow(/密码错误/)
   })
+
+  it('解压结果超上限 → 显式失败（zip 炸弹不许顶爆内存；Codex recheck14 P2）', async () => {
+    // 高压缩比归档：1 MiB 重复字符 deflate 后只有几 KB —— 旧实现 inflateRaw 无上限累积，
+    // 真实 zip 炸弹可以放大到数百倍直至 OOM（被杀 → 本轮结果与标记一起丢）。
+    const big = 'A'.repeat(1024 * 1024)
+    const zip = makeEncryptedZip([{ name: 'session.txt', content: big }], APP_KEY.slice(0, 12))
+    // 上限 4 KiB ≪ 解压结果 1 MiB → 必须显式失败并给出缩小窗口的恢复动作
+    await expect(unzipPasswordZip(zip, APP_KEY, 4 * 1024)).rejects.toThrow(/解压结果超过上限/)
+    // 对照：同一包在上限充足时正常解出（护栏只拦超限，不误伤正常包）
+    const text = await unzipPasswordZip(zip, APP_KEY, 2 * 1024 * 1024)
+    expect(text.length).toBe(1024 * 1024)
+  })
 })
 
 describe('runExportPipeline —— 四步流水线 mock', () => {

@@ -107,7 +107,30 @@ export function orderTasks(tasks: SyncTask[]): SyncTask[] {
  */
 const DOWNLOAD_TIMEOUT_MS = 120_000
 
-async function downloadZip(url: string): Promise<Uint8Array> {
+/**
+ * 导出包下载的字节上限（**防跑飞的近似护栏，不是容量保证**）：旧实现无条件 `arrayBuffer()`
+ * 把整包读进内存，签名 URL 指向异常大的对象时进程被 OOM 杀掉 —— 被杀的一刻本轮结果、
+ * `may_have_applied` 标记与 gap 全都不会产出，锁只能等进程退出后由 takeover 清掉。
+ * 量级依据（实测样本 `private/raw/session.txt`）：会话导出 1 天窗解压后 83.4 MB（4687 会话），
+ * 窗口上限 6 天 → 合法导出压缩后远小于此。与查询侧 `MAX_RESULT_BYTES`（32 MiB）不同口径：
+ * 那条挡的是回给 Agent 的正文，这条挡的是要落库的导出包。
+ */
+export const MAX_ZIP_DOWNLOAD_BYTES = 256 * 1024 * 1024
+
+const mibText = (bytes: number): string => `${(bytes / 1024 / 1024).toFixed(1)} MiB`
+
+/** 超限错误：点名阶段、上限与已收字节，并给出可执行的恢复动作（缩小窗口，不是重跑同一窗）。 */
+function zipTooLarge(stage: string, limitBytes: number, gotBytes: number): Error {
+  return new Error(`导出包${stage}超过上限（上限 ${mibText(limitBytes)}，${stage}约 ${mibText(gotBytes)}）` +
+    '——已中止，本窗未落库。请用 `qiyu sync run sessions.export --since <起> --until <止>` ' +
+    '缩小单次窗口分批同步（同窗重跑只会拿到同样大的包）')
+}
+
+/**
+ * 下载 ZIP 字节（`maxBytes` 是注入面：生产用 `MAX_ZIP_DOWNLOAD_BYTES`，测试用小值验护栏）。
+ * 流式累计计数是真正的判据 —— `content-length` 可能缺失、也可能与实收不符，只当快速失败用。
+ */
+export async function downloadZip(url: string, maxBytes = MAX_ZIP_DOWNLOAD_BYTES): Promise<Uint8Array> {
   let res: Response
   try {
     res = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) })
@@ -122,8 +145,31 @@ async function downloadZip(url: string): Promise<Uint8Array> {
   if (!res.ok) {
     throw new Error(`导出包下载失败：HTTP ${res.status}（链接可能已失效——重新同步即可）`)
   }
-  const buf = await res.arrayBuffer()
-  return new Uint8Array(buf)
+  const declared = Number(res.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > maxBytes) throw zipTooLarge('声明大小', maxBytes, declared)
+  if (res.body === null) {
+    const buf = new Uint8Array(await res.arrayBuffer())
+    if (buf.byteLength > maxBytes) throw zipTooLarge('实收大小', maxBytes, buf.byteLength)
+    return buf
+  }
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.byteLength
+    if (total > maxBytes) {
+      // 超限就掐断连接（不 cancel 会一直收下去）；取消失败不掩盖超限错误
+      try { await reader.cancel() } catch { /* 已确定要抛超限错误 */ }
+      throw zipTooLarge('累计下载', maxBytes, total)
+    }
+    chunks.push(value as Uint8Array)
+  }
+  const out = new Uint8Array(total)
+  let off = 0
+  for (const c of chunks) { out.set(c, off); off += c.byteLength }
+  return out
 }
 
 /** 给 sessions 任务包装 fetch：把 fetchZip/pollIntervalMs/maxPolls 注进 FetchCtx（T10 的注入面）。 */

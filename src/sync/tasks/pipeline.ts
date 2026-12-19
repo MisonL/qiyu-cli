@@ -63,11 +63,21 @@ function messageOf(res: { payload: unknown; messageText: string }, endpointId: s
  * 这条取舍是刻意的：宁可在 crc 缺失时少一层校验，也绝不把 0 当成「真实 CRC」去比对
  * （那会把合法包一律判错）。
  */
-export async function unzipPasswordZip(zip: Uint8Array, appKey: string): Promise<string> {
+/**
+ * 解压输出的字节上限（**防跑飞的近似护栏，不是容量保证**；Codex recheck14 P2）。
+ * `inflateRaw` 把解压结果全部留在内存再拼成一块再解码 —— 高压缩比归档（zip 炸弹）或异常大的
+ * 导出能直接把进程顶到 OOM：被杀的一刻本轮结果、`may_have_applied` 标记与 gap 都不会产出。
+ * 量级依据（实测样本 `private/raw/session.txt`：1 天窗 4687 会话解压后 83.4 MB，导出窗口
+ * 上限 6 天）→ 合法 6 天窗约数百 MB，取 1 GiB（与查询侧 DuckDB 内存封顶同量级）。
+ */
+export const MAX_INFLATED_BYTES = 1024 * 1024 * 1024
+
+export async function unzipPasswordZip(zip: Uint8Array, appKey: string,
+  maxInflatedBytes = MAX_INFLATED_BYTES): Promise<string> {
   const password = appKey.slice(0, 12)
   const entry = findEntry(zip)
   const raw = zipDecrypt(entry.comp, password, entry)
-  const inflated = await inflateRaw(raw)
+  const inflated = await inflateRaw(raw, maxInflatedBytes)
   if (entry.crc !== 0) {
     const actual = crc32Of(inflated)
     if (actual !== entry.crc) {
@@ -246,21 +256,28 @@ function crcTable(): Uint32Array {
   return t
 }
 
-/** inflateRaw：zip 的 deflate 流是不带 zlib 头的裸 deflate。 */
-async function inflateRaw(data: Uint8Array): Promise<Uint8Array> {
+/** inflateRaw：zip 的 deflate 流是不带 zlib 头的裸 deflate。输出按 `maxBytes` 封顶（超限即停）。 */
+async function inflateRaw(data: Uint8Array, maxBytes: number): Promise<Uint8Array> {
   // DecompressionStream('deflate-raw') 自 Node 20.12 起才被接受（20.10/20.11 抛
   // `format is invalid`，CI 实测确认）——engines 下限即由本能力钉在 >=20.12。
   const ds = new DecompressionStream('deflate-raw')
   const stream = new Blob([data as BlobPart]).stream().pipeThrough(ds)
   const chunks: Uint8Array[] = []
+  let len = 0
   const reader = stream.getReader()
   for (;;) {
     const { done, value } = await reader.read()
     if (done) break
+    len += value.length
+    if (len > maxBytes) {
+      // 超限立刻收手（zip 炸弹的解压输出可达输入的数百倍）；取消失败不掩盖超限错误
+      try { await reader.cancel() } catch { /* 已确定要抛超限错误 */ }
+      throw new Error(`导出包解压结果超过上限（上限 ${(maxBytes / 1024 / 1024).toFixed(1)} MiB，` +
+        `已解出 ${(len / 1024 / 1024).toFixed(1)} MiB）——疑似高压缩比异常归档（zip 炸弹）或窗口过大；` +
+        '已中止，本窗未落库。请用 `qiyu sync run sessions.export --since <起> --until <止>` 缩小窗口分批同步')
+    }
     chunks.push(value)
   }
-  let len = 0
-  for (const c of chunks) len += c.length
   const out = new Uint8Array(len)
   let o = 0
   for (const c of chunks) { out.set(c, o); o += c.length }

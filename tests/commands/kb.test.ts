@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { kbCommand } from '../../src/commands/kb.js'
 import { __resetBuckets } from '../../src/core/http.js'
-import { canonicalJson, computeSnapshotHash, snapshotFileName } from '../../src/commands/kb-snapshot.js'
+import { canonicalJson, computeSnapshotHash, credentialIdentityOf, snapshotFileName } from '../../src/commands/kb-snapshot.js'
 
 let home = ''
 let out = ''
@@ -847,7 +847,7 @@ describe('kb channel-answer', () => {
 })
 
 const D12 = { ...DETAIL, id: 12, name: '问题12' }
-const HASH_2IDS = '958c20010771b88a0b6f3e9621a7db78d4be1cc584fdcf987f7657a786828889'
+const HASH_2IDS = '2f34247ce24ceb8e3141c6924f85f55ac51e63115bfb6745aebd511c3f9a8b75'
 /** 写凭证配置（0600：含凭证的配置过宽会被 config_insecure 拒绝），供档位标签用例用。 */
 function writeCredConfig(obj: unknown): void {
   const dir = join(home, '.config', 'qiyu')
@@ -892,10 +892,10 @@ describe('kb delete', () => {
     expect(existsSync(join(home, 'snapshots')), '确认阶段不落盘').toBe(false)
     expect(String(e.hint)).toContain('snapshot_hash')
     expect(String(e.hint)).toContain('并发修改')
-    // 指纹不绑定环境凭证 → hint 必须禁止确认与重跑之间切换凭证（spec §4.6）
-    expect(String(e.hint)).toContain('不要切换 QIYU_APP_KEY/QIYU_APP_SECRET')
-    expect(String(e.hint)).toContain('不要改配置 defaultProfile')
-    expect(String(e.hint)).toContain('不要在环境凭证与文件凭证之间切换来源')
+    // 指纹绑定凭证身份（Codex recheck14 P1）→ hint 必须写明机制拦截而非仅靠人工纪律
+    expect(String(e.hint)).toContain('指纹绑定凭证身份')
+    expect(String(e.hint)).toContain('hash 不符 → 退出 4 重新确认')
+    expect(String(e.hint)).toContain('只换 QIYU_APP_SECRET 不换 appKey 视为同一应用')
 
     // 无 --yes 时给了 --confirm-snapshot 也不校验（仍按 preview 处理）
     out = ''; __resetBuckets()
@@ -959,7 +959,7 @@ describe('kb delete', () => {
     expect(e.target).toBe('ai.knowledge.deleteKnowledges')
     expect(e.snapshot).toEqual([D12, { ...DETAIL, answer: '被他人改过' }])
     expect(typeof e.snapshot_hash).toBe('string')
-    expect(e.snapshot_hash).not.toBe('958c20010771b88a0b6f3e9621a7db78d4be1cc584fdcf987f7657a786828889')
+    expect(e.snapshot_hash).not.toBe(HASH_2IDS)
     expect(String(e.snapshot_hash)).toMatch(/^[0-9a-f]{64}$/)
     expect(String(e.hint)).toContain('重新确认')
   })
@@ -967,17 +967,17 @@ describe('kb delete', () => {
   it('内容指纹确定性夹具与绑定：键序无关、绑定 robotId 与 profileLabel、snapshotFileName 格式', () => {
     expect(canonicalJson({ b: 1, a: { d: 2, c: 3 } })).toBe('{"a":{"c":3,"d":2},"b":1}')
     const entries = [{ id: 12, data: D12 }, { id: 9, data: DETAIL }]
-    expect(computeSnapshotHash(1000001, 'default', entries)).toBe(HASH_2IDS)
+    expect(computeSnapshotHash(1000001, 'default', credentialIdentityOf('k-test'), entries)).toBe(HASH_2IDS)
     // 数组保持原序；input 条目顺序无关（按 id 升序）
-    expect(computeSnapshotHash(1000001, 'default', [...entries].reverse())).toBe(HASH_2IDS)
-    expect(computeSnapshotHash(1000002, 'default', entries)).not.toBe(HASH_2IDS)
-    expect(computeSnapshotHash(1000001, 'staging', entries)).not.toBe(HASH_2IDS)
+    expect(computeSnapshotHash(1000001, 'default', credentialIdentityOf('k-test'), [...entries].reverse())).toBe(HASH_2IDS)
+    expect(computeSnapshotHash(1000002, 'default', credentialIdentityOf('k-test'), entries)).not.toBe(HASH_2IDS)
+    expect(computeSnapshotHash(1000001, 'staging', credentialIdentityOf('k-test'), entries)).not.toBe(HASH_2IDS)
     // 键序不同、语义相同的 data 得到同一 hash；键序必须真的不同（展开同名键不会改顺序）
     const reordered = Object.fromEntries(Object.entries(DETAIL).reverse())
     expect(Object.keys(reordered)).not.toEqual(Object.keys(DETAIL))
     expect(canonicalJson(reordered)).toBe(canonicalJson(DETAIL))
-    expect(computeSnapshotHash(1000001, 'default', [{ id: 9, data: reordered }]))
-      .toBe(computeSnapshotHash(1000001, 'default', [{ id: 9, data: DETAIL }]))
+    expect(computeSnapshotHash(1000001, 'default', credentialIdentityOf('k-test'), [{ id: 9, data: reordered }]))
+      .toBe(computeSnapshotHash(1000001, 'default', credentialIdentityOf('k-test'), [{ id: 9, data: DETAIL }]))
     const fixed = Date.UTC(2026, 11, 16, 2, 3, 4, 5)
     expect(snapshotFileName(fixed, 'abcd1234')).toBe('kb-20261216T020304005Z-abcd1234.json')
     expect(snapshotFileName(fixed, 'abcd1234', 2)).toBe('kb-20261216T020304005Z-abcd1234-2.json')
@@ -995,7 +995,7 @@ describe('kb delete', () => {
         default: { credentials: { appKey: 'dk-default', appSecret: 'ds-default' } },
       },
     })
-    const expected = computeSnapshotHash(1000001, 'staging', [{ id: 9, data: DETAIL }])
+    const expected = computeSnapshotHash(1000001, 'staging', credentialIdentityOf('sk-staging'), [{ id: 9, data: DETAIL }])
     const spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] }))
     expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1'])).toBe(4)
     expect(errorOf().snapshot_hash).toBe(expected)
@@ -1006,23 +1006,47 @@ describe('kb delete', () => {
     expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail, WRITE_PATHS.detail, WRITE_PATHS.delete])
     const content = JSON.parse(readFileSync(String(meta().snapshot_file), 'utf8')) as Record<string, unknown>
     expect(content.profile).toBe('staging')
-    // 图例必须披露：同一标签下切换环境凭证不在 hash 绑定内，并明确禁止确认与重跑之间切换（spec §4.6）
+    // 图例必须披露：凭证身份在 hash 绑定内（Codex recheck14 P1），并写明只换 appSecret 不失配
     const notes = meta().field_notes as Record<string, string>
-    expect(String(notes.snapshot_hash)).toContain('同一 profileLabel 下切换环境凭证（QIYU_APP_KEY/QIYU_APP_SECRET）不在绑定内')
-    expect(String(notes.snapshot_hash)).toContain('确认与 --yes 重跑之间不要切换这两个凭证')
-    // 标签与实际选档同源（含 defaultProfile）→ 禁令也必须点名另外两条错档路径（2026-12-17 审计）
+    expect(String(notes.snapshot_hash)).toContain('凭证身份')
+    expect(String(notes.snapshot_hash)).toContain('本次实际发送所用 appKey 的 sha256 摘要')
+    expect(String(notes.snapshot_hash)).toContain('不回显也不落盘 appKey 原文')
+    expect(String(notes.snapshot_hash)).toContain('只换 QIYU_APP_SECRET 不换 appKey 视为同一应用')
+    expect(String(notes.snapshot_hash)).not.toContain('不在绑定内')
+    // 标签与实际选档同源（含 defaultProfile）→ 换档/换来源的路径也必须点名（2026-12-17 审计）
     expect(String(notes.snapshot_hash)).toContain('--profile > QIYU_PROFILE > 配置 defaultProfile > default，与实际选档同源')
-    expect(String(notes.snapshot_hash)).toContain('不要改配置 defaultProfile')
-    expect(String(notes.snapshot_hash)).toContain('不要在环境凭证与文件凭证之间切换来源')
+    expect(String(notes.snapshot_hash)).toContain('改配置 defaultProfile')
+    expect(String(notes.snapshot_hash)).toContain('在环境凭证与文件凭证之间切换来源')
   })
 
-  it('同标签下切换环境凭证不改变 snapshot_hash（绑定只有 robotId/profileLabel/内容）', async () => {
-    const expected = computeSnapshotHash(1000001, 'default', [{ id: 9, data: DETAIL }])
+  it('同标签下切换环境凭证改变 snapshot_hash（凭证身份在绑定内）→ --yes 用旧 hash 退出 4 零写（Codex recheck14 P1）', async () => {
+    // 事故形态：预览在租户 A（环境凭证 k-test，profileLabel=default），确认与 --yes 重跑之间
+    // 换成租户 B 的环境凭证（profileLabel 仍是 default）；若指纹不含凭证身份，同 robotId +
+    // 同内容会重新算出同一个 hash，删除就落到租户 B。修法：hash 输入含 credentialIdentityOf(appKey)。
+    const hashA = computeSnapshotHash(1000001, 'default', credentialIdentityOf('k-test'), [{ id: 9, data: DETAIL }])
+    const hashB = computeSnapshotHash(1000001, 'default', credentialIdentityOf('k-other'), [{ id: 9, data: DETAIL }])
+    expect(hashB).not.toBe(hashA)
+    let spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] }))
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1'])).toBe(4)
+    expect(errorOf().snapshot_hash).toBe(hashA)
+    out = ''; __resetBuckets()
     vi.stubEnv('QIYU_APP_KEY', 'k-other'); vi.stubEnv('QIYU_APP_SECRET', 's-other')
-    const spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] }))
+    spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] }))
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1',
+      '--confirm-snapshot', hashA, '--yes'])).toBe(4)
+    expect(pathsOf(spy), '失配必须零写（只有 detail 重读）').toEqual([WRITE_PATHS.detail])
+    const e = errorOf()
+    expect(e.snapshot_hash).toBe(hashB)
+    expect(String(e.message)).toContain('凭证身份')
+    expect(String(e.hint)).toContain('回到与预览同一套凭证')
+  })
+
+  it('同一 appKey 只换 appSecret 不改变 snapshot_hash（凭证身份按 appKey 摘要，同一应用）', async () => {
+    const expected = computeSnapshotHash(1000001, 'default', credentialIdentityOf('k-test'), [{ id: 9, data: DETAIL }])
+    vi.stubEnv('QIYU_APP_SECRET', 's-rotated')
+    stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] }))
     expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1'])).toBe(4)
     expect(errorOf().snapshot_hash).toBe(expected)
-    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail])
   })
 
   it('配置 defaultProfile=prod（无 flag/env 档）：标签与凭证选档同源——hash 与落盘 profile 都记 prod', async () => {
@@ -1032,7 +1056,7 @@ describe('kb delete', () => {
       defaultProfile: 'prod',
       profiles: { prod: { credentials: { appKey: 'pk-prod', appSecret: 'ps-prod' } } },
     })
-    const expected = computeSnapshotHash(1000001, 'prod', [{ id: 9, data: DETAIL }])
+    const expected = computeSnapshotHash(1000001, 'prod', credentialIdentityOf('pk-prod'), [{ id: 9, data: DETAIL }])
     const spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] }))
     expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1'])).toBe(4)
     expect(errorOf().snapshot_hash).toBe(expected)
@@ -1080,13 +1104,13 @@ describe('kb delete', () => {
       }
       return { code: 200, data: [] }
     })
-    const prodHash = computeSnapshotHash(1000001, 'prod', [{ id: 9, data: DETAIL }])
+    const prodHash = computeSnapshotHash(1000001, 'prod', credentialIdentityOf('pk-prod'), [{ id: 9, data: DETAIL }])
     writeCredConfig(prodCfg)
     expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1'])).toBe(4)
     expect(String((spy.mock.calls[0] as unknown[])[0])).toContain('appKey=pk-prod')
     expect(errorOf().snapshot_hash).toBe(prodHash)
     expect(errorOf().snapshot_hash, '标签跟着改写后的配置走 = 二次读配置的 TOCTOU 回归')
-      .not.toBe(computeSnapshotHash(1000001, 'beta', [{ id: 9, data: DETAIL }]))
+      .not.toBe(computeSnapshotHash(1000001, 'beta', credentialIdentityOf('bk-beta'), [{ id: 9, data: DETAIL }]))
     out = ''; __resetBuckets()
     // 上一轮读已经把配置改写成 beta：重跑前先复位，让「读期间改档」在每一轮都发生一次。
     writeCredConfig(prodCfg)
@@ -1113,7 +1137,7 @@ describe('kb delete', () => {
         other: { credentials: { appKey: 'ok-other', appSecret: 'os-other' } },
       },
     })
-    const expected = computeSnapshotHash(1000001, 'beta', [{ id: 9, data: DETAIL }])
+    const expected = computeSnapshotHash(1000001, 'beta', credentialIdentityOf('bk-beta'), [{ id: 9, data: DETAIL }])
     const spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] }))
     expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1', '--profile', 'beta'])).toBe(4)
     expect(errorOf().profile).toBe('beta')
@@ -1127,7 +1151,7 @@ describe('kb delete', () => {
   })
 
   it('响应形状矩阵：[] 全成功；false/null/缺 data/字符串数组/请求外 id → unknown + warning，绝不报全部成功', async () => {
-    const hash1 = computeSnapshotHash(1000001, 'default', [{ id: 9, data: DETAIL }])
+    const hash1 = computeSnapshotHash(1000001, 'default', credentialIdentityOf('k-test'), [{ id: 9, data: DETAIL }])
     const okHandler = (path: string): unknown => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] })
     let spy = stubRoutes(okHandler)
     expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1',
@@ -1171,7 +1195,7 @@ describe('kb delete', () => {
 
   it('快照文件独占创建：同名已存在 → 追加 -2 后缀，绝不覆盖既有恢复记录', async () => {
     const fixed = Date.UTC(2026, 11, 16, 2, 3, 4, 5)
-    const hash = computeSnapshotHash(1000001, 'default', [{ id: 9, data: DETAIL }])
+    const hash = computeSnapshotHash(1000001, 'default', credentialIdentityOf('k-test'), [{ id: 9, data: DETAIL }])
     const dir = join(home, 'snapshots')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     chmodSync(dir, 0o700) // 现有目录也必须 0700（产品判据）；夹具不依赖宿主 umask
@@ -1193,7 +1217,7 @@ describe('kb delete', () => {
     const blocker = join(home, 'blocker')
     writeFileSync(blocker, 'not a dir')
     vi.stubEnv('QIYU_SNAPSHOT_DIR', join(blocker, 'sub'))
-    const hash = computeSnapshotHash(1000001, 'default', [{ id: 9, data: DETAIL }])
+    const hash = computeSnapshotHash(1000001, 'default', credentialIdentityOf('k-test'), [{ id: 9, data: DETAIL }])
     const spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] }))
     expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1',
       '--confirm-snapshot', hash, '--yes'])).toBe(1)
@@ -1209,7 +1233,7 @@ describe('kb delete', () => {
   })
 
   it('发送后网络错误 → 退出 3，错误信封带 snapshot 数组 + snapshot_file', async () => {
-    const hash = computeSnapshotHash(1000001, 'default', [{ id: 9, data: DETAIL }])
+    const hash = computeSnapshotHash(1000001, 'default', credentialIdentityOf('k-test'), [{ id: 9, data: DETAIL }])
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
       const path = new URL(String(input)).pathname
       if (path === WRITE_PATHS.detail) {

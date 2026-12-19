@@ -193,6 +193,18 @@ describe('skill 文档', () => {
         file: 'errors.md',
         pattern: /与 `kind: store_locked` 行——四者都可能带这个标记/,
       },
+      {
+        since: 15,
+        name: 'kb delete 指纹绑定凭证身份：SKILL.md ③ 改为「换凭证/档位/来源 → hash 不符退出 4」（机制拦截）',
+        file: 'SKILL.md',
+        pattern: /指纹绑定 robotId、档位标签与\*\*凭证身份\*\*（本次实际发送所用 appKey 的 sha256 摘要/,
+      },
+      {
+        since: 15,
+        name: 'kb delete 指纹绑定凭证身份：errors.md needs_confirmation 行同步（凭证身份/档位变化退 4）',
+        file: 'errors.md',
+        pattern: /内容或\*\*凭证身份\/档位\*\*变化会再退出 4 给出新 hash、需重新确认/,
+      },
     ]
 
     it('每个契约版本（2..当前）至少有一条结构标记，且不出现越界版本号', () => {

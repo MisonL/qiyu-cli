@@ -429,7 +429,7 @@ qiyu kb channel-answer --robot-id <id> --knowledge-id <id> (--answers-json <JSON
                                      --answers-json ≤20 项，文档限）
 qiyu kb delete --robot-id <id> --knowledge-id <id>... --confirm-delete <n>
                                      批量删除标准问题（1..10 个且不重复；首次 preview 给
-                                     snapshot_hash，--yes 重跑须带 --confirm-snapshot，内容变化会重新确认）
+                                     snapshot_hash，--yes 重跑须带 --confirm-snapshot，内容或凭证身份变化会重新确认）
 qiyu resolve --name <名字> [--by auto|username|realname|nickname]
                                      名字 → id（客服/客服组；本地库零外呼，重名返回候选不替你选）
 qiyu ticket search [--since T] [--until T] [--op-since T] [--op-until T] [--status n]

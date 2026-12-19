@@ -85,6 +85,17 @@
   skill 正文契约 13→14：`errors.md` 的 `store_locked` 行补写该例外（覆盖补记缺口 / 清写者锁 /
   汇总读库三处顶掉路径）、重试总则的标记载体枚举由三者改四者（旧正文把 `store_locked`
   写成无条件「退避后重试」）。
+- **`kb delete` 的确认指纹绑定凭证身份**（2026-12-19 全项目复评 Codex recheck14 P1）：
+  `snapshot_hash` 的输入原先只有 `robotId`、`profileLabel` 与条目内容 —— 确认（preview）与
+  `--yes` 重跑之间换掉环境凭证（`QIYU_APP_KEY`/`QIYU_APP_SECRET`）但档位标签不变时，
+  另一租户的同 robotId + 同内容会重算出**同一个 hash**，人工确认过的删除于是发往另一租户。
+  此前只靠图例/hint/SKILL 的「不要切换凭证」禁令（v5 的决定），确认机制自身不设防。
+  现在 hash 输入追加 `credId = credentialIdentityOf(appKey)`（域分隔 sha256，只进指纹，
+  不回显也不落盘 appKey 原文）：换凭证/换档/在环境凭证与文件凭证之间换来源都会 hash 失配
+  → 退出 4 重新确认（零写），失配文案点名「凭证身份」这一成因并提示回到与预览同一套凭证。
+  只换 appSecret 不换 appKey 仍视为同一应用（身份不变，不触发重新确认）。图例、delete hint、
+  `kb --help`、README、`SKILL.md` ③、`errors.md` 与 spec §4.6 同步改写；skill 正文契约 14→15
+  （旧 CLI 不绑定凭证，新正文承诺「换凭证会被拒」在它身上不成立）。
 - **含密码连接串的占位符替换契约同时覆盖 MySQL**（2026-12-19 第五轮复评 Codex recheck12 P2）：
   `DB_ARG_REPLACE_NOTE` 原文写「真实的 PostgreSQL 连接串」，但 `redactConnString` /
   `storeLocationOf` 对 `mysql://` 同样产出 `<连接串>` 占位符 —— MySQL 用户按契约替换会得到
@@ -141,6 +152,17 @@
 - **工单写族的 `--profile` 选档与读族对齐**（`933e21f`）：凭证与本地库按同一档解析；
   `--profile` 空档名、以及环境凭证与档名并列时前置拒发（此前写族的凭证按环境/默认档、
   库按 `--profile`，两个来源会指向不同租户）。
+
+- **会话导出的下载与解压加字节上限**（2026-12-19 全项目复评 Codex recheck14 P2）：
+  `downloadZip` 原先无条件 `res.arrayBuffer()` 把整包读进内存，`inflateRaw` 把解压结果全部
+  累积后再分配一块完整缓冲 —— 签名 URL 指向异常大的对象、或归档是高压缩比（zip 炸弹）时
+  进程被 OOM 杀掉，被杀的一刻本轮结果、`may_have_applied` 标记与 gap 全都不会产出，
+  写锁只能等进程退出后由 takeover 清掉。现在两处都按字节封顶（下载 256 MiB、
+  解压输出 1 GiB；量级依据：实测 1 天窗 `session.txt` 解压后 83.4 MB / 4687 会话，
+  窗口上限 6 天）：下载按流式累计计数（`content-length` 只当快速失败，可能缺失或虚报），
+  超限即取消连接；解压按块累计，超限即停。两条错误都点名阶段、上限与已收/已解字节，
+  并给出「用 `--since`/`--until` 缩小窗口」的可执行动作 —— 同窗重跑只会拿到同样大的包。
+  **注**：这是防跑飞的近似护栏，不是容量保证（与查询侧 `MAX_RESULT_BYTES` 同口径）。
 
 ## [0.7.3] - 2026-12-07
 

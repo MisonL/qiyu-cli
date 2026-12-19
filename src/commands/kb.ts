@@ -130,7 +130,7 @@ const KB_USAGE = `用法：qiyu kb <子命令> [参数]
                [--confirm-snapshot <hash>] [--profile <档名>] [--yes]
                            批量删除标准问题（一次 1..10 个且不可重复；--confirm-delete 必须等于 id 个数）。
                            首次无 --yes 只读取并给 preview/snapshot/snapshot_hash；
-                           --yes 重跑必须带 --confirm-snapshot <hash>（取 preview 的 snapshot_hash），内容变了会重新确认
+                           --yes 重跑必须带 --confirm-snapshot <hash>（取 preview 的 snapshot_hash），内容或凭证身份变了会重新确认
 
 语义读命令（实时通道，只读；不加 --profile）：
   qiyu kb answer --robot-id <id> --question <文本>

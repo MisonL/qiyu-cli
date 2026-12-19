@@ -41,7 +41,7 @@ import {
 import {
   kbAddFieldNotes, kbEditFieldNotes, kbEditNosimFieldNotes, kbChannelAnswerFieldNotes, kbDeleteFieldNotes,
 } from '../src/commands/kb-write.js'
-import { computeSnapshotHash } from '../src/commands/kb-snapshot.js'
+import { computeSnapshotHash, credentialIdentityOf } from '../src/commands/kb-snapshot.js'
 import { ticketCommand } from '../src/commands/ticket.js'
 import { assertLeavesCovered, covered, leaves } from './helpers/legend-guard.js'
 import {
@@ -529,7 +529,7 @@ describe.each([
   ['kb delete', async (): Promise<void> => {
     const realFetch = globalThis.fetch
     const detail = { id: 9, name: '旧问题', answer: '旧答案', categoryId: 7, validitySwitch: 1, similarityList: [] }
-    const hash = computeSnapshotHash(1, 'default', [{ id: 9, data: detail }])
+    const hash = computeSnapshotHash(1, 'default', credentialIdentityOf('k-test'), [{ id: 9, data: detail }])
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
       const path = new URL(String(input)).pathname
       // 写响应给未知形状：同时让 meta.result(unknown) 与 meta.warning 被反向检查

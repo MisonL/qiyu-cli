@@ -30,7 +30,7 @@ import { parseValueFlags, parsePositiveInt, requireFlags, ValueFlagError } from 
 import type { ParsedValueFlags } from './value-flags.js'
 import { assertNoControlChars } from './write-guard.js'
 import {
-  computeSnapshotHash, snapshotContentHash8, writeSnapshotFile,
+  computeSnapshotHash, credentialIdentityOf, snapshotContentHash8, writeSnapshotFile,
 } from './kb-snapshot.js'
 
 const SUBJECT = '知识库条目'
@@ -533,13 +533,14 @@ export function kbDeleteFieldNotes(): Record<string, string> {
     snapshot_file: '写前落盘的快照文件路径（JSON：captured_at / endpoint / robot_id / profile / items 原值）——'
       + '在任何写请求发出之前落盘，落盘失败则拒发',
     snapshot_hash: '（仅在 needs_confirmation 错误里）删除内容指纹：64 位小写 sha256 十六进制，绑定 robotId、凭证档位标签'
-      + '（--profile > QIYU_PROFILE > 配置 defaultProfile > default，与实际选档同源）与每个 id 的规范 JSON 内容。'
+      + '（--profile > QIYU_PROFILE > 配置 defaultProfile > default，与实际选档同源）、凭证身份'
+      + '（本次实际发送所用 appKey 的 sha256 摘要，只进指纹，不回显也不落盘 appKey 原文）与每个 id 的规范 JSON 内容。'
       + '--yes 重跑必须原样回传为 --confirm-snapshot，'
-      + '内容变了会重新确认。覆盖边界：只覆盖 getDetail 可见字段（含 updateTime），连 updateTime 都不变的不可见变更'
+      + '内容或凭证身份变了会重新确认。覆盖边界：只覆盖 getDetail 可见字段（含 updateTime），连 updateTime 都不变的不可见变更'
       + '（例如只改有效期窗口）检测不到，指纹只比对发送前重新读取的内容，N 次读取之间及读取后到删除请求之间的并发修改'
-      + '没有服务端版本条件可检测（API 无版本字段）。同一 profileLabel 下切换环境凭证（QIYU_APP_KEY/QIYU_APP_SECRET）'
-      + '不在绑定内——确认与 --yes 重跑之间不要切换这两个凭证、不要改配置 defaultProfile、不要在环境凭证与文件凭证之间切换来源，'
-      + '否则同一内容可能匹配同一 hash、删除发往另一租户的同一 robotId',
+      + '没有服务端版本条件可检测（API 无版本字段）。确认与 --yes 重跑之间换凭证（改 QIYU_APP_KEY、改配置 defaultProfile、'
+      + '在环境凭证与文件凭证之间切换来源、换 --profile）会因凭证身份或档位标签不同而 hash 不符 → 退出 4 重新确认，'
+      + '不会把删除发到另一租户的同一 robotId。只换 QIYU_APP_SECRET 不换 appKey 视为同一应用（身份不变，不触发重新确认）',
     result: '按响应形状判定重组的删除结果。仅当载荷是整数数组、无重复、数量不超过请求数且元素全部在请求 id 集合内才给 status:ok，'
       + '其余形状一律 status:unknown 并附 warning —— 绝不把未知结果报告成全部成功',
     'result.status': 'ok = 响应形状可判定（failed 是失败 id 列表，空数组 = 全部成功）。'
@@ -1039,9 +1040,10 @@ const DELETE_CONFIRM_HINT =
   + '（例如只改有效期窗口），指纹检测不到。'
   + '⚠️ 指纹只比对发送前重新读取的内容：N 次读取之间以及读取后到删除请求之间的并发修改'
   + '（API 没有版本条件可检测）无法拦截，需租户侧串行维护。'
-  + '⚠️ 指纹不绑定环境凭证：确认与 --yes 重跑之间不要切换 QIYU_APP_KEY/QIYU_APP_SECRET、'
-  + '不要改配置 defaultProfile、不要在环境凭证与文件凭证之间切换来源'
-  + '（同一 profileLabel 下换凭证仍可能匹配同一 hash，把删除发到另一租户的同一 robotId）。'
+  + '⚠️ 指纹绑定凭证身份（本次实际发送所用 appKey 的 sha256 摘要；不回显也不落盘 appKey 原文）：'
+  + '确认与 --yes 重跑之间切换 QIYU_APP_KEY（含改配置 defaultProfile、在环境凭证与文件凭证之间切换来源、换 --profile）'
+  + '会因凭证身份或档位标签不同而 hash 不符 → 退出 4 重新确认，不会把删除发到另一租户的同一 robotId；'
+  + '只换 QIYU_APP_SECRET 不换 appKey 视为同一应用（身份不变，不触发重新确认）。'
 
 export async function kbDelete(argv: string[], usageText: string): Promise<number> {
   const flags = [...GLOBAL_FLAGS, ...DELETE_FLAGS]
@@ -1129,7 +1131,9 @@ export async function kbDelete(argv: string[], usageText: string): Promise<numbe
   }
   const snapshots = entries.map((en) => en.data)
   const profileLabel = rc.profileLabel
-  const snapshotHash = computeSnapshotHash(robotId, profileLabel, entries)
+  // 凭证身份在指纹内（Codex recheck14 P1）：只从同一次解析产出的 creds 取 appKey 摘要，
+  // 确认与 --yes 重跑之间换凭证/档位/来源 → 重算 hash 不符 → 退出 4，而不是删到另一租户。
+  const snapshotHash = computeSnapshotHash(robotId, profileLabel, credentialIdentityOf(creds.appKey), entries)
   const body: Record<string, unknown> = { robotId, knowledgeIds: ids }
   // 防御性对称（2026-12-17 审计 D5）：本命令的 body 只有数字，当前无可注入的字符串 ——
   // 但防线的价值在**将来**（若 ids 换成含字符串的载体、或有人复用这段组装），
@@ -1157,8 +1161,10 @@ export async function kbDelete(argv: string[], usageText: string): Promise<numbe
     return fail({
       code: 'confirm_required', kind: 'needs_confirmation', retryable: false,
       message: `--confirm-snapshot 与重新读取的内容指纹不符（收到 ${confirmSnapshot}，新鲜计算 ${snapshotHash}）`
-        + '—— 目标内容在确认后被修改过，或 hash 属于别的目标/档位。未发出任何写请求，需要重新确认',
-      hint: '把新的 error.preview / error.snapshot / error.snapshot_hash 交给人类重新确认；不要自动改用新 hash 重试',
+        + '—— 目标内容在确认后被修改过，或 hash 属于别的目标/档位/凭证身份（换了 appKey）。'
+        + '未发出任何写请求，需要重新确认',
+      hint: '把新的 error.preview / error.snapshot / error.snapshot_hash 交给人类重新确认；不要自动改用新 hash 重试。'
+        + '若本轮换了凭证或档位，先回到与预览同一套凭证再跑——否则人类批准的对象与要删的对象已经不是同一个',
       confirmRequired: true, target: spec.id,
       preview: body, snapshot: snapshots, snapshotHash,
       ...(profileInput !== undefined ? { profile: profileInput } : {}),

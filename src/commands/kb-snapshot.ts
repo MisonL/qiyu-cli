@@ -5,8 +5,11 @@
 // 三条契约（测试钉住）：
 //   · canonicalJson：对象键按 UTF-16 code unit 升序递归排序；数组保持原序；原始值原样；
 //     无空白 JSON。与 JSON 语义等价、跨进程确定性复现。
-//   · snapshot_hash：sha256_hex_utf8(JSON.stringify([robotId, profileLabel,
-//     idsAsc.map(id => [id, canonicalJson(data)])])) —— 绑定 robotId 与凭证档位标签。
+//   · snapshot_hash：sha256_hex_utf8(JSON.stringify([robotId, profileLabel, credId,
+//     idsAsc.map(id => [id, canonicalJson(data)])])) —— 绑定 robotId、凭证档位标签与
+//     **凭证身份** credId（credentialIdentityOf(appKey)：域分隔 sha256，不回显/不落盘 appKey
+//     原文）。确认与 `--yes` 重跑之间换凭证/档位/来源 → 重算 hash 不符 → 退出 4 重新确认，
+//     不会把删除发到另一租户的同一 robotId；只换 appSecret 不换 appKey 视为同一应用。
 //   · writeSnapshotFile：目录 0700、文件 0600、`wx` 独占创建（EEXIST 追加 -2/-3… 绝不覆盖既有
 //     恢复记录）、写完 fsync 文件（POSIX 另 fsync 父目录）；任一步失败清理残留并抛错（调用方拒发）。
 import { createHash } from 'node:crypto'
@@ -31,17 +34,28 @@ export function canonicalJson(value: unknown): string {
 }
 
 /**
- * 删除内容指纹（spec §4.6）：`sha256(JSON.stringify([robotId, profileLabel,
+ * 凭证身份摘要（删除指纹的绑定项）：域分隔 sha256(appKey)，64 位小写十六进制。
+ * 不输出也不落盘 appKey 原文 —— 只用来把确认票据绑定到「哪套凭证」（换租户 = 换 appKey = 换摘要）。
+ * 只取 appKey：同一 appKey 换 appSecret 视为同一应用（身份不变，不触发重新确认）。
+ */
+export function credentialIdentityOf(appKey: string): string {
+  return createHash('sha256').update('qiyu-kb-snapshot-cred-v1:', 'utf8').update(appKey, 'utf8').digest('hex')
+}
+
+/**
+ * 删除内容指纹（spec §4.6）：`sha256(JSON.stringify([robotId, profileLabel, credId,
  * idsAsc.map(id => [id, canonicalJson(data)])]))`，小写十六进制 64 位。
+ * credId = credentialIdentityOf(appKey) —— 凭证身份在绑定内（Codex recheck14 P1）。
  */
 export function computeSnapshotHash(
   robotId: number,
   profileLabel: string,
+  credId: string,
   entries: ReadonlyArray<{ id: number; data: unknown }>,
 ): string {
   const sorted = [...entries].sort((a, b) => a.id - b.id)
   const input = JSON.stringify([
-    robotId, profileLabel, sorted.map(({ id, data }) => [id, canonicalJson(data)]),
+    robotId, profileLabel, credId, sorted.map(({ id, data }) => [id, canonicalJson(data)]),
   ])
   return createHash('sha256').update(input, 'utf8').digest('hex')
 }

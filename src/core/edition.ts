@@ -76,8 +76,14 @@
  *     Store 失败替换时，信封仍是 store_locked 但带 `may_have_applied: true`」，重试总则
  *     的载体枚举由「三者」改成「四者」。**必须递增**：13 的正文把该 kind 的动作写成
  *     无条件的「退避后重试」，旧正文配新 CLI 会按它重跑一条可能已被服务端执行的写请求。
+ *   · 15 —— 2026-12-19：`kb delete` 的 `snapshot_hash` **绑定凭证身份**（本次实际发送所用
+ *     appKey 的 sha256 摘要；不回显也不落盘 appKey 原文）。`SKILL.md` kb 写族 ③ 与
+ *     `errors.md` 的 `needs_confirmation` 行从「指纹不绑定环境凭证、确认与 `--yes` 重跑之间
+ *     不要切换凭证（人工纪律）」改为「换凭证/档位/来源会 hash 失配 → 退出 4 重新确认（机制
+ *     拦截）」。**必须递增**：旧 CLI 不绑定凭证，15 的正文承诺「换凭证会被拒」在旧 CLI 上不成立，
+ *     Agent 会以为换凭证后回传旧 hash 仍会被拦下，实际旧 CLI 照样把删除发到另一租户。
  */
-export const SKILL_CONTRACT_VERSION = 14
+export const SKILL_CONTRACT_VERSION = 15
 
 /** 包版本占位值；构建期被 copy-assets.mjs 替换为 package.json 的 version。 */
 export const PACKAGE_VERSION = '0.0.0-dev'
