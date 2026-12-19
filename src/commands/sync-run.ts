@@ -18,6 +18,7 @@
 import { openStore } from '../store/index.js'
 import { resolveStoreConfig, currentStoreEnv } from '../store/config.js'
 import { fileProfile } from '../core/config.js'
+import { judgeId, idProblemText } from '../core/ids.js'
 import { resolveCredentialsUsingFile, currentCredentialEnv } from './credentials-source.js'
 import { RateGate } from '../sync/rate-gate.js'
 import { runTask, runRotated, carryMarkedGapInto } from '../sync/engine.js'
@@ -243,9 +244,21 @@ function robotsFromConfig(configPath: string, profileFlag: string | undefined): 
   // flag 与 env 各走各的槽位（与 credentials-source 同形），优先级由 resolveProfileName 定。
   const r = fileProfile(configPath, process.env.QIYU_PROFILE, profileFlag)
   if (r.fatal !== undefined) throw r.fatal
-  return Object.keys(r.profile?.robots ?? {})
-    .map((k) => Number(k))
-    .filter((n) => Number.isInteger(n) && n > 0)
+  // 键的形态（正安全整数）已由 parseConfig 在**配置解析处**判定（core/ids.ts 的 judgeId，
+  // 唯一判据）：能走到这里的键必然合法，Number() 不会再舍入、也不会静默丢掉 0
+  // （Codex recheck23 P2-2）。这里仍逐个走 judgeId 而不是 map(Number)：判据只有一处。
+  const ids: number[] = []
+  for (const k of Object.keys(r.profile?.robots ?? {})) {
+    const j = judgeId(k)
+    if (!j.ok) {
+      // 不可达：带非法键的配置在 parseConfig 就被拒了（fileProfile 读不出这种档）。
+      // 真到了这里说明有人绕过了配置解析 —— 宁可炸，也不静默拿一个残缺的 robot 集合去同步。
+      throw new Error(
+        `配置文件 profiles.${r.profileName}.robots 的键 ${JSON.stringify(k)} ${idProblemText(j.problem)}`)
+    }
+    ids.push(j.value)
+  }
+  return ids
 }
 
 /** 任务条目 → 输出形态（spec §七字段名）。
@@ -496,6 +509,9 @@ export async function runSyncRun(argv: string[]): Promise<number> {
     // —— robotId 注入面（配置层透传，本层消费）——
     const opts = resolved.config.options as Record<string, unknown> | undefined
     const rawIds = opts?.knowledgeRobotIds
+    // 校验后的注入集合：`undefined` = 配置里没有这一项（回落到 robots 键）；`[]` = 配了
+    // 空数组（**不**回落，与既有行为逐字一致）。
+    let injectedIds: number[] | undefined
     // 修复批 4 #10：**整数组校验** —— 任一元素不是正整数即 usageFail（退出码 2）。
     // 此前 `map(Number).filter(...)` 会把 `["abc", -1]` 静默丢成空数组：用户 typo
     // 了 robotId 却毫无反馈（注入面静默失效）。非数组的错误分支保留。
@@ -503,20 +519,29 @@ export async function runSyncRun(argv: string[]): Promise<number> {
       return usageFail('配置文件 profiles.<name>.store.options.knowledgeRobotIds 必须是数字数组')
     }
     if (Array.isArray(rawIds)) {
-      const bad = rawIds.find((x) => !Number.isInteger(x) || (x as number) <= 0)
-      if (bad !== undefined) {
-        return usageFail(
-          `配置文件 profiles.<name>.store.options.knowledgeRobotIds 必须是正整数数组（非法元素：${String(bad)}）`)
+      // 安全整数判定（core/ids.ts 的 judgeId，唯一判据）：JSON 里的 9007199254740993 经
+      // JSON.parse 已是 9007199254740992 —— 只判 `Number.isInteger` 会放行它，请求就发到
+      // **另一个**机器人（Codex recheck23 P2-2）。非整数/0/负数/越界都要点名成因。
+      injectedIds = []
+      for (const x of rawIds) {
+        // requireNumber：这一项在配置里是**数字数组**，写成字符串 "1000009" 不是同一个
+        // 形态（旧判据也拒它，行为逐字保持）。
+        const j = judgeId(x, { requireNumber: true })
+        if (!j.ok) {
+          return usageFail(
+            `配置文件 profiles.<name>.store.options.knowledgeRobotIds 必须是正整数数组`
+            + `（非法元素：${String(x)} ${idProblemText(j.problem)}）`)
+        }
+        injectedIds.push(j.value)
       }
     }
-    const robotIds = rawIds !== undefined
-      ? (rawIds as number[]).map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0)
+    const robotIds = injectedIds
       // ⚠️ G1 起配置里的 `profiles.<name>.robots`（`auth whoami` 输出的那份映射）
       // 是兜底来源 —— 否则它是个「声明了但没人读」的死字段。优先级：
       // store.options.knowledgeRobotIds > robots 键（向后兼容：已配 options 的
       // 行为逐字不变）。权限裁决复用上方 resolveStoreConfig 的结果（同一次
       // 调用已经查过），这里只读不再裁决。
-      : robotsFromConfig(resolved.configPath, flags['--profile'])
+      ?? robotsFromConfig(resolved.configPath, flags['--profile'])
 
     const dbShown = redactConnString(resolved.config.path)
     const ctxBase = {

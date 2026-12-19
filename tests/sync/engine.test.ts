@@ -58,6 +58,30 @@ function fakeTask(over: Partial<SyncTask> = {}): SyncTask {
   }
 }
 
+/**
+ * 事务级故障注入：只在 [failFrom, failFrom+span) 号事务上抛 store_locked
+ * （带 store 层同款文案与 hint）。用于把「写完之后清锁/补记」这一步打断，
+ * 逼出「半写状态」的真实后果。
+ */
+function lockSpan(store: Store, failFrom: number, span = Number.POSITIVE_INFINITY): () => void {
+  const realTx = store.transaction.bind(store)
+  let calls = 0
+  const patched = store as unknown as { transaction: unknown }
+  patched.transaction = (fn: Parameters<typeof store.transaction>[0]): Promise<unknown> => {
+    calls++
+    if (calls >= failFrom && calls < failFrom + span) {
+      throw Object.assign(new Error('数据库被其他进程占用：撞锁注入'), {
+        kind: 'store_locked', retryable: true, hint: '请等它退出后重试',
+      })
+    }
+    return realTx(fn)
+  }
+  return () => { patched.transaction = realTx }
+}
+
+/** 前 pass 次放行、之后一直撞锁。 */
+const lockAfter = (store: Store, pass: number): (() => void) => lockSpan(store, pass + 1)
+
 describe('红线 3：水位与数据同事务', () => {
   it('落库失败 → gap 记录、水位不推进（同事务回滚钉死）', async () => {
     const store = await fresh()
@@ -1502,25 +1526,6 @@ describe('COMMIT 结果未知 → 引擎交回主失败（不换成退役文案�
 })
 
 describe('执行标记不得被次生 Store 失败顶掉（Codex recheck9 P1 / CR recheck9 第二条）', () => {
-  /** 只在 [failFrom, failFrom+span) 号事务上抛 store_locked（带 store 层同款文案与 hint）。 */
-  function lockSpan(store: Store, failFrom: number, span = Number.POSITIVE_INFINITY): () => void {
-    const realTx = store.transaction.bind(store)
-    let calls = 0
-    const patched = store as unknown as { transaction: unknown }
-    patched.transaction = (fn: Parameters<typeof store.transaction>[0]): Promise<unknown> => {
-      calls++
-      if (calls >= failFrom && calls < failFrom + span) {
-        throw Object.assign(new Error('数据库被其他进程占用：撞锁注入'), {
-          kind: 'store_locked', retryable: true, hint: '请等它退出后重试',
-        })
-      }
-      return realTx(fn)
-    }
-    return () => { patched.transaction = realTx }
-  }
-  /** 前 pass 次放行、之后一直撞锁。 */
-  const lockAfter = (store: Store, pass: number): (() => void) => lockSpan(store, pass + 1)
-
   /** label 用于区分同一任务里的不同窗口（多条标记证据必须各自可辨）。 */
   const markedFailure = (label = ''): Error => Object.assign(
     new Error(`接口 export.session 触发限流（14009）${label}`),
@@ -1978,6 +1983,60 @@ describe('执行标记不得被次生 Store 失败顶掉（Codex recheck9 P1 / C
       expect(e!.kind).toBe('store_locked')
       expect(e!.mayHaveApplied, '无标记主失败不得凭空带标记').not.toBe(true)
       expect(e!.hint ?? '', 'hint 不得凭空出现 may_have_applied 提示').not.toMatch(/may_have_applied/)
+    } finally {
+      restore()
+      await store.close()
+    }
+  })
+})
+
+describe('规划期 / 预检期的写者锁不得残留（Codex recheck23 P2-1）', () => {
+  it('轮转规划到一半失败：已盖锁的任务必须清章，不能把锁留在库里冒充「有人在写」', async () => {
+    const { runRotated } = await import('../../src/sync/engine.js')
+    const store = await fresh()
+    try {
+      // A 先规划成功（planRotation 的最后一步 markPending 带上了写者锁）。
+      const a = fakeTask({
+        id: 'reports.a', reportDayRotation: true, maxWindowDays: 1,
+        fetch: async () => ({ rows: [{ id: '1', name: 'A', color: '#111111' }], apiCount: 1 }),
+      })
+      // B 在盖锁**之前**就失败（maxWindowDays 非法）→ B 本轮没盖过锁，不得替它清锁建行。
+      const b = fakeTask({ id: 'reports.b', reportDayRotation: true, maxWindowDays: 0 })
+      const e = await runRotated([a, b], ctx(store)).then(() => null, (x: unknown) => x as Error)
+      expect(e, '规划失败必须上抛（不得吞掉）').not.toBeNull()
+      expect(e!.message).toMatch(/maxWindowDays 非法/)
+      const locks = await listWatermarks(store)
+      expect(locks.get('reports.a'), 'A 的规划已完成并盖过锁 → 必须留下状态行').toBeDefined()
+      expect(locks.get('reports.a')?.lockedBy ?? null, 'A 的写者锁必须清空').toBeNull()
+      expect(locks.get('reports.a')?.lockedAt ?? null, '锁时间同样清空').toBeNull()
+      expect(locks.get('reports.a')?.rangeStatus, '清章只清锁列，pending 保持').toBe('pending')
+      expect(locks.get('reports.b'), 'B 本轮没盖过锁 → 不得凭空为它建行').toBeUndefined()
+    } finally {
+      await store.close()
+    }
+  })
+
+  it('快照预检被本地冷却拦下：写者锁从未盖上（清章侧事务失败也不会有锁残留）', async () => {
+    const store = await fresh()
+    const gate = new RateGate(store, () => 0)   // 时钟冻结 → 冷却永不到期
+    await gate.penalize('reports.overview', 60)
+    // 事务序（修复后）：#1 pending 行（不带锁）、#2 起是补记缺口的事务 → 注入撞锁。
+    // 修复前：#1 pending 行**带锁**、#2 是 clearLock —— 同一次注入下锁没清成、永久残留。
+    const restore = lockSpan(store, 2)
+    try {
+      const t = fakeTask({
+        kind: 'snapshot', table: 'tags',
+        fetch: async () => ({ rows: [{ id: '1', name: 'A', color: '#111111' }], apiCount: 1 }),
+      })
+      const e = await runTask(t, ctx(store, { gate, sleep: async () => {} })).then(() => null,
+        (x: unknown) => x as Error & { kind?: string })
+      expect(e, '后续事务撞锁耗尽必须上抛').not.toBeNull()
+      expect(e!.kind, '上抛的是注入的 store_locked').toBe('store_locked')
+      const after = await store.query(
+        'SELECT locked_by, locked_at, range_status FROM sync_state WHERE dataset = ?', ['reports.overview'])
+      expect(after.rows[0]?.range_status, '被本地冷却拦下也要留下可查的状态行').toBe('pending')
+      expect(after.rows[0]?.locked_by, '本轮没有写者动作 → 写者锁不得盖上').toBeNull()
+      expect(after.rows[0]?.locked_at, '锁时间同样不得写上').toBeNull()
     } finally {
       restore()
       await store.close()

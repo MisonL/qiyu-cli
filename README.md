@@ -181,6 +181,9 @@ shell 历史与 `ps` 输出里）。它把配置写到 `~/.config/qiyu/config.js
 - 顶层只认 `defaultProfile` 与 `profiles`；profile 内只认 `store`/`credentials`/`robots`；
   `store` 内只认上面那五个键。**没有 `store` 这一层之外的简写** —— 例如
   `knowledgeRobotIds` 必须在 `profiles.<name>.store.options` 里，放到 `profiles.<name>` 下会被拒绝。
+- **机器人编号必须是正的、可精确表示的整数**（≤ 2^53−1）：`knowledgeRobotIds` 的元素与
+  `robots` 的键都要满足。越界的编号会被舍入成**另一个**机器人的编号（请求发过去拿回的是
+  那个机器人的数据），所以 CLI 直接拒绝并点名非法元素 / 非法键，不做舍入。
 - **存储后端**：`profiles.<name>.store.backend`（或 `--backend` / `QIYU_STORE_BACKEND`）取
   `duckdb`（默认）、`sqlite`、`postgres` 或 `mysql`。sqlite 后端把同一个 `Store` 契约落到一个 SQLite 文件上（默认
   `~/.qiyu/sqlite/qiyu.sqlite`，`--db` / `profiles.<name>.store.path` 照常可覆盖；后端
@@ -328,9 +331,11 @@ GRANT SELECT ON <库名>.* TO 'qiyu_ro'@'%';
 会以你的设置为准（驱动合并时对象选项优先于 URI，CLI 已按 URI 是否显式指定决定是否注入）。
 生产建议走 TLS（连接串 `?ssl=…` 透传给驱动）。
 
-`store init` 建库时的 DDL 在 MySQL 上是**隐式提交**的：init 进程若被中途杀死，可能留下
-半建状态（如 v10 迁移的 `sync_gaps_v10` 中间表），重跑可能因残留对象失败。MySQL 后端自
-0.7.0 引入、不存在跨版本升级的存量库——恢复方式是删掉该库重新 `store init`。
+`store init` 建库时的 DDL 在 MySQL 上是**隐式提交**的：init 进程若被中途杀死，前面的 DDL 可能
+已经落库。v10 重建 `sync_gaps` 的迁移会在启动时检查中断落点并自行恢复——旧表还在、临时表
+`sync_gaps_v10` 只是残留副本时丢弃残留重做；旧表已删、数据只在临时表时改名收尾（绝不重做，
+重做会丢数据）。两种形态都直接重跑 `store init` 即可，不需要删库。其它迁移（纯建表/补列）本身
+是幂等的；若遇到自恢复覆盖不到的半建状态，先备份该库再排查，不要直接删库。
 
 ### `auth whoami` 能看到什么
 

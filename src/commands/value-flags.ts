@@ -19,6 +19,7 @@
 //   · 位置参数：新命令族都不接受（多余 token 必须点名，不能吞）。
 
 import { describeArgs } from '../output.js'
+import { judgeId } from '../core/ids.js'
 import type { FlagSpec } from './spec-types.js'
 
 /** 用法错误（退出码 2）。调用方 catch 后走 `usageFail(sanitizeControlChars(e.message))`。 */
@@ -111,15 +112,22 @@ export function requireFlags(values: Map<string, string>, names: readonly string
  * 为什么自己校验而不直接 `Number()`：`Number('12abc')` 是 NaN、`Number('')` 是 0、
  * `Number(' 12 ')` 是 12 —— 直接透传会让拼错的 id 以「某个合法 id」的身份发出去。
  * 上限取 `Number.MAX_SAFE_INTEGER`：超过就丢精度，发出去的 id 与用户输入不符。
+ * ⚠️ 判定本身在 `core/ids.ts` 的 `judgeId`（**唯一实现点**，配置 robots 键、
+ * knowledgeRobotIds、knowledge_items.robot_id 与本文件共用同一判据）；本函数只负责
+ * 按 flag 名渲染文案。
  */
 export function parsePositiveInt(raw: string, flag: string): number {
-  if (!/^\d+$/.test(raw)) throw new ValueFlagError(`${flag} 必须是正整数 id（收到 ${describeArgs([raw])}）`)
-  const n = Number(raw)
-  // ⚠️ 两个失败分支必须分开点名：0 在安全整数范围内，把它报成「超出安全整数范围」
+  const j = judgeId(raw)
+  if (j.ok) return j.value
+  // ⚠️ 三个失败分支必须分开点名：0 在安全整数范围内，把它报成「超出安全整数范围」
   // 是一句与事实相反的话（Agent 会去找一个更小的数字，而它只需要 > 0）。
-  if (!Number.isSafeInteger(n)) throw new ValueFlagError(`${flag} 超出安全整数范围（收到 ${describeArgs([raw])}）`)
-  if (n < 1) throw new ValueFlagError(`${flag} 必须是正整数（收到 ${describeArgs([raw])}）`)
-  return n
+  if (j.problem === 'not_safe_integer') {
+    throw new ValueFlagError(`${flag} 超出安全整数范围（收到 ${describeArgs([raw])}）`)
+  }
+  if (j.problem === 'not_positive') {
+    throw new ValueFlagError(`${flag} 必须是正整数（收到 ${describeArgs([raw])}）`)
+  }
+  throw new ValueFlagError(`${flag} 必须是正整数 id（收到 ${describeArgs([raw])}）`)
 }
 
 /**
@@ -128,8 +136,10 @@ export function parsePositiveInt(raw: string, flag: string): number {
  * 两个命令族各写一份必然漂移。
  */
 export function parseNonNegativeInt(raw: string, flag: string): number {
-  if (!/^\d+$/.test(raw)) throw new ValueFlagError(`${flag} 必须是非负整数（收到 ${describeArgs([raw])}）`)
-  const n = Number(raw)
-  if (!Number.isSafeInteger(n)) throw new ValueFlagError(`${flag} 超出安全整数范围（收到 ${describeArgs([raw])}）`)
-  return n
+  const j = judgeId(raw, { allowZero: true })
+  if (j.ok) return j.value
+  if (j.problem === 'not_safe_integer') {
+    throw new ValueFlagError(`${flag} 超出安全整数范围（收到 ${describeArgs([raw])}）`)
+  }
+  throw new ValueFlagError(`${flag} 必须是非负整数（收到 ${describeArgs([raw])}）`)
 }

@@ -147,7 +147,12 @@ describe('ddlFor —— 生成建表语句', () => {
   })
 })
 
-const execRec = (sink: string[]) => Object.assign(
+/**
+ * 迁移正文的假执行器：只把**迁移发出的语句**记进 sink。
+ * `exists` 模拟「库里的对象现状」（迁移自恢复用，Codex recheck23 P2-3）；
+ * 默认两张表都不存在 → 走「正常重建」路径。
+ */
+const execRec = (sink: string[], opts: { exists?: (table: string) => boolean } = {}) => Object.assign(
   async (sql: string) => { sink.push(sql) },
   {
     // DuckDB 方言的等价 SQL —— 本文件只断言迁移正文的语义序列。
@@ -158,6 +163,8 @@ const execRec = (sink: string[]) => Object.assign(
     addColumnIfMissing: async (table: string, column: string, type: string) => {
       sink.push(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${type}`)
     },
+    // 探测不是迁移语句，不进 sink（否则「第一条语句是什么」的断言会被探针挤掉）。
+    tableExists: async (table: string) => opts.exists?.(table) ?? false,
   },
 )
 
@@ -204,10 +211,37 @@ describe('MIGRATIONS —— 迁移', () => {
   it('v10 重建 sync_gaps：主键加 reason、历史 NULL reason 补成 unknown、按序 copy→drop→rename', async () => {
     const ran: string[] = []
     const m10 = MIGRATIONS.find((m) => m.version === 10)!
-    await m10.up(execRec(ran))
+    await m10.up(execRec(ran, { exists: (t) => t === 'sync_gaps' }))
     expect(ran[0]).toMatch(/CREATE TABLE IF NOT EXISTS "sync_gaps_v10"[\s\S]*"reason" VARCHAR NOT NULL/)
     expect(ran[1]).toMatch(/COALESCE\("reason", 'unknown'\)/)
     expect(ran[2]).toMatch(/DROP TABLE "sync_gaps"/)
     expect(ran[3]).toMatch(/ALTER TABLE "sync_gaps_v10" RENAME TO "sync_gaps"/)
+    expect(ran.length, '正常路径只有这四条语句').toBe(4)
+  })
+
+  it('v10 自恢复：旧表还在 + 残留临时表 → 先丢弃残留再重建（Codex recheck23 P2-3）', async () => {
+    // 中断点在「拷数据」之后、「删旧表」之前：旧表数据完好，临时表是残留副本。
+    // 残留必须**丢弃**（否则重建会往里灌第二份数据 / 列集不符直接失败）。
+    const ran: string[] = []
+    const m10 = MIGRATIONS.find((m) => m.version === 10)!
+    await m10.up(execRec(ran, { exists: () => true }))
+    expect(ran[0], '第一条必须先丢残留').toMatch(/DROP TABLE "sync_gaps_v10"/)
+    expect(ran[1]).toMatch(/CREATE TABLE IF NOT EXISTS "sync_gaps_v10"/)
+    expect(ran[2]).toMatch(/COALESCE\("reason", 'unknown'\)/)
+    expect(ran[3]).toMatch(/DROP TABLE "sync_gaps"/)
+    expect(ran[4]).toMatch(/ALTER TABLE "sync_gaps_v10" RENAME TO "sync_gaps"/)
+    expect(ran.length).toBe(5)
+  })
+
+  it('v10 自恢复：旧表已删、只剩临时表 → 只改名收尾，绝不重建（Codex recheck23 P2-3）', async () => {
+    // 中断点在「删旧表」之后、「改名」之前：数据**只在**临时表里。此时若按正常路径重建，
+    // 拷贝语句会因旧表不存在而失败（数据也拷不出来）—— 必须改名收尾。
+    const ran: string[] = []
+    const m10 = MIGRATIONS.find((m) => m.version === 10)!
+    await m10.up(execRec(ran, { exists: (t) => t === 'sync_gaps_v10' }))
+    expect(ran.length, '只有改名一条语句').toBe(1)
+    expect(ran[0]).toMatch(/ALTER TABLE "sync_gaps_v10" RENAME TO "sync_gaps"/)
+    expect(ran.some((s) => /INSERT INTO/.test(s)), '不得重跑拷贝（旧表已经没了）').toBe(false)
+    expect(ran.some((s) => /DROP TABLE "sync_gaps"/.test(s)), '不得再删旧表（已经没有旧表）').toBe(false)
   })
 })

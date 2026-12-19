@@ -1171,14 +1171,16 @@ async function runSnapshot(task: SyncTask, ctx: RunCtx): Promise<TaskRunResult> 
   } catch (e) {
     if (safeKindOf(e) === 'rate_limit_local') {
       // 快照也要留下可查的状态行（E 中-1）：门都没进就放弃时，若库里连一行都没有，
-      // 建一行 pending（盖章后立即清章）——「这个任务本轮被本地冷却拦下了」必须可查，
-      // 而不是 status 里什么都看不到。
+      // 建一行 pending ——「这个任务本轮被本地冷却拦下了」必须可查，而不是 status 里
+      // 什么都看不到。
+      // ⚠️ 不盖写者锁（Codex recheck23 P2-1）：本轮没有写者动作，盖章再在原地清章只会
+      // 开出「清锁失败 → 锁永久残留」的窗口（旧实现在这里 markPending 带 lock 再调
+      // releaseLock）。不带 lock 直接写 pending，终态与盖章再清章完全相同。
       const pre = await readWatermark(store, task.id)
       if (pre.watermark === null && pre.rangeStatus === null && pre.lastSyncedAt === null) {
         await withStoreRetries(ctx, () => store.transaction(async (tx) => {
-          await markPending(tx, task.id, pre, lock)
+          await markPending(tx, task.id, pre)
         }))
-        await releaseLock(ctx, task)
       }
       await storeGapOrPrimary(ctx, task, resolvedRange, 'rate_limit_local', (e as Error).message, gaps, e)
       return snapshotResult(task, resolvedRange, gaps, 0, 0, 0, 1, 'failed')
@@ -1434,17 +1436,25 @@ async function planRotation(task: SyncTask, ctx: RunCtx, now: number): Promise<R
  * 仅执行顺序按「天分组、组内背靠背」交错。单任务请用 runTask；本函数面向
  * REPORT_TASKS 这类 reportDayRotation 批量入口。
  * 写者锁（E 中-1）：每个任务的锁在批次开始时盖上、批次结束（含异常）统一清掉。
+ * ⚠️ 「含异常」覆盖**规划阶段**（Codex recheck23 P2-1）：盖锁发生在 `planRotation` 之内，
+ * 所以清章必须覆盖「规划到一半就失败」这条路径，否则 A 盖完锁、B 规划失败就直接抛出，
+ * A 的锁永久留在库里。
  */
 export async function runRotated(tasks: SyncTask[], ctx: RunCtx): Promise<TaskRunResult[]> {
   const progress = ctx.onProgress ?? (() => {})
   const now = nowOf(ctx)
 
   const plans: RotationPlan[] = []
-  for (const task of tasks) plans.push(await planRotation(task, ctx, now))
-
-
   let propagating: unknown
   try {
+    // ⚠️ 规划循环必须在 try **之内**（Codex recheck23 P2-1）：`planRotation` 在返回计划之前
+    // 就把 `sync_state.locked_by/locked_at` 持久化（与 pending 同一事务），所以「A 盖完锁、
+    // B 规划失败」会让 A 的锁留在库里 —— 循环在 try 外时，下面的 finally 一次都不会跑，
+    // 残留锁让 `sync status` 永远显示 `locked: true`，把水位伪装成有人正在写。
+    // 清章对象是**拿到计划的任务**（plans）：盖锁是 `planRotation` 的最后一步（读水位/
+    // 参数校验失败的任务本轮没盖过锁，清它的锁只会写到别人的行上）。
+    for (const task of tasks) plans.push(await planRotation(task, ctx, now))
+
     const maxRounds = plans.reduce((m, p) => Math.max(m, p.windows.length), 0)
 
     // —— round r：各任务第 r 窗背靠背 ——
@@ -1523,6 +1533,8 @@ export async function runRotated(tasks: SyncTask[], ctx: RunCtx): Promise<TaskRu
     //（CR recheck10 major）。
     // ⚠️ 逐个尝试、不短路（CR recheck11 minor）：前一个任务的清锁失败不得让后面任务的
     // 锁留在库里；失败照旧上抛（第一条），其余 attempt 完再抛。
+    // ⚠️ 清章对象是**拿到计划的任务**（plans）：盖锁是 planRotation 的最后一步，
+    // 规划失败的任务本轮没盖过锁（清它的锁只会写到别人的行上）。
     const sources = plans.map((p) => ({ taskId: p.task.id, gaps: p.gaps }))
     let cleanupFailed = false
     let firstCleanupFailure: unknown

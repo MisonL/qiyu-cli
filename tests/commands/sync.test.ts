@@ -963,6 +963,52 @@ describe('sync run —— 生产接线（fetchZip / 任务排序 / robotId 注�
     }
   })
 
+  it('knowledgeRobotIds 越界 → 退出码 2、零请求（Codex recheck23 P2-2）', async () => {
+    // 配置文件里写的是 9007199254740993 —— JSON.parse 之后它已经是 9007199254740992
+    // （超出 2^53−1）。旧判据只查 `Number.isInteger`，放行它 → getCategoryTree 的请求
+    // 就发到了**另一个**机器人（拿到空树或错树，还当成成功）。
+    const cfgDir = join(dir, '.config', 'qiyu')
+    mkdirSync(cfgDir, { recursive: true, mode: 0o700 })
+    writeFileSync(join(cfgDir, 'config.json'),
+      `{"profiles":{"default":{"store":{"path":${JSON.stringify(dbPath())},`
+      + `"options":{"knowledgeRobotIds":[9007199254740993]}}}}}`)
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      await fresh().then((s) => s.close())
+      expect(await syncCommand(['run', 'knowledge.categories', '--db', dbPath(), '--quiet'])).toBe(2)
+      const e = JSON.parse(out).error
+      expect(e.kind).toBe('usage')
+      expect(e.message, '要点名配置文件里的那一项').toMatch(/knowledgeRobotIds/)
+      expect(e.message, '要点名越界成因（不能只说「非法元素」）').toMatch(/超出可精确表示/)
+      expect(fetchMock, '一个请求都不能发出去').not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('robots 键越界 → 配置解析层拒绝、退出码 2、零请求（Codex recheck23 P2-2）', async () => {
+    // 同一判据的另一条注入面：profiles.<name>.robots 的**键**。
+    const cfgDir = join(dir, '.config', 'qiyu')
+    mkdirSync(cfgDir, { recursive: true, mode: 0o700 })
+    writeFileSync(join(cfgDir, 'config.json'),
+      `{"profiles":{"default":{"store":{"path":${JSON.stringify(dbPath())}},`
+      + `"robots":{"9007199254740993":"机器人A"}}}}`)
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      await fresh().then((s) => s.close())
+      expect(await syncCommand(['run', 'knowledge.categories', '--db', dbPath(), '--quiet'])).toBe(2)
+      const e = JSON.parse(out).error
+      expect(e.kind).toBe('usage')
+      expect(e.message, '要点名是哪个键出的问题').toMatch(/robots/)
+      expect(e.message, '要点名越界成因').toMatch(/超出可精确表示/)
+      expect(fetchMock, '一个请求都不能发出去').not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('不注入且 items 有数据 → categories 按 DISTINCT robot_id 驱动（默认路径不回归）', async () => {
     const bodies: unknown[] = []
     const fetchMock = vi.fn().mockImplementation((url: unknown) => {

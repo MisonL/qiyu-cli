@@ -558,6 +558,9 @@ function whoami(): number {
   // store.options.knowledgeRobotIds 缺席时回退用它（见 sync-run.ts）。
   // 这里如实输出映射，**不声明**它已被校验过 —— 配置里的 robotId 可能无效或
   // 不属于本租户，CLI 不做这个校验（那需要发请求）。
+  // ⚠️ 键的**形态**已被配置解析处把关（`core/ids.ts` 的 judgeId：必须是能精确表示的
+  // 正安全整数，解析不过的 0 / 越界键让整份配置被拒 → 走下方 configError 警告），
+  // 所以这里的 `Number(id)` 不会舍入成另一个 id（Codex recheck23 P2-2）。
   const robots = Object.entries(profBlock?.robots ?? {})
     .map(([id, name2]) => ({ id: Number(id), name: name2 }))
 
@@ -587,8 +590,11 @@ function whoami(): number {
         + '它们按内置默认路径照常工作，不报错',
       robots: '来自配置文件的 profiles.<name>.robots 映射（robotId → 显示名），**未校验有效性**、' +
         '未与本地库比对；sync run 在 profiles.<name>.store.options.knowledgeRobotIds 缺席时回退使用它。'
+        + '⚠️ 键的**形态**（正的、可精确表示的安全整数）已在配置解析处校验：非法形态的键会让'
+        + '整份配置读取失败（走 meta.warnings 那条路）——「未校验」只指 robotId 是否有效、'
+        + '是否属于本租户。'
         + '⚠️ 空数组有三种成因：该档没配 robots，该档在配置文件里根本不存在（见 profile 的说明），'
-        + '或**配置文件读取失败**（畸形 JSON / 未知键）—— 第三种会在 meta.warnings 里点名，'
+        + '或**配置文件读取失败**（畸形 JSON / 未知键 / robots 键形态非法）—— 第三种会在 meta.warnings 里点名，'
         + '先读 warnings 再判断。⚠️ **权限不足不在其列**：含凭证且权限过宽时本命令直接以 '
         + 'config_insecure **报错**（走 failFromTagged），根本到不了这个成功形态',
       configured: 'true 只表示"两个字段都有值"，**不代表**它们有效 —— 拼错的 appKey 同样返回 true',

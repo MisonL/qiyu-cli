@@ -95,9 +95,26 @@ describe('结构校验（fail-closed，点名键路径）', () => {
 
   it('robots 块：键必须是数字 id、值必须是非空字符串', () => {
     expect(() => parseConfig({ profiles: { p: { robots: { abc: '甲' } } } }))
-      .toThrow(/robots 的键必须是数字 id/)
+      .toThrow(/robots 的键.*必须是十进制整数 id/)
     expect(() => parseConfig({ profiles: { p: { robots: { '1': '  ' } } } }))
       .toThrow(/robots\.1 必须是非空字符串/)
+  })
+
+  it('robots 键必须是**可精确表示的正安全整数**（Codex recheck23 P2-2）', () => {
+    // 旧判据只查 `/^\d+$/`，放行了 0 与 9007199254740993；后者的 Number() 值是
+    // 9007199254740992 —— whoami 回显的确认值和 sync 发送的 robotId 都成了另一个机器人。
+    const bad = (key: string, reason: RegExp): void => {
+      expect(() => parseConfig({ profiles: { p: { robots: { [key]: '甲' } } } }))
+        .toThrow(reason)
+    }
+    bad('0', /必须是正整数 id/)
+    bad('9007199254740993', /超出可精确表示的整数范围/)
+    bad('9007199254740992', /超出可精确表示的整数范围/)
+    // 合法边界：1 与 2^53−1（Number.MAX_SAFE_INTEGER）原样保留，不再被改写。
+    const okCfg = parseConfig({ profiles: { p: {
+      robots: { '1': '甲', '9007199254740991': '乙' },
+    } } })
+    expect(Object.keys(okCfg.profiles.p.robots ?? {})).toEqual(['1', '9007199254740991'])
   })
 
   it('store 块只校验「是对象」—— 语义（backend 枚举等）归 store/config.ts', () => {

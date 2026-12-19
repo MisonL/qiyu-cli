@@ -186,6 +186,42 @@
   透传载荷与库内原值仍原样可读），stdout 字节里不再出现原始 C1；覆盖全部命令的成功与错误信封
   （`fail()` 文本字段与 kb 成功 `meta.snapshot` 的 `·` 占位契约不变）。
 
+- **轮转规划期与快照预检期的写者锁不得残留**（2026-12-19 全项目复评 Codex recheck23 P2）：
+  ① `runRotated` 的「逐任务规划」循环原先在 `try` 之外，而盖写者锁发生在 `planRotation` 之内
+  （`markPending` 与 pending 同一事务）—— A 规划成功并盖锁、B 规划失败时函数直接抛出，
+  `finally` 的清章一次都不跑，A 的 `locked_by` 永久留在库里，`sync status` 于是永远显示
+  「有人在写」（把水位伪装成正在写）。现在规划循环移进 `try`，清章对象是**拿到计划的任务**
+  （规划失败的任务本轮没盖过锁，清它只会写到别人的行上）。② 快照的本地限频预检原先
+  「盖章 → 原地清章」：清章事务一旦失败（撞锁耗尽/实例退役），锁同样留在库里 —— 而这一轮
+  本来就没有写者动作。现在该路径只写 pending、不盖章，终态与原先逐字相同。
+  回归用例在真 DuckDB 库上造出这两种中断态（轮转规划失败、预检后事务失败）并断言
+  `sync_state.locked_by` 为空。
+- **机器人编号（robotId）越过安全整数边界会被静默改写**（2026-12-19 全项目复评 Codex recheck23 P2）：
+  同一个「十进制 id 能否精确表示」的判据此前散在四处各写一份：配置 `profiles.<name>.robots`
+  的键只查 `/^\d+$/`（放行 `0` 与 `9007199254740993`）、`store.options.knowledgeRobotIds`
+  只查 `Number.isInteger`（`Number.isInteger(9007199254740992)` 为真）、`knowledge_items.robot_id`
+  是 VARCHAR 列却直接 `Number(rid)`、`auth whoami` 把配置键再 `Number()` 一次回显 ——
+  `Number('9007199254740993')` 舍入成 `9007199254740992`，于是 whoami 给 Agent 的确认值是
+  另一个机器人的编号，`getCategoryTree` 的请求也发往了另一个机器人（按 robotId 隔离，
+  拿回的是那个机器人的类目树）。现在判据收敛到**唯一实现点** `core/ids.ts` 的 `judgeId`
+  （十进制书写 + 可精确表示 + 正数，三种成因分开点名），配置解析 / `knowledgeRobotIds` /
+  `knowledge_items.robot_id` / `parsePositiveInt` / `parseNonNegativeInt` 共用；越界的编号一律
+  **拒绝并点名成因**（配置键不合法 → 整份配置读取失败并在 `whoami` 的 warnings 里点名；
+  注入面不合法 → 退出码 2 的用法错误；库里的 `robot_id` 不合法 → 零请求的 usage 拒绝），
+  绝不发送舍入后的目标。README、`src/skill/qiyu/setup.md`、设计稿 §11.3 与 whoami 的
+  `field_notes.robots` 同步改写（「未校验有效性」仍指 robotId 是否有效/是否属于本租户）。
+  skill 正文契约 15→16（旧 CLI 放行越界编号，新正文承诺「会被拒绝」在它身上不成立）。
+- **MySQL 上被中断的 v10 重建迁移现在能非破坏性恢复**（2026-12-19 全项目复评 Codex recheck23 P2）：
+  MySQL 的 DDL 是**隐式提交**的，而 `store init` 把每个迁移包在事务里 —— v10 重建 `sync_gaps`
+  （建临时表 → 拷数据 → 删旧表 → 改名）被中途杀掉时，前面的 DDL 已经落库、回滚不回来；
+  `schema_version` 又是迁移跑完才写，于是下一次 `init` 重放 v10 时只看到残留的
+  `sync_gaps_v10`，要么撞「表已存在」失败，要么把数据拷进残留表。README 此前只能写
+  「删掉该库重新 `store init`」（丢光同步数据）。现在迁移正文先问「当前处在哪一步」
+  （`MigrationExec.tableExists`，各方言各自的元数据查询）：旧表还在 → 残留的临时表丢弃重做；
+  旧表已删、**数据只在临时表** → 直接改名收尾（重做会丢数据，拷不出第二份）。
+  真 DuckDB 库上的两个中断形态都有回归用例（数据一条不少、无重复行、临时表不残留）；
+  MySQL 的同一组形态由 CI 的 `mysql:8.4` 集成用例覆盖（本机无 MySQL，未本地验证）。
+
 ## [0.7.3] - 2026-12-07
 
 ### 修复

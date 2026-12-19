@@ -1479,6 +1479,15 @@ export async function createDuckDbStore(cfg: StoreConfig, mode: StoreMode, deps:
               addColumnIfMissing: (table: string, column: string, type: 'VARCHAR' | 'INTEGER') =>
                 store.execSql(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${type}`)
                   .then(() => undefined),
+              // 迁移自恢复用（Codex recheck23 P2-3）：只问 main schema 里的对象；DuckDB 标识符
+              // 大小写不敏感，所以按 lower() 比对（与 sameObjectName 同口径）。
+              tableExists: async (table: string): Promise<boolean> => {
+                const r = await store.execSql(
+                  "SELECT COUNT(*) AS n FROM information_schema.tables "
+                  + "WHERE table_schema = 'main' AND lower(table_name) = lower(?)", [table])
+                const rows = (r as { getRowObjectsJson: () => Record<string, unknown>[] }).getRowObjectsJson()
+                return Number(rows[0]?.n ?? 0) > 0
+              },
             },
           )
           await m.up(exec)

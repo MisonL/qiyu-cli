@@ -1990,6 +1990,8 @@ describe('duckdb —— 事务', () => {
           addColumnIfMissing: async (table: string, column: string, type: string) => {
             sqls.push(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${type}`)
           },
+          // 探测不是迁移语句（不计入多语句检查）。
+          tableExists: async () => false,
         }))
       for (const sql of sqls) {
         const ex = await c.extractStatements(sql)

@@ -82,8 +82,14 @@
  *     不要切换凭证（人工纪律）」改为「appKey（凭证身份）或档位标签任一变化会 hash 失配 →
  *     退出 4 重新确认（机制拦截）；同一 appKey + 同一标签时确认继续有效」。**必须递增**：旧 CLI 不绑定凭证，15 的正文承诺「换凭证会被拒」在旧 CLI 上不成立，
  *     Agent 会以为换凭证后回传旧 hash 仍会被拦下，实际旧 CLI 照样把删除发到另一租户。
+ *   · 16 —— 2026-12-19：机器人编号（robotId）的安全整数约束。`setup.md` 的「机器人编号」
+ *     章补写「编号必须是正的、可精确表示的整数（≤ 2^53−1）：越界的编号会被舍入成**另一个**
+ *     机器人的编号，CLI 直接拒绝并点名，不做舍入」，并把 `profiles.<name>.robots` 的**键**
+ *     纳入同一条约束（键不合法会让整份配置被拒）。**必须递增**：旧 CLI 放行越界编号 ——
+ *     新正文的「会被拒绝」在它身上不成立，Agent 会照着写一个 2^53 以上的编号并以为生效，
+ *     实际请求发到了被舍入出来的另一个机器人。
  */
-export const SKILL_CONTRACT_VERSION = 15
+export const SKILL_CONTRACT_VERSION = 16
 
 /** 包版本占位值；构建期被 copy-assets.mjs 替换为 package.json 的 version。 */
 export const PACKAGE_VERSION = '0.0.0-dev'

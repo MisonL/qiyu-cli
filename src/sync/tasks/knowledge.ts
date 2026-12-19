@@ -15,6 +15,7 @@
 //   ⑤ 计数红线：**测试断言不变量，不硬编码实测行数**（12778 等计数会漂移）。
 // 全部 kind=snapshot：幂等来自引擎快照路径的全删重插（engine.ts runSnapshot）。
 import { callPaced, nowIsoOf } from './pace.js'
+import { judgeId, idProblemText } from '../../core/ids.js'
 import type { SyncTask, FetchResult, FetchCtx, WindowRef } from '../types.js'
 
 /** 单页上限（文档与实测一致：size 一次最多 1000）。 */
@@ -274,7 +275,21 @@ export const KNOWLEDGE_TASKS: SyncTask[] = [
       const out: Record<string, unknown>[] = []
       let dropped = 0
       for (const rid of robotIds) {
-        const res = await callPaced('ai.knowledge.getCategoryTree', { robotId: Number(rid) }, ctx)
+        // robot_id 是 knowledge_items 的 **VARCHAR** 列（上游 BIGINT 精度红线：落库时
+        // 字符串化），库里躺着什么字符串完全由数据决定。直接 `Number(rid)` 会把超出
+        // 安全整数的串**舍入后发给另一个机器人**（getCategoryTree 按 robotId 隔离，
+        // 拿到的是错树的类目）—— 发送前按唯一判据判定，不合格就零请求拒绝
+        //（Codex recheck23 P2-2）。
+        const j = judgeId(rid)
+        if (!j.ok) {
+          throw usageError(
+            `knowledge.categories 拒绝发送 robotId：knowledge_items 的 robot_id ${JSON.stringify(rid)} `
+            + `${idProblemText(j.problem)}（接口 ai.knowledge.getCategoryTree 的 robotId 是 JSON 数字，`
+            + '越界值会被舍入成另一个机器人的 id，宁可不发）',
+            '核对 knowledge_items 的 robot_id 是怎么进库的（上游响应形态漂移或库被改写）；'
+            + '这是本地数据问题，重跑同步无用')
+        }
+        const res = await callPaced('ai.knowledge.getCategoryTree', { robotId: j.value }, ctx)
         // 形状 A：data 直接是树数组；空树机器人整个丢 data 键（not_found）→ 0 行合法
         if (res.payload === undefined || res.payload === null) continue
         dropped += flattenTree(rid, res.payload, 1, null, out, nowIso)

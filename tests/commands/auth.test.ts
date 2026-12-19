@@ -96,6 +96,24 @@ describe('auth whoami', () => {
     expect(JSON.parse(out).meta.field_notes.robots).toMatch(/未校验/)
   })
 
+  it('robots 键越界 → 配置读不出来，whoami 绝不回显被舍入的 id（Codex recheck23 P2-2）', async () => {
+    vi.stubEnv('QIYU_APP_KEY', 'k-test')
+    vi.stubEnv('QIYU_APP_SECRET', 's-test')
+    // 键 9007199254740993 的 Number() 值是 9007199254740992：旧判据（/^\d+$/）放行它，
+    // whoami 于是把 9007199254740992 回显成「机器人 id」—— 给 Agent 的确认值本身是假的。
+    writeCfg({ profiles: { default: {
+      credentials: { appKey: 'fk', appSecret: 'fs' },
+      robots: { '9007199254740993': '机器人A' },
+    } } })
+    out = ''
+    expect(await authCommand(['whoami'])).toBe(0)
+    const j = JSON.parse(out)
+    expect(j.data.robots, '配置读不出来时不得回显任何 robot id').toEqual([])
+    expect(JSON.stringify(j.data.robots), '更不得出现舍入后的 id').not.toContain('9007199254740992')
+    expect(String(j.meta.warnings ?? []), '必须点名配置读取失败').toContain('配置文件读取失败')
+    expect(String(j.meta.warnings ?? []), '警告里要点名越界成因').toMatch(/超出可精确表示/)
+  })
+
   it('凭证缺失时返回业务错误码，并给出可操作指引（不再是「未实现」的 login）', async () => {
     const code = await authCommand(['whoami'])
     expect(code).toBe(1)

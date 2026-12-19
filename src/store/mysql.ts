@@ -573,6 +573,14 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
           await doExec(`ALTER TABLE "${table}" ADD COLUMN "${column}" ${mysqlColumnType(t, column, type)}`)
         }
       },
+      // 迁移自恢复用：只问**当前库**（DATABASE()）里的对象，按 ASCII 大小写不敏感同名
+      // （与 `sameObjectName` 的口径一致；SQL 层 lower() 对 ASCII 表名等价）。
+      tableExists: async (table: string): Promise<boolean> => {
+        const r = await doQuery(
+          'SELECT COUNT(*) AS n FROM information_schema.tables '
+          + 'WHERE table_schema = DATABASE() AND LOWER(table_name) = LOWER(?)', [table])
+        return Number(r.rows[0]?.n ?? 0) > 0
+      },
     },
   )
 

@@ -397,6 +397,17 @@ export interface MigrationExec {
   ddl(t: TableDef): Promise<void>
   /** 幂等补列：DuckDB/PG 用 `ADD COLUMN IF NOT EXISTS`；SQLite 查 `pragma_table_info`；MySQL 查 `information_schema.columns`。 */
   addColumnIfMissing(table: string, column: string, type: 'VARCHAR' | 'INTEGER'): Promise<void>
+  /**
+   * 表是否存在（迁移**自恢复**用）。
+   *
+   * ⚠️ 为什么需要它（Codex recheck23 P2-3）：MySQL 的 DDL 是**隐式提交**的 ——
+   * 「建临时表 → 拷数据 → 删旧表 → 改名」这类重建型迁移在中途被杀掉时，前面的 DDL 已经
+   * 落库，事务回滚不回来。下一次 init 重放同一条迁移时，库里只多了一个叫 `sync_gaps_v10`
+   * 的表，迁移正文**不知道它处在重建的哪一步**：可能只是残留副本（旧表还在、数据完好），
+   * 也可能是**唯一一份数据**（旧表已删、只剩改名没做）。这两种状态的处理方式相反
+   * （前者丢弃重做，后者必须改名收尾），所以迁移正文必须能问「这张表现在在不在」。
+   */
+  tableExists(table: string): Promise<boolean>
 }
 
 /** 迁移条目：函数式（可 ALTER TABLE）。一版本一行；当前版 = MAX(version)（spec §6.2）。 */
@@ -495,6 +506,20 @@ export const MIGRATIONS: Migration[] = [
   {
     version: 10,
     up: async (exec) => {
+      // ⚠️ 自恢复（Codex recheck23 P2-3）：MySQL 的 DDL 隐式提交，重建型迁移被中途杀掉时
+      // 前面的 DDL 已经落库、回滚不回来。先问「当前处在哪一步」，再决定是丢弃残留重做、
+      // 还是改名收尾：
+      //   · 旧表在 + 临时表在 → 临时表是上次没跑完的残留副本（旧表数据完好）→ 丢弃重做；
+      //   · 旧表不在 + 临时表在 → 已经过了「删旧表」，**数据只在临时表里** → 改名收尾
+      //     （此时重做会丢数据：旧表已经没了，拷不出第二份）；
+      //   · 两者都不在 → 下面的拷贝会如实报「表不存在」，不静默产出空表。
+      const live = await exec.tableExists('sync_gaps')
+      const tmp = await exec.tableExists('sync_gaps_v10')
+      if (!live && tmp) {
+        await exec('ALTER TABLE "sync_gaps_v10" RENAME TO "sync_gaps"')
+        return
+      }
+      if (tmp) await exec('DROP TABLE "sync_gaps_v10"')
       // ⚠️ C2-mysql：新建临时表走 exec.ddl（类型映射按后端），不再内联裸 VARCHAR DDL。
       // 现行 sync_gaps 定义（TABLES）已是 v10 主键；这里只是把同一份定义换个名字建出来。
       await exec.ddl({ ...tableByName('sync_gaps')!, name: 'sync_gaps_v10' })

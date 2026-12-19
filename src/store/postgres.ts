@@ -495,6 +495,14 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
         // PostgreSQL 原生支持 IF NOT EXISTS（与 DuckDB 同款）。
         await doExec(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${type}`)
       },
+      // 迁移自恢复用（Codex recheck23 P2-3）：只问**当前 schema**（current_schema() 跟随
+      // search_path），与 readEnabledColumn 的元数据口径一致。
+      tableExists: async (table: string): Promise<boolean> => {
+        const r = await doQuery(
+          'SELECT COUNT(*) AS n FROM information_schema.tables '
+          + 'WHERE table_schema = current_schema() AND table_name = ?', [table])
+        return Number(r.rows[0]?.n ?? 0) > 0
+      },
     },
   )
 

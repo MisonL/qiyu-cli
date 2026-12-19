@@ -288,6 +288,33 @@ describe('knowledge.categories —— 按 robotId 隔离（驱动序来自 knowl
     }
   })
 
+  it('robot_id 越界 → 零请求、usage 拒绝（Codex recheck23 P2-2）', async () => {
+    // knowledge_items.robot_id 是 VARCHAR 列（上游 BIGINT 精度红线：落库时字符串化），
+    // 库里可以躺着任意十进制串。直接 `Number(rid)` 会把 9007199254740993 舍入成
+    // 9007199254740992 发出去 —— getCategoryTree 按 robotId 隔离，拿回的是**另一个**
+    // 机器人的类目树，还被当成成功落库。
+    const store = await fresh()
+    const stamp = '2026-10-15T00:00:00.000Z'
+    await store.upsert('knowledge_items', [{ id: '1', robot_id: '9007199254740993', robot_name: null,
+      type: 1, group_id: 'g1', ref_id: '1', point_id: null, payload: null, synchronized_at: stamp }])
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const e = await knowledgeById('knowledge.categories')!
+        .fetch({ start: 0, end: 1, index: 0, total: 1 }, ctx(store))
+        .then(() => null, (x: unknown) => x as Error & { kind?: string; hint?: string })
+      expect(e, '必须显式失败，不得带着舍入后的目标继续').not.toBeNull()
+      expect(e!.kind, '本地数据问题 → usage（重试无用）').toBe('usage')
+      expect(e!.message, '要点名那个坏值').toMatch(/9007199254740993/)
+      expect(e!.message, '要点名越界成因').toMatch(/超出可精确表示/)
+      expect(e!.hint, 'hint 要给出核对方向').toMatch(/robot_id/)
+      expect(fetchMock, '一个请求都不能发出去').toHaveBeenCalledTimes(0)
+      await store.close()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('空树机器人（not_found，无 data 键）→ 该机器人 0 行、不报错（实测 1000005 形态）', async () => {
     const store = await fresh()
     const stamp = '2026-10-15T00:00:00.000Z'

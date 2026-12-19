@@ -2,9 +2,10 @@
 //
 // 配置文件的**通用层**（G1 第三批抽取）：路径解析、读文件、JSON 解析、
 // 键白名单校验、credentials/robots 块校验、权限检查、原子写。
-// 只 import node 内置 + `core/shell.js` 的 shellArg（引号单一实现点，已下沉到 core 以免违反「core 不得 import output.js」的分层守卫）—— 这是「commands/auth.ts 与 commands/api.ts
-// 不得加载 store/」这条分层红线（layering.test.ts 钉着）的解法：
-// auth/api 只 import 本文件，`store/config.ts` 内部也走这里。
+// 只 import node 内置与 **core 层内的纯模块**（`core/shell.js` 的 shellArg、`core/ids.js` 的
+// judgeId、`core/win-acl*.js` 的权限裁决）—— 绝不 import `output.js` / `store/` / `sync/`。
+// 这是「commands/auth.ts 与 commands/api.ts 不得加载 store/」这条分层红线（layering.test.ts
+// 钉着）的解法：auth/api 只 import 本文件，`store/config.ts` 内部也走这里。
 //
 // ⚠️ 与 `store/config.ts` 的分工：本文件不知道任何 **store 专属**字段
 // （backend/path/readOnlyRetryMs/batchSize/options 的语义校验仍在 store 侧），
@@ -15,6 +16,7 @@ import { readFileSync, writeFileSync, lstatSync, statSync, existsSync, mkdirSync
 import { homedir } from 'node:os'
 import { join, dirname, isAbsolute, win32 } from 'node:path'
 import { shellArg } from './shell.js'
+import { judgeId, idProblemText } from './ids.js'
 import { checkWinAcl, describeAclProblem, isWellFormedSid, type AclProblem } from './win-acl.js'
 import { writeConfigFileWin32 } from './win-acl-write.js'
 
@@ -136,8 +138,14 @@ export function parseConfig(raw: Record<string, unknown>): QiyuConfigFile {
       if (p.robots !== undefined) {
         const r = assertObject(p.robots, `profiles.${name}.robots`)
         for (const [rid, rname] of Object.entries(r)) {
-          if (!/^\d+$/.test(rid)) {
-            throw new Error(`配置文件 profiles.${name}.robots 的键必须是数字 id，实际是 ${JSON.stringify(rid)}`)
+          // 键必须是能精确表示成**正安全整数**的十进制 id（唯一判据 core/ids.ts 的 judgeId）。
+          // 此前只判 `/^\d+$/` 会放行 `0` 与 `9007199254740993` 这类越界值：后者被 `Number()`
+          // 舍入成 9007199254740992 —— whoami 的确认值与 sync 的注入目标就都成了另一个
+          // 机器人（Codex recheck23 P2-2）。
+          const j = judgeId(rid)
+          if (!j.ok) {
+            throw new Error(
+              `配置文件 profiles.${name}.robots 的键 ${JSON.stringify(rid)} ${idProblemText(j.problem)}`)
           }
           if (typeof rname !== 'string' || rname.trim() === '') {
             throw new Error(`配置文件 profiles.${name}.robots.${rid} 必须是非空字符串`)

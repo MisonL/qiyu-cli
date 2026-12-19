@@ -588,6 +588,13 @@ export async function createSqliteStore(
           doExec(`ALTER TABLE "${table}" ADD COLUMN "${column}" ${type}`)
         }
       },
+      // 迁移自恢复用（Codex recheck23 P2-3）：pragma_table_list 里 main schema 的基表。
+      tableExists: async (table: string): Promise<boolean> => {
+        const rows = doQuery(
+          "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table' AND name = ?",
+          [table]).rows
+        return rows.length > 0
+      },
     },
   )
 

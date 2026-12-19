@@ -131,6 +131,44 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
     expect((o.error as Record<string, unknown>)['code']).toBe('store_not_initialized')
   })
 
+  it('v10 重建被中断后重跑 init：非破坏性恢复（Codex recheck23 P2-3）', async () => {
+    // MySQL 的 DDL 是**隐式提交**的：v10 重建迁移（建临时表 → 拷数据 → 删旧表 → 改名）
+    // 被中途杀掉时，前面的 DDL 已经落库、回滚不回来。这里造出两个中断形态：
+    //   ① 旧表已删、只剩临时表 —— 数据**只在**临时表里（重做会丢数据，只能改名收尾）；
+    //   ② 旧表完好 + 残留临时表 —— 残留必须丢弃后重建（否则往残留里再灌一份）。
+    // 两种形态都必须由 `store init` 自己恢复，**不需要删库重建**（旧实现的唯一出路）。
+    for (const mode of ['only_temp', 'stale_temp'] as const) {
+      const url = await fresh()
+      expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url])))
+        .toMatchObject({ ok: true })
+      const c = await admin(url)
+      await c.query({
+        sql: 'INSERT INTO sync_gaps (dataset, range_start, range_end, reason, recorded_at, detail) VALUES (?, ?, ?, ?, ?, ?)',
+        values: ['reports.overview', '0', '1', 'fetch_failed', '2026-01-01T00:00:00.000Z', '注入的缺口'],
+      })
+      if (mode === 'only_temp') {
+        await c.query('RENAME TABLE sync_gaps TO sync_gaps_v10')
+      } else {
+        await c.query('CREATE TABLE sync_gaps_v10 AS SELECT * FROM sync_gaps')
+      }
+      await c.query('DELETE FROM schema_version WHERE version = 10')
+      await c.end()
+
+      // 重跑 init：必须自己认出处在哪一步并恢复。
+      expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url])),
+        `中断形态 ${mode} 必须能非破坏性恢复`).toMatchObject({ ok: true })
+      const s: Store = await createMysqlStore({
+        backend: 'mysql', path: url, readOnlyRetryMs: 30000, batchSize: 1000,
+      }, 'rw')
+      try {
+        expect(await s.count('sync_gaps'), `中断形态 ${mode}：缺口行必须一条不少`).toBe(1)
+        const names = await s.tables()
+        expect(names.includes('sync_gaps_v10'), `中断形态 ${mode}：临时表不得残留`).toBe(false)
+        expect(names.includes('sync_gaps'), `中断形态 ${mode}：正式表必须在`).toBe(true)
+      } finally { await s.close() }
+    }
+  })
+
   it('读沙箱：真查询 + 拒绝集（多语句/DDL/EXPLAIN ANALYZE/OUTFILE）', async () => {
     const url = await fresh()
     expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })
