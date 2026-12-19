@@ -1136,7 +1136,8 @@ export async function kbDelete(argv: string[], usageText: string): Promise<numbe
   const snapshots = entries.map((en) => en.data)
   const profileLabel = rc.profileLabel
   // 凭证身份在指纹内（Codex recheck14 P1）：只从同一次解析产出的 creds 取 appKey 摘要，
-  // 确认与 --yes 重跑之间换凭证/档位/来源 → 重算 hash 不符 → 退出 4，而不是删到另一租户。
+  // 确认与 --yes 重跑之间，**appKey（凭证身份）或档位标签任一变了** → 重算 hash 不符 → 退出 4，
+  // 而不是删到另一租户；同一 appKey + 同一标签（同一租户）时两者都没变 → 确认继续有效。
   const snapshotHash = computeSnapshotHash(robotId, profileLabel, credentialIdentityOf(creds.appKey), entries)
   const body: Record<string, unknown> = { robotId, knowledgeIds: ids }
   // 防御性对称（2026-12-17 审计 D5）：本命令的 body 只有数字，当前无可注入的字符串 ——

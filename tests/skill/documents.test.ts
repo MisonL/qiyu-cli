@@ -195,7 +195,7 @@ describe('skill 文档', () => {
       },
       {
         since: 15,
-        name: 'kb delete 指纹绑定凭证身份：SKILL.md ③ 改为「换凭证/档位/来源 → hash 不符退出 4」（机制拦截）',
+        name: 'kb delete 指纹绑定凭证身份：SKILL.md ③ 改为「appKey 或档位标签任一变化 → hash 不符退出 4」（机制拦截；来源切换本身不构成失配）',
         file: 'SKILL.md',
         pattern: /指纹绑定 robotId、档位标签与\*\*凭证身份\*\*（本次实际发送所用 appKey 的 sha256 摘要/,
       },

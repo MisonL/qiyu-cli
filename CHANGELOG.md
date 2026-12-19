@@ -101,7 +101,7 @@
   复评收口（recheck15：CodeRabbit minor + Codex P2 两路一致）：正文原先把「在环境凭证与文件
   凭证之间切换来源」写成**必然**失配，实际绑定的是 appKey 与档位标签 —— 两边同一 appKey +
   同一标签（同一租户）时旧确认继续有效。文案统一限定为「appKey 或档位标签任一变了才失配」，
-  并加同 appKey 的 env↔file 回归用例（旧 hash 仍放行、写请求照常发出）。
+  并加同 appKey 的 env↔file 回归用例（旧 hash 仍放行、写请求照常发出）。复评再收口（recheck16 P3）：实现注释与结构标记名称同步限定，不再留「换来源即失配」的旧表述。
 - **含密码连接串的占位符替换契约同时覆盖 MySQL**（2026-12-19 第五轮复评 Codex recheck12 P2）：
   `DB_ARG_REPLACE_NOTE` 原文写「真实的 PostgreSQL 连接串」，但 `redactConnString` /
   `storeLocationOf` 对 `mysql://` 同样产出 `<连接串>` 占位符 —— MySQL 用户按契约替换会得到
