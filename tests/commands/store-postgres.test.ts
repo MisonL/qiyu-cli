@@ -13,6 +13,8 @@ import { join } from 'node:path'
 import { storeCommand } from '../../src/commands/store.js'
 import { statsCommand } from '../../src/commands/stats.js'
 import { dbCommand } from '../../src/commands/db.js'
+import { createPostgresStore } from '../../src/store/postgres.js'
+import { queryObjectKinds } from '../../src/store/catalog.js'
 
 vi.setConfig({ testTimeout: 60_000 })
 
@@ -133,5 +135,44 @@ describePg('store init/status（postgres）：文件面与凭据卫生', () => {
     expect(out).toContain('***')
     expect(out).not.toContain(pw)
     expect(out).not.toContain(encodeURIComponent(pw))
+  })
+})
+
+describePg('db tables（postgres）：同名外部表（foreign table）进类型诊断，不当缺表', () => {
+  // PG 的 information_schema.tables 里外部表的 table_type 是 'FOREIGN'。目录清单此前按
+  // ('BASE TABLE','VIEW') 过滤 → 探针看不见它 → 命令层把它诊断成「声明有而库中无」
+  // （缺表提示还引导重建库），与迁移侧已能点名 FOREIGN 的行为分裂（Codex recheck26 P2）。
+  captureIt('外部表：目录清单保留原样类型；命令层点名「类型 FOREIGN」且不报缺表', async () => {
+    const url = await newDb()
+    expect(await storeCommand(['init', '--backend', 'postgres', '--db', url])).toBe(0)
+    await adminQuery(url, 'CREATE EXTENSION IF NOT EXISTS postgres_fdw')
+    await adminQuery(url, 'CREATE SERVER qiyu_fdw FOREIGN DATA WRAPPER postgres_fdw')
+    await adminQuery(url, 'DROP TABLE "tags"')
+    await adminQuery(url, 'CREATE FOREIGN TABLE "tags" (id text) SERVER qiyu_fdw')
+
+    // ① 目录清单本身：外部表不得从清单里消失，且类型原样保留。
+    const store = await createPostgresStore(
+      { backend: 'postgres', path: url, readOnlyRetryMs: 5000, batchSize: 1000 }, 'ro')
+    try {
+      const kinds = await queryObjectKinds(store, 'postgres')
+      const row = kinds.find((r) => String(r['table_name']) === 'tags')
+      expect(row, '外部表不得从目录清单里消失').toBeDefined()
+      expect(String(row!['table_type']), '外部表的类型必须原样保留（FOREIGN）').toBe('FOREIGN')
+    } finally {
+      await store.close()
+    }
+
+    // ② 命令层诊断：点名实际类型，且不得说成「声明有而库中无」。
+    out = ''
+    const code = await dbCommand(['tables', '--backend', 'postgres', '--db', url])
+    expect(code, `外部表不得被执行；输出：${out.slice(0, 300)}`).toBe(0)
+    const parsed = JSON.parse(out) as {
+      data: { tables: Array<{ name: string }> }
+      meta: { warnings: string[] }
+    }
+    expect(parsed.data.tables.map((t) => t.name), '外部表不是基表，不得进 tables').not.toContain('tags')
+    const text = parsed.meta.warnings.join('\n')
+    expect(text, '必须点名实际类型（FOREIGN）').toContain('类型 FOREIGN')
+    expect(text, '不得报成「声明有而库中无」').not.toContain('声明有而库中无')
   })
 })

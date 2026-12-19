@@ -23,6 +23,30 @@ export function isBaseTable(o: ObjectKind): boolean {
 }
 
 /**
+ * 库内**非基表**对象清单（按名字排序）—— 命令层「同名对象不是基表」诊断的**唯一来源**，
+ * 带着元数据原样类型（`VIEW` / `FOREIGN` / `VIRTUAL` …）。
+ *
+ * ⚠️ 为什么要带类型（Codex recheck26 P2）：PG 的对象清单里除 view 还有 `FOREIGN`（外部表），
+ * 命令层此前只报「view 等」并建议「被同名 view 取代 → 重建」，对一条外部表这是**错误的
+ * 成因与改法**；迁移侧已能点名 `FOREIGN`（`tablePresenceOf`），两条路径的措辞从此同一来源。
+ */
+export function nonBaseObjects(rows: ReadonlyArray<Record<string, unknown>>): ObjectKind[] {
+  return objectKinds(rows)
+    .filter((o) => !isBaseTable(o))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+}
+
+/**
+ * 声明名对应的**非基表**对象（带原样类型）—— 没有这样的对象则 `undefined`。
+ * 调用方据此区分「同名对象不是基表」（有类型可点名）与「缺表」（没有）。
+ */
+export function nonBaseObjectOf(
+  rows: ReadonlyArray<Record<string, unknown>>, declared: string,
+): ObjectKind | undefined {
+  return nonBaseObjects(rows).find((o) => sameObjectName(o.name, declared))
+}
+
+/**
  * 是否为同一个对象名（DuckDB 标识符大小写不敏感）。
  *
  * ⚠️ 实测（Codex PR#76）：`CREATE VIEW "TICKETS"` 之后 `SELECT COUNT(*) FROM "tickets"`

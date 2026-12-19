@@ -13,7 +13,7 @@ import { classifyOpenFailure, openFailureHint } from '../store/retry.js'
 import { DB_PATH_HELP, parseStoreFlags } from './store-flags.js'
 import {
   statGuard, schemaVersionMissing, nonRegularFileHint, undeclaredTables,
-  storeTablesWarnings, nonBaseTables, nonBaseTablesWarning, sameObjectName,
+  storeTablesWarnings, nonBaseObjects, nonBaseTablesWarning, sameObjectName,
 } from './store-precheck.js'
 import { TABLES, tableByName } from '../store/schema.js'
 import { storeFieldNotes } from './store-notes.js'
@@ -295,9 +295,11 @@ export async function storeCommand(argv: string[]): Promise<number> {
       // `store.tables()` 来自 `information_schema`、把 view 也算作表，init 曾把一条 view
       // 列进自己的 tables 清单（实测），而 `store status` / `db tables` 已是「只数基表 +
       // 非基表进 warnings」。三处清单同口径，README 的「两边数量应当一致」才成立。
-      // 同样按声明名归位（DuckDB 标识符大小写不敏感：`"TAGS"` view 就是 `tags` 这个名字）。
-      const nonBase = nonBaseTables(await queryObjectKinds(store, config.backend))
-        .map((n) => tableByName(n)?.name ?? n)
+      // 同样按声明名归位（DuckDB 标识符大小写不敏感：`"TAGS"` view 就是 `tags` 这个名字），
+      // 归位后仍按同一个规则比对（`sameObjectName`）—— 两侧都走同一条判据，不一个用
+      // 归位后的精确串、一个用折叠比较（口径分叉迟早漂移）。
+      const nonBase = nonBaseObjects(await queryObjectKinds(store, config.backend))
+        .map((o) => ({ ...o, name: tableByName(o.name)?.name ?? o.name }))
       const svOut = schemaVersionNumber(sv.rows[0]?.v)
       const warnings = [
         ...(storeTablesWarnings(all, config.path, profileFlag, backendFlag) ?? []),
@@ -307,7 +309,8 @@ export async function storeCommand(argv: string[]): Promise<number> {
       return ok({ path: redactConnString(config.path), backend: config.backend, config_path: configPath,
         config_exists: configExists,
         schema_version: svOut.value,
-        tables: all.filter((n) => declaredNames.some((d) => sameObjectName(d, n)) && !nonBase.includes(n)) },
+        tables: all.filter((n) => declaredNames.some((d) => sameObjectName(d, n))
+          && !nonBase.some((o) => sameObjectName(n, o.name))) },
       warnings.length === 0
         ? { field_notes: storeFieldNotes() }
         : { field_notes: storeFieldNotes(), warnings })
@@ -352,9 +355,9 @@ export async function storeCommand(argv: string[]): Promise<number> {
     // 进 warnings、不进 tables。
     // ⚠️ 比对大小写不敏感（Codex PR#76 实测）：一条 `"TICKETS"` view 会被 `"tickets"` 解析
     // 到并被执行，而元数据里的名字保留原样 —— `Set.has()` 精确比会漏掉它。
-    const nonBase = nonBaseTables(await queryObjectKinds(store, config.backend))
+    const nonBase = nonBaseObjects(await queryObjectKinds(store, config.backend))
     for (const n of names) {
-      if (undeclared.has(n) || nonBase.some((x) => sameObjectName(n, x))) continue
+      if (undeclared.has(n) || nonBase.some((x) => sameObjectName(n, x.name))) continue
       // ⚠️ 基表的 COUNT 失败**不**降级成警告（Codex PR#74 第三轮 P1）：view 已在上面按类型
       // 排除，所以走到这里的都是基表，数不出来就是真错（磁盘 I/O、库损坏、并发删表）——
       // 按 spec §8.2「DuckDB 执行期错误 → internal / 退出码 1」如实失败。
@@ -364,7 +367,7 @@ export async function storeCommand(argv: string[]): Promise<number> {
     // ⚠️ `schema_version` 自己是 view 时**不许求值**（CodeRabbit PR#74）：列检查（version 列存在）
     // 会放行，这条 MAX(version) 仍会把 view 本体执行一遍 —— 一个 `CAST('x' AS INTEGER)` 就能
     // 让整条 status 退出 1，把「库有漂移只警告」的承诺打穿。按缺失读，交给 warnings 点名。
-    const sv = nonBase.some((x) => sameObjectName('schema_version', x))
+    const sv = nonBase.some((x) => sameObjectName('schema_version', x.name))
       ? { rows: [{ v: 0 }] }
       : await store.query('SELECT COALESCE(MAX(version),0) AS v FROM schema_version')
     // ⚠️ 两半漂移都进 warnings，**唯一渲染点**在 `storeTablesWarnings`（2026-11-02 实测修）：

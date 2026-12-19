@@ -68,7 +68,15 @@
   `db tables` 会把它诊断成「声明有而库中无」（其缺表提示还引导重建库），与迁移侧
   已能点名 `FOREIGN` 的行为分裂。现在 PG 的对象清单**只有一份**
   （`store/catalog.ts` 的 `PG_OBJECT_KINDS_SQL`，不再按类型过滤），由同一个判据
-  `isBaseTable` 识别基表，外部表进类型诊断而不是消失。
+  `isBaseTable` 识别基表，外部表进类型诊断而不是消失。**类型诊断还必须点名实际类型**：
+  命令层此前只说「view 等」并建议「被同名 view 取代 → 换新路径重建」，对一条外部表
+  这是**错误的成因与改法**（迁移侧已能点名 `FOREIGN`）—— 现在「同名对象不是基表」
+  的诊断一律带原样类型（`类型 VIEW` / `类型 FOREIGN` / `类型 VIRTUAL`），判据与清单
+  都在 `store/object-kinds.ts` 一处（`nonBaseObjects` / `nonBaseObjectOf`）。
+  回归：真 PG 一条（`queryObjectKinds` 保留 FOREIGN 行；`db tables` 点名「类型
+  FOREIGN」且不报「声明有而库中无」）+ DuckDB 一条（warning 点名「类型 VIEW」）。
+  故障注入两条各自翻红：清单加回类型过滤 → PG 那条红；类型标签退回「view 等」→
+  PG 那条与 DuckDB 两条都红。
 - **同步命令的库配置与凭证可能来自两份不同的配置修订**
   （2026-12-20 全项目复评 CodeRabbit recheck26 major）：`sync run` / `sync verify`
   此前分别读配置（一次给库定位、一次给凭证），两次读之间配置被改档就会**用 A 档的库

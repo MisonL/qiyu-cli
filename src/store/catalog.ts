@@ -33,7 +33,7 @@ export const MYSQL_SV_COLUMNS_SQL =
  * 把外部表**整个丢掉** —— 判据层（`object-kinds.ts` 的 `isBaseTable`）再也看不到它，
  * 于是「同名对象是外部表」被报成「声明有而库中无」，提示还引导重建库（漏掉真正可诊断的
  * 对象类型）。保留原始类型、由判据分层：只有 'BASE TABLE' 算基表，其余（view / 外部表）
- * 一律进 `nonBaseTables` 的「同名对象但不是基表」诊断。
+ * 一律进 `nonBaseObjects` 的「同名对象但不是基表」诊断。
  */
 export const PG_OBJECT_KINDS_SQL =
   "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = current_schema()"

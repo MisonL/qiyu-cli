@@ -34,7 +34,7 @@ import type { SandboxSession } from '../query/sandbox.js'
 import { MAX_ROW_LIMIT, readCandidates } from '../query/sandbox.js'
 import { openGuardedSession } from './db.js'
 import { DB_PATH_HELP } from './store-flags.js'
-import { catalogObjectKinds, nonBaseTables, sameObjectName } from './store-precheck.js'
+import { catalogObjectKinds, sameObjectName } from './store-precheck.js'
 import {
   ok, fail, usageFail, sanitizeControlChars, describeArgs, setPretty,
   storeLocationOf, metadataTimeoutHint,

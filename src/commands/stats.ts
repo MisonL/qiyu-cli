@@ -22,7 +22,7 @@ import {
   storeInitCommand,
   storeLocationFromFlags, storeLocationOf,
 } from '../output.js'
-import { catalogObjectKinds, nonBaseTables, sameObjectName } from './store-precheck.js'
+import { catalogObjectKinds, nonBaseObjectOf, nonBaseTypeLabel, sameObjectName } from './store-precheck.js'
 import type { BackendName } from '../store/types.js'
 import type { StoreLocation } from '../output.js'
 import { displayStorePath } from '../core/db-uri.js'
@@ -474,12 +474,12 @@ async function statsFields(argv: string[]): Promise<number> {
     // 里的对象说成漂移（实测）。
     const kinds = await catalogObjectKinds(session)
     const exists = kinds.some((r) => sameObjectName(String(r.table_name), table))
-    const nonBase = nonBaseTables(kinds).some((n) => sameObjectName(table, n))
-    if (nonBase) {
+    const nonBase = nonBaseObjectOf(kinds, table)
+    if (nonBase !== undefined) {
       return fail({
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
-        message: `数据库中同名对象不是基表：${table}（view 等，本命令未执行它）`,
-        hint: '本地同名对象不是基表（view 等），本命令未执行它。若本 CLI 的表已被同名 view 取代：'
+        message: `数据库中同名对象不是基表：${table}（${nonBaseTypeLabel(nonBase)}，本命令未执行它）`,
+        hint: `本地同名对象不是基表（${nonBaseTypeLabel(nonBase)}），本命令未执行它。若本 CLI 的表已被同名对象取代：`
           + '先备份旧库文件，再把 --db 换成新的数据库文件路径跑 '
           + storeInitCommand('<新路径>', opened.profileFlag, opened.backendFlag) + ' 建库、'
           + syncRunCommand('<新路径>', opened.profileFlag, opened.backendFlag) + ' 重新拉取（把 <新路径> 整段替换成新路径，'

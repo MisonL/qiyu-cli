@@ -16,7 +16,7 @@ import { displayStorePath } from '../core/db-uri.js'
 import { missingTableCauses } from '../query/errors.js'
 import type { SandboxSession } from '../query/sandbox.js'
 import { MAX_ROW_LIMIT, readCandidates } from '../query/sandbox.js'
-import { catalogObjectKinds, nonBaseTables, sameObjectName } from './store-precheck.js'
+import { catalogObjectKinds, nonBaseObjectOf, nonBaseTypeLabel, sameObjectName } from './store-precheck.js'
 
 export interface StaffRow {
   id: string
@@ -81,12 +81,12 @@ export async function requireBaseTables(
 ): Promise<number | undefined> {
   const kinds = await catalogObjectKinds(session)
   for (const table of needed) {
-    const nonBase = nonBaseTables(kinds).some((n) => sameObjectName(table, n))
-    if (nonBase) {
+    const nonBase = nonBaseObjectOf(kinds, table)
+    if (nonBase !== undefined) {
       return fail({
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
-        message: `数据库中同名对象不是基表：${table}（view 等，本命令未执行它）`,
-        hint: '本地同名对象不是基表（view 等），本命令未执行它。若本 CLI 的表已被同名 view 取代：'
+        message: `数据库中同名对象不是基表：${table}（${nonBaseTypeLabel(nonBase)}，本命令未执行它）`,
+        hint: `本地同名对象不是基表（${nonBaseTypeLabel(nonBase)}），本命令未执行它。若本 CLI 的表已被同名对象取代：`
           + '先备份旧库文件，再用 --db 指向新的数据库文件路径重建并重新同步（见 qiyu store init / sync run 帮助）',
       })
     }

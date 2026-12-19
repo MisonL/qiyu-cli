@@ -25,7 +25,7 @@ import type { SandboxSession } from '../query/sandbox.js'
 import { buildDirtyCountQuery, buildRangeQuery } from '../query/table-query.js'
 import {
   statGuard, schemaVersionMissing, storeTablesWarnings,
-  nonBaseTables, nonBaseTablesWarning, sameObjectName,
+  nonBaseObjectOf, nonBaseObjects, nonBaseTypeLabel, nonBaseTablesWarning, sameObjectName,
   catalogColumnFailures, catalogObjectKinds, catalogObjectNames, catalogColumns, catalogSchemaVersionColumns,
 } from './store-precheck.js'
 import { suggestNames, thrownToQueryExit, missingTableCauses } from '../query/errors.js'
@@ -280,17 +280,17 @@ export async function tableUsableProblem(
   const loc = storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag)
   const kinds = await catalogObjectKinds(session)
   const exists = kinds.some((r) => sameObjectName(String(r.table_name), tableDef.name))
-  const nonBase = nonBaseTables(kinds).some((n) => sameObjectName(tableDef.name, n))
-  if (exists && !nonBase) return null
+  const nonBase = nonBaseObjectOf(kinds, tableDef.name)
+  if (exists && nonBase === undefined) return null
   return fail({
     code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
-    message: nonBase
-      ? `数据库中同名对象不是基表：${tableDef.name}（view 等，本命令未执行它）`
+    message: nonBase !== undefined
+      ? `数据库中同名对象不是基表：${tableDef.name}（${nonBaseTypeLabel(nonBase)}，本命令未执行它）`
       : `数据库中缺表：${tableDef.name}（本表在 CLI 的表定义中存在，库里没有）`,
-    hint: nonBase
+    hint: nonBase !== undefined
       // 同名 view：`store init` 不会重建它（迁移已跳过），但**换新路径重建库 + sync run**
         // 能；这段渲染与 `sync verify` 的 not_base_table detail 同口径（占位符带替换契约）。
-      ? '本地同名对象不是基表（view 等），本命令未执行它。若本 CLI 的表已被同名 view 取代：'
+      ? `本地同名对象不是基表（${nonBaseTypeLabel(nonBase)}），本命令未执行它。若本 CLI 的表已被同名对象取代：`
         + '先备份旧库文件，再把 --db 换成新的数据库文件路径跑 '
         + storeInitCommand('<新路径>', opened.profileFlag, opened.backendFlag) + ' 建库、'
         + syncRunCommand('<新路径>', opened.profileFlag, opened.backendFlag) + ' 重新拉取（把 <新路径> 整段替换成新路径，'
@@ -330,12 +330,12 @@ async function dbTables(argv: string[]): Promise<number> {
     // 只数基表，非基表进 warnings（`nonBaseTablesWarning` 是唯一渲染点）。
     const actual = await catalogObjectKinds(session)
     const actualNames = actual.map((r) => String(r.table_name))
-    const nonBase = nonBaseTables(actual)
+    const nonBase = nonBaseObjects(actual)
     // 声明名 → 库内实际名（DuckDB 标识符大小写不敏感，Codex PR#76：`"SCHEMA_VERSION"` 就是
     // `schema_version` 本身）。下面 COUNT 用声明的名字（解析器照样能解析到），只在映射处用。
     const actualNameOf = (declared: string): string | undefined =>
       actualNames.find((n) => sameObjectName(n, declared))
-    const actualSet = new Set(actualNames.filter((n) => !nonBase.some((x) => sameObjectName(n, x))))
+    const actualSet = new Set(actualNames.filter((n) => !nonBase.some((x) => sameObjectName(n, x.name))))
     // ⚠️ 两半漂移的 warning 走 `storeTablesWarnings`（**唯一渲染点**，2026-11-02 收敛）：
     // 此前本命令自己拼「声明有而库中无」+ `missingTableCauses`，而 `store status`/`init`
     // 只拼「库中有而声明无」—— 同一库两种漂移，两条命令各报一半，缺表那半在 store 上
@@ -495,9 +495,9 @@ async function dbDescribe(argv: string[]): Promise<number> {
     // 报文还把 view 定义里的底表名说成「表不存在」。
     const kinds = await catalogObjectKinds(session)
     const present = kinds.some((r) => sameObjectName(String(r.table_name), table.name))
-    const isNonBase = nonBaseTables(kinds).some((n) => sameObjectName(table.name, n))
-    if (isNonBase) {
-      warnings.push(`表 ${table.name} 在库中不是基表（view 等），本命令未执行它：以下为声明元数据`
+    const nonBase = nonBaseObjectOf(kinds, table.name)
+    if (nonBase !== undefined) {
+      warnings.push(`表 ${table.name} 在库中不是基表（${nonBaseTypeLabel(nonBase)}），本命令未执行它：以下为声明元数据`
         + '（row_count/time_range 无法得知，置 null）。用 `'
         + dbTablesCommand(storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag))
         + '` 确认该名字实际是什么对象')
@@ -514,7 +514,7 @@ async function dbDescribe(argv: string[]): Promise<number> {
       // 报 store_not_initialized）。与 db tables/query/stats 共用 missingTableCauses()。
       warnings.push(`表 ${table.name} 在库中不存在（声明有而库中无）；以下为声明元数据`
         + '（row_count/time_range 无法得知，置 null）。' + missingTableCauses(opened.dbPath, opened.profileFlag, opened.backendFlag))
-    } else if (isNonBase) {
+    } else if (nonBase !== undefined) {
       // 上面已点名、row_count/time_range 保持 null —— 只出声明元数据
     } else {
       const r = await session.run(`SELECT COUNT(*) AS n FROM "${table.name}"`)

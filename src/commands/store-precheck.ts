@@ -25,7 +25,8 @@ import type { ErrorInput } from '../output.js'
 import { TABLES } from '../store/schema.js'
 import { mapSqliteKindRows, readColumnsSql, readObjectsSql, readSvColumnsSql, readTableNamesSql } from '../store/catalog.js'
 import type { BackendName } from '../store/types.js'
-import { objectKinds, isBaseTable, sameObjectName } from '../store/object-kinds.js'
+import { sameObjectName, nonBaseObjects, nonBaseObjectOf } from '../store/object-kinds.js'
+import type { ObjectKind } from '../store/object-kinds.js'
 import { missingTableCauses } from '../query/errors.js'
 import { MAX_ROW_LIMIT } from '../query/sandbox.js'
 import { isObjectDefinitionFailure } from '../query/sandbox-sqlite.js'
@@ -210,7 +211,7 @@ export function undeclaredTablesWarning(undeclared: readonly string[]): string[]
  * ⚠️ 必须查出**元数据里的原样名字**（不是 `lower(table_name)`，Codex PR#76）：DuckDB 的
  * 标识符大小写不敏感 —— 引号建的 `"TICKETS"` view 会被 `"tickets"` 解析到（实测
  * `SELECT COUNT(*) FROM "tickets"` 执行的是那个 view），而本 CLI 的表名全是小写。
- * 判据见 `nonBaseTables()`：按「声明 vs 实际」比对，声明名一律小写，所以元数据必须保留原样。
+ * 判据见 `nonBaseObjects()`：按「声明 vs 实际」比对，声明名一律小写，所以元数据必须保留原样。
  */
 
 /**
@@ -313,9 +314,10 @@ export async function catalogSchemaVersionColumns(session: CatalogSession): Prom
 }
 
 /**
- * 从 `catalogObjectKinds()` 的结果里挑出**不是基表**的对象（view / 外部表等）。
+ * 库内**不是基表**的对象（view / 外部表等）—— 判据在 `store/object-kinds.ts`
+ * （`nonBaseObjects` / `nonBaseObjectOf`），此处只做再导出。
  *
- * ⚠️ 为什么（2026-11-14，历史审查 PR#4 复核实测）：`store status` 对全库逐表 COUNT，
+ * ⚠️ 为什么必须按类型过滤（2026-11-14，历史审查 PR#4 复核实测）：`store status` 对全库逐表 COUNT，
  * 而 `information_schema.tables` **把 view 也算作表** —— 一条与声明表同名的 view 会作为
  * `COUNT(*)` 的**本体**以用户权限执行（实测：含 `read_csv_auto(…/probe.csv)` 的 `tags`
  * view 让 status 抛 IO Error、整条命令退出 1，而「库有漂移只警告、不失败」是对外承诺）。
@@ -325,18 +327,32 @@ export async function catalogSchemaVersionColumns(session: CatalogSession): Prom
  * 会在 `COUNT(*) FROM "tickets"` 时被执行，而元数据里的名字是 `TICKETS`、本 CLI 的声明名
  * 全是小写。调用方用**声明名**去比对时（`store status` / `db tables` / `store init` /
  * `sync verify` / `detectForeignStore`），必须用 `sameObjectName()`，不能 `Set.has()` 精确比。
+ *
+ * ⚠️ 类型必须点名（Codex recheck26 P2）：PG 的清单里除 view 还有 `FOREIGN`（外部表），
+ * 只报「view 等」会把外部表引向错误的成因与改法（迁移侧已能点名 `FOREIGN`）。
  */
-export function nonBaseTables(rows: ReadonlyArray<Record<string, unknown>>): string[] {
-  return objectKinds(rows).filter((o) => !isBaseTable(o)).map((o) => o.name).sort()
-}
 
 /** 名字比对的大小写规则唯一实现点在 `store/object-kinds.ts`，此处经上面的 import 再导出。 */
 export { sameObjectName }
 
+/** 非基表对象的清单与单名查询 —— 判据在 `store/object-kinds.ts`，此处只做再导出。 */
+export { nonBaseObjects, nonBaseObjectOf }
+export type { ObjectKind }
+
+/**
+ * 非基表对象的类型标签（渲染用）：元数据原样类型（`VIEW` / `FOREIGN` / `VIRTUAL` …）。
+ * 类型缺失时明说「类型未知」—— 不猜成 view（Codex recheck26 P2：只报「view 等」会把
+ * 外部表引向错误的成因与改法）。
+ */
+export function nonBaseTypeLabel(o: ObjectKind): string {
+  return o.type === '' ? '类型未知' : `类型 ${o.type}`
+}
+
 /** 「同名对象不是基表」的警告（空数组 → `undefined`，与 `undeclaredTablesWarning` 同约定）。 */
-export function nonBaseTablesWarning(nonBase: readonly string[]): string[] | undefined {
+export function nonBaseTablesWarning(nonBase: ReadonlyArray<ObjectKind>): string[] | undefined {
   if (nonBase.length === 0) return undefined
-  return [`库中有同名对象但不是基表（view 等）：${nonBase.join('、')}。这些对象不被计数、`
+  const list = [...new Set(nonBase.map((o) => `${o.name}（${nonBaseTypeLabel(o)}）`))].join('、')
+  return [`库中有同名对象但不是基表：${list}。这些对象不被计数、`
     + '不出现在 tables 中']
 }
 

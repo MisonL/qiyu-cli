@@ -282,7 +282,8 @@ export function verifyFieldNotes(): Record<string, string> {
     'tasks[].task': '任务 id（与 `sync tasks` 的 id 同源）',
     'tasks[].local_rows': '本地表的行数（COUNT(*)。与 run/status 都不同 —— 那两个命令不报本地行数）。'
       + '⚠️ 它是当前行数：与上游不符只说明数量对不上，不说明哪几行错了（row-level 差异不做）。'
-      + '本地同名对象不是基表（view 等）时为 null —— 不执行它、不报数（drift 有 not_base_table）',
+      + '本地同名对象不是基表（view、外部表等）时为 null —— 不执行它、不报数（drift 有 not_base_table，'
+      + 'detail 里点名实际类型）',
     'tasks[].state_windows_consistent': 'true = sync_state 记录为「水位已推进且 range_status=complete」。'
       + '⚠️ 这不代表数据完整；drift 为空 / 退出码 0 同样不能当完整性证据 —— '
       + '对 windowed 任务本命令只核对同步状态记录（实测中窗失败的库同样给 drift: [] 且'

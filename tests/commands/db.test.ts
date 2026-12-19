@@ -289,6 +289,10 @@ describe('db tables', () => {
     const text = (meta().warnings as string[]).join('\n')
     expect(text, '必须点名这个对象是 view、未被计数').toMatch(/不是基表/)
     expect(text).toContain('tags')
+    // ⚠️ 必须点名**类型**（Codex recheck26 P2）：只说「view 等」对 PG 的外部表
+    // （FOREIGN）是错误成因 —— 报的是 view、给的是「被同名 view 取代」的改法。
+    expect(text, '必须点名实际类型（VIEW），不能笼统说「view 等」').toContain('类型 VIEW')
+    expect(text, '不得笼统说「view 等」').not.toContain('view 等')
   })
 
   itBound('同名 view 只差大小写（"TAGS"）也必须被认出、不得被执行（Codex PR#76）', async () => {

@@ -29,7 +29,7 @@ import { redactConnString } from '../core/db-uri.js'
 import { homedir } from 'node:os'
 import { mkdirSync, writeFileSync, rmSync, chmodSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { statGuard, schemaVersionMissing, nonBaseTables, sameObjectName } from './store-precheck.js'
+import { statGuard, schemaVersionMissing, nonBaseObjects, nonBaseTypeLabel, sameObjectName } from './store-precheck.js'
 import { queryObjectKinds, querySchemaVersionColumns } from '../store/catalog.js'
 import { SYNC_TASKS, taskById, UNSUPPORTED_DATASETS } from '../sync/registry.js'
 import { listGaps, listWatermarks, readWatermark } from '../sync/state.js'
@@ -684,8 +684,9 @@ async function syncVerify(argv: string[]): Promise<number> {
     // verify 同口径：数不出来就不报数，按 drift 点名（无法核对 ≠ 一致，沿 fetch_failed 的语义）。
     // ⚠️ 按大小写不敏感比对（Codex PR#76 实测）：一条 `"TICKETS"` view 会被 `"tickets"`
     // 解析到并被执行，所以这里不能 `Set.has()` 精确比名字。
-    const nonBases = nonBaseTables(await queryObjectKinds(store, resolved.config.backend))
-    const isNonBaseTask = (t: SyncTask): boolean => nonBases.some((n) => sameObjectName(t.table, n))
+    const nonBases = nonBaseObjects(await queryObjectKinds(store, resolved.config.backend))
+    const nonBaseOf = (t: SyncTask) => nonBases.find((o) => sameObjectName(t.table, o.name))
+    const isNonBaseTask = (t: SyncTask): boolean => nonBaseOf(t) !== undefined
     // 凭证缺失只在**确实要发上游请求**时才致命：所有选中的快照任务本地都不是基表时，
     // 本命令根本用不上凭证 —— 如实报 drift（not_base_table）比报 auth_missing 更有用。
     if (credError !== null && !tasks.filter((t) => t.kind === 'snapshot').every(isNonBaseTask)) {
@@ -694,18 +695,19 @@ async function syncVerify(argv: string[]): Promise<number> {
     const loc = storeLocationOf(resolved.path, resolved.profileFlag, resolved.backendFlag)
     const tasksOut: Array<Record<string, unknown>> = []
     for (const t of tasks) {
-      const isNonBase = isNonBaseTask(t)
+      const nonBase = nonBaseOf(t)
+      const isNonBase = nonBase !== undefined
       const localRows = isNonBase ? null : await store.count(t.table)
       const st = states.get(t.id)
       const stateConsistent = st !== undefined && st.rangeStatus === 'complete' && st.watermark !== null
       const drift: DriftEntry[] = []
-      if (isNonBase) {
+      if (nonBase !== undefined) {
         drift.push({
           kind: 'not_base_table',
-          detail: withDbArgContract(`本地 ${t.table} 不是基表（view 等），未做行数核对 —— 执行它的主体会读到`
+          detail: withDbArgContract(`本地 ${t.table} 不是基表（${nonBaseTypeLabel(nonBase)}），未做行数核对 —— 执行它的主体会读到`
             + '错误数据或直接失败，所以「无法核对」不等于一致。用 `' + dbTablesCommand(loc)
             + '` 确认该名字实际是什么对象（非基表会在 meta.warnings 点名）；若本 CLI 的表已被'
-            + '同名 view 取代：先备份旧库文件，再把 --db 换成新的数据库文件路径跑 '
+            + '同名对象取代：先备份旧库文件，再把 --db 换成新的数据库文件路径跑 '
             + storeInitCommand('<新路径>', resolved.profileFlag, resolved.backendFlag) + ' 建库、'
             + syncRunCommand('<新路径>', resolved.profileFlag, resolved.backendFlag) + ' 重新拉取'
             + '（把 <新路径> 整段替换成新路径，不要指回出问题的文件）'),

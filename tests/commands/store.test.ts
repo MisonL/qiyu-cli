@@ -181,7 +181,11 @@ describe('store init', () => {
 
     out = ''
     expect(await storeCommand(['init', '--db', dbPath()])).toBe(0)
-    expect(data().tables as string[]).not.toContain('tags')
+    // ⚠️ 断言用**归位后的声明名**（`tags`）：`store.tables()` 已把库里的原样名归位成声明名
+    // （`"TAGS"` → `tags`），init 清单里根本没有 `TAGS` 这一项，拿它断言恒真、形同虚设。
+    expect(data().tables as string[], '同名 view（大小写变体）不得进 init 的 tables').not.toContain('tags')
+    expect((JSON.parse(out).meta.warnings as string[]).join('\n'),
+      '它必须被点名为「不是基表」并点名类型').toContain('类型 VIEW')
   })
 
   it('重复 init 幂等（验收 41 + 18：schema_version 不变）', async () => {
