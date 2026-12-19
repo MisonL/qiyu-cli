@@ -861,7 +861,10 @@ async function sessionQueue(argv: string[]): Promise<number> {
     const disclosure = queueAttributionUnconfirmable(ctx) ? ATTRIBUTION_WARNING : undefined
     const body: Record<string, unknown> = { groupId: ref.id }
     const endpoint = byId(QUEUE_ENDPOINT.endpoint)
-    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile })
+    // ⚠️ `ctx.credOpts` 把库侧**读到的那份**配置交给凭证侧 —— 库路径与凭证必须
+    // 出自同一份修订，否则两次读之间配置被改写会得到「A 的库 + B 的凭证」
+    // （CodeRabbit recheck26 major 的同族缺陷）。
+    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), ctx.credOpts())
     if (!credOutcome.ok) return fail(credOutcome.error)
     const r = await call(endpoint, body, { credentials: credOutcome.creds })
     // 多义空形（v4 §4.3 queue 行）：仅「数组 + notFound:false」为无人在线；

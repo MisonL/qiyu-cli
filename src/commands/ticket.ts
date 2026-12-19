@@ -606,9 +606,11 @@ async function runTicket(s: SubSpec, argv: string[]): Promise<number> {
     // `--profile` 必须传给凭证解析（与 store 侧同一选档，读族/`sync-run.ts` 同款先例）：
     // 只按 QIYU_PROFILE 选档会让 `--profile beta` 的凭证静默失效 —— 本地库按 beta 选、
     // 凭证按默认档取，两个来源指向不同租户。
-    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), {
-      profile: parsed.values.get('--profile'),
-    })
+    // ⚠️ `ctx.credOpts` 把库侧**读到的那份**配置交给凭证侧（`resolved.loaded`）——
+    // 库路径与凭证必须出自同一份修订，否则两次读之间配置被改写会得到
+    // 「A 的库 + B 的凭证」（CodeRabbit recheck26 major 的同族缺陷）。
+    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(),
+      ctx.credOpts())
     if (!credOutcome.ok) {
       // 与 api call 同口径：错误出口也要带未实测标记（写端点信封从未实测）。
       return fail({ ...credOutcome.error, unverifiedEndpoint: { id: spec.id, verified: spec.verified === true } })

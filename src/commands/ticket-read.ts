@@ -987,7 +987,10 @@ async function ticketList(argv: string[]): Promise<number> {
     const body = { staffId: ref.id, filterId, limit, offset }
     endpoint = byId('ticket.list')
     // `--profile` 必须同时传给凭证解析与 nameCtx（同一选档，设计稿 §3）。
-    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile })
+    // ⚠️ `ctx.credOpts` 把库侧**读到的那份**配置交给凭证侧 —— 库路径与凭证必须
+    // 出自同一份修订，否则两次读之间配置被改写会得到「A 的库 + B 的凭证」
+    // （CodeRabbit recheck26 major 的同族缺陷）。
+    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), ctx.credOpts())
     if (!credOutcome.ok) return fail(credOutcome.error)
     const r = await call(endpoint, body, { credentials: credOutcome.creds })
     const page = ticketsPageOf(r, 'ticket.list')
@@ -1041,7 +1044,7 @@ async function ticketFilters(argv: string[]): Promise<number> {
     }
     if (status !== undefined) body.status = status
     endpoint = byId('ticket.filter.list')
-    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile })
+    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), ctx.credOpts())
     if (!credOutcome.ok) return fail(credOutcome.error)
     const r = await call(endpoint, body, { credentials: credOutcome.creds })
     const rows = filtersRowsOf(r)
@@ -1082,7 +1085,7 @@ async function ticketCount(argv: string[]): Promise<number> {
     if ('exit' in ref) return ref.exit
     const body = { staffId: ref.id, filterId }
     endpoint = byId('ticket.filter.count')
-    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile })
+    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), ctx.credOpts())
     if (!credOutcome.ok) return fail(credOutcome.error)
     const r = await call(endpoint, body, { credentials: credOutcome.creds })
     const counted = countOf(r)

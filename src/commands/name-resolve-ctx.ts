@@ -10,6 +10,7 @@
 // 混进去会把这些重依赖拖给所有匹配内核的使用者。而写族/读族本来就都依赖 db/api。
 import type { SandboxSession } from '../query/sandbox.js'
 import type { PathSource } from '../store/config.js'
+import type { LoadedConfig } from '../core/config.js'
 import {
   fail, usageFail, sanitizeControlChars, describeArgs,
   storeLocationOf, metadataTimeoutHint, syncStatusCommand, syncRunCommand,
@@ -45,6 +46,38 @@ export interface Ctx {
    * （`--db`/`QIYU_DB_PATH`/内置默认）都意味着归属不可确认（设计稿 §3）。
    */
   pathSource?: PathSource
+  /**
+   * 本次**一次读取**的配置（库与凭证的**配对载体**）。
+   *
+   * ⚠️ 为什么需要（CodeRabbit recheck26 major 的同族缺陷）：库路径与凭证若各读一次
+   * 配置文件，两次读之间配置被改写（`auth login` 是原子 rename 换入）就会**配错对** ——
+   * 库取自修订 A、凭证取自修订 B → 用 B 租户的凭证往 A 的库里写。
+   * `openGuardedSession` 把库侧实际读到的那份透出到这里；`credOpts` 把它交给凭证侧，
+   * 两侧就出自同一份修订。
+   *
+   * ⚠️ **零开库路径**（纯数字 id，`ensureOpened` 从未跑过）时它是 undefined ——
+   * 那种路径本就没有库侧读取，凭证侧自己读一次即可（不是「两次读配错对」）。
+   *
+   * ⚠️ `loaded` 与 `configPath` **必须成对**：只给内容不给路径，等于让凭证侧
+   * 「声称用的文件」与「实际读的文件」可能分叉（见 `credOpts`）。
+   */
+  loaded?: LoadedConfig
+  /** 库侧读配置时用的**路径**（与 `loaded` 配对，见上）。 */
+  configPath?: string
+  /**
+   * 凭证解析选项（**与库侧同一次配置读取**）。
+   *
+   * ⚠️ `profile` 取 `ctx.profileFlagInput`（命令行的 `--profile` **原始取值**）——
+   * 不由调用点再传一遍：两处各读一次 parsed map 就有走偏的可能，而「凭证选档」
+   * 与「库选档」必须是同一个 flag（否则 `--profile beta` 的凭证静默失效）。
+   *
+   * ⚠️ 库侧读过的路径与内容**一起**交给凭证侧：`resolveCredentialsUsingFile` 收到
+   * `loaded` 后不再读文件（`fileProfile` 的契约：给了 `loaded` 就不再做权限裁决 ——
+   * 裁决已在库侧 `resolveStoreConfig` 里做过，同一份内容同一份裁决）。
+   */
+  credOpts: () => {
+    configPath?: string; profile?: string; loaded?: LoadedConfig
+  }
   /** 本地库水位（staff.synchronized_at，取一条）；解析结果里回显，点破快照可能过期。 */
   stamp?: string
   /** 惰性打开本地库；返回 undefined = 已就绪，否则是已渲染的退出码。 */
@@ -62,6 +95,16 @@ export function nameCtx(
   const ctx: Ctx = {
     session: undefined,
     profileFlagInput: store.profile,
+    // ⚠️ 凭证解析选项（**唯一实现点**）：库侧读过的配置与它的路径**一起**交给凭证侧 ——
+    // 两侧于是出自同一份修订，不会出现「A 的库 + B 的凭证」（详见 Ctx.credOpts）。
+    // 零开库路径（纯数字 id）下库侧没读过配置 → 不给 `loaded`，凭证侧自己读一次。
+    // ⚠️ `profile` 取 `ctx.profileFlagInput`（就是本函数收到的 `store.profile`）——
+    // 库侧选档与凭证侧选档必须是同一个 flag。
+    credOpts: () => (
+      ctx.loaded !== undefined
+        ? { profile: ctx.profileFlagInput, loaded: ctx.loaded, configPath: ctx.configPath }
+        : { profile: ctx.profileFlagInput }
+    ),
     ensureOpened: async (): Promise<number | undefined> => {
       if (ctx.session !== undefined) return undefined
       let opened: Awaited<ReturnType<typeof openGuardedSession>>
@@ -79,6 +122,9 @@ export function nameCtx(
       ctx.profileFlag = opened.profileFlag
       ctx.backendFlag = opened.backendFlag
       ctx.pathSource = opened.pathSource
+      // 库侧读到的那份配置：凭证侧必须复用它（见 Ctx.loaded 的说明）。
+      ctx.loaded = opened.loaded
+      ctx.configPath = opened.configPath
       // 水位是**声明**而不是保证：拿不到就缺席，不伪造时间（与 hint 里的「快照可能过期」一致）。
       try {
         const r = await opened.session.run('SELECT "synchronized_at" FROM "staff" LIMIT 1', {})

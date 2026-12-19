@@ -128,6 +128,19 @@ function pathSourceOf(layer: string): PathSource {
 export function resolveStoreConfig(opts: ResolveOpts = {}): {
   config: StoreConfig; configPath: string; configExists: boolean
   /**
+   * 本次解析**实际使用**的那份配置文件内容（库与凭证的**配对载体**）。
+   *
+   * ⚠️ 为什么导出它（CodeRabbit recheck26 major 的推广）：库路径与凭证若各读一次
+   * 配置文件，两次读之间配置被改写（`auth login` 是原子 rename 换入）就会**配错对** ——
+   * 库取自修订 A（defaultProfile=A）、凭证取自修订 B（defaultProfile=B）→ 用 B 租户的
+   * 凭证往 A 的库里写。调用方把本字段交给凭证侧（`resolveCredentialsUsingFile` 的
+   * `loaded`），两侧就出自同一份修订。
+   *
+   * ⚠️ 本字段是**本次实际读到的那份**（`opts.loaded` 给了就用它，没给就是这里读的
+   * 那次）—— 调用方不需要知道自己有没有传 `loaded`，拿到的永远是库路径的依据。
+   */
+  loaded: LoadedConfig
+  /**
    * 本次**有显式来源**的档名（`--profile` / `QIYU_PROFILE` / 配置文件 `defaultProfile`）；
    * 无人点名（走内置 `default`）时为 undefined。2026-10-30 新增：恢复命令 hint 必须
    * 回显它 —— `--db` 只固定库文件，而 `sync run` 还从**解析出的档**读
@@ -171,7 +184,8 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
 
   // ⚠️ 读文件与结构解析都在 core 层 —— 「未知键 / JSON 畸形 / 形态不对」的文案
   // 与 auth/api 看到的是同一份，不会出现两套口径。
-  const { file, exists: configExists } = opts.loaded ?? loadConfigFile(configPath)
+  const loaded = opts.loaded ?? loadConfigFile(configPath)
+  const { file, exists: configExists } = loaded
 
   if (configExists) {
     // ⚠️ 权限检查（spec §3.4）：文件权限过宽 → 警告；**含凭证时升级为拒绝**（G1）。
@@ -369,6 +383,8 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
     },
     configPath,
     configExists,
+    // ⚠️ 本次实际读到的那份（见返回类型上的说明）：库路径与凭证必须出自同一份修订。
+    loaded,
     pathSource: pathSourceOf(path.source),
     ...(backend.source === '--backend' || backend.source === 'QIYU_STORE_BACKEND'
       ? { backendFlag: rawBackend as string }

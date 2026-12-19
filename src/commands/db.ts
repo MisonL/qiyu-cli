@@ -19,6 +19,7 @@
 //     到不了该分支），唯一口径见 `missingTableCauses()`。
 import { resolveStoreConfig, currentStoreEnv } from '../store/config.js'
 import type { PathSource } from '../store/config.js'
+import type { LoadedConfig } from '../core/config.js'
 import { openSandbox, withTimeoutHint } from '../query/sandbox.js'
 import { assertReadPathBackend, type ReadPathPurpose } from '../store/capabilities.js'
 import type { SandboxSession } from '../query/sandbox.js'
@@ -179,11 +180,13 @@ export async function openGuardedSession(  flags: StoreFlags,
   purpose: ReadPathPurpose,
   probeTimeoutHint?: (loc: StoreLocation) => string,
   opts: { redactConfigValues?: boolean } = {},
-): Promise<{ session: SandboxSession; dbPath: string; profileFlag?: string; backendFlag?: string; pathSource: PathSource } | { exit: number }> {
+): Promise<{ session: SandboxSession; dbPath: string; profileFlag?: string; backendFlag?: string; pathSource: PathSource; loaded: LoadedConfig; configPath: string } | { exit: number }> {
   let config: StoreConfig
   let profileFlag: string | undefined
   let backendFlag: string | undefined
   let pathSource: PathSource = 'default'
+  let loaded: LoadedConfig
+  let configPath: string
   try {
     const resolved = resolveStoreConfig({
       flags: { db: flags.db, profile: flags.profile, backend: flags.backend },
@@ -193,6 +196,12 @@ export async function openGuardedSession(  flags: StoreFlags,
     profileFlag = resolved.profileFlag
     backendFlag = resolved.backendFlag
     pathSource = resolved.pathSource
+    // ⚠️ 本次**实际读到**的那份配置（库与凭证的配对载体）：库路径与凭证必须出自
+    // 同一份修订 —— 两侧各读一次时，两次读之间配置被改写（`auth login` 原子换入）
+    // 会得到「A 的库 + B 的凭证」（CodeRabbit recheck26 major 的同族缺陷）。
+    // 调用方把它交给凭证侧（`resolveCredentialsUsingFile` 的 `loaded`）。
+    loaded = resolved.loaded
+    configPath = resolved.configPath
   } catch (e) {
     // ⚠️ failFromTagged（不是 usageFail）：配置层会抛带 `kind: config_insecure` 的错误
     // （含凭证且权限过宽 —— 退出码 1、只能由人 chmod）。包成 usageFail 会把它降级成
@@ -261,6 +270,8 @@ export async function openGuardedSession(  flags: StoreFlags,
     ...(profileFlag !== undefined ? { profileFlag } : {}),
     ...(backendFlag !== undefined ? { backendFlag } : {}),
     pathSource,
+    loaded,
+    configPath,
   }
 }
 
