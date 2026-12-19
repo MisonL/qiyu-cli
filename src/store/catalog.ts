@@ -25,10 +25,18 @@ export const MYSQL_SV_COLUMNS_SQL =
   'SELECT COLUMN_NAME AS column_name FROM information_schema.columns '
   + "WHERE table_schema = DATABASE() AND table_name = 'schema_version' ORDER BY ordinal_position"
 
-/** PostgreSQL：当前 schema 的表清单（`current_schema()` 跟随连接的 search_path）。 */
+/**
+ * PostgreSQL：当前 schema 的对象清单（`current_schema()` 跟随连接的 search_path）。
+ *
+ * ⚠️ **不按 `table_type` 过滤**（Codex recheck26 P2）：PG 的 `information_schema.tables`
+ * 里除 'BASE TABLE'/'VIEW' 还有 'FOREIGN'（外部表）与 'LOCAL TEMPORARY'。按类型过滤会
+ * 把外部表**整个丢掉** —— 判据层（`object-kinds.ts` 的 `isBaseTable`）再也看不到它，
+ * 于是「同名对象是外部表」被报成「声明有而库中无」，提示还引导重建库（漏掉真正可诊断的
+ * 对象类型）。保留原始类型、由判据分层：只有 'BASE TABLE' 算基表，其余（view / 外部表）
+ * 一律进 `nonBaseTables` 的「同名对象但不是基表」诊断。
+ */
 export const PG_OBJECT_KINDS_SQL =
-  "SELECT table_name, table_type FROM information_schema.tables "
-  + "WHERE table_schema = current_schema() AND table_type IN ('BASE TABLE', 'VIEW')"
+  "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = current_schema()"
 
 /** PostgreSQL：schema_version 的列名（当前 schema）。 */
 export const PG_SV_COLUMNS_SQL =

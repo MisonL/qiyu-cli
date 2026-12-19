@@ -154,3 +154,30 @@ describePg('sync coverage（postgres）：时间列取数与缺口相交', () =>
     ])
   })
 })
+
+describePg('query --sql（postgres）：读沙箱的 schema 范围与 Store 一致（Codex recheck26 P2）', () => {
+  captureIt('search_path 含 public 时，未限定的表名不得落到别的 schema', async () => {
+    // 复现 Codex recheck26 P2：连接串带 search_path=qiyu_scope,public，CLI 自己的表在
+    // qiyu_scope。删掉 qiyu_scope."tags" 并在 public."tags" 放一条合成行 ——
+    // 旧行为（读沙箱不钉 schema）里 `query --sql 'SELECT id FROM "tags"'` 会**静默读到
+    // public 的那一行**并以成功信封交给 Agent（Store 侧却如实报「表不存在」，
+    // 两边口径分裂）。现在读沙箱也把 search_path 钉到 current_schema() → 如实报错。
+    const db = `qiyu_scope_${process.pid}_${++n}`.toLowerCase()
+    await adminQuery(PG_URL!, `CREATE DATABASE ${db}`)
+    dbs.push(db)
+    const u = new URL(PG_URL!)
+    u.pathname = '/' + db
+    u.searchParams.set('options', '-c search_path=qiyu_scope,public')
+    const url = u.toString()
+    await adminQuery(url, 'CREATE SCHEMA qiyu_scope')
+    expect(await storeCommand(['init', '--backend', 'postgres', '--db', url])).toBe(0)
+    await adminQuery(url, 'DROP TABLE qiyu_scope."tags"')
+    await adminQuery(url, 'CREATE TABLE public."tags" ("id" text)')
+    await adminQuery(url, `INSERT INTO public."tags" VALUES ('foreign_tag')`)
+    out = ''
+    const code = await queryCommand(['--sql', 'SELECT id FROM "tags"', '--backend', 'postgres', '--db', url])
+    // 绝不把别的 schema 的行当成查询结果交出去。
+    expect(code).not.toBe(0)
+    expect(out).not.toContain('foreign_tag')
+  })
+})

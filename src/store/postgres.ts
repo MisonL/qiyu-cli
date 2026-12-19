@@ -17,6 +17,8 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { MIGRATIONS, ddlFor, tableByName, type MigrationExec, type TableDef } from './schema.js'
 import { objectKinds, isBaseTable, sameObjectName, tablePresenceOf, type ObjectKind, type TablePresence } from './object-kinds.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
+import { pinPostgresSearchPath } from '../core/pg-session.js'
+import { PG_OBJECT_KINDS_SQL } from './catalog.js'
 import { planUpsert, upsertSql, upsertParams, assertUpsertRows } from './upsert.js'
 import { isModuleNotFound } from './retry.js'
 import { translatePlaceholders } from '../core/placeholders.js'
@@ -145,15 +147,12 @@ const ADVISORY_LOCK_KEY = 1904251765 // `'qiyu'` 的 ASCII；第二键 = hashtex
 const LOCK_SQL = `SELECT pg_try_advisory_lock(${ADVISORY_LOCK_KEY}, hashtext(current_database())) AS got`
 const UNLOCK_SQL = `SELECT pg_advisory_unlock(${ADVISORY_LOCK_KEY}, hashtext(current_database())) AS freed`
 
-// ⚠️ 不按 table_type 过滤（Codex recheck25 P1）：PG 的 information_schema.tables 里
-// 除 'BASE TABLE'/'VIEW' 还有 'FOREIGN'（外部表）与 'LOCAL TEMPORARY'。漏掉外部表，
-// 迁移的存在探针会把「同名外部表」当成「这张表不在」→ 随后对它发 DROP TABLE，
-// 而 PG 对外部表要求 `DROP FOREIGN TABLE`（实测报「"sync_gaps" is not a table」）
-// —— 又是把对象类型错误包装成「自恢复失败」。
-// 判据在 object-kinds.ts 的 isBaseTable：只有 'BASE TABLE' 算基表，其余一律 'other'
-// → 迁移停手并点名类型。
-const OBJECT_KINDS_SQL =
-  'SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = current_schema()'
+// ⚠️ 对象清单用**共享常量**（catalog.ts 的 PG_OBJECT_KINDS_SQL，唯一实现点）：此前本文件
+// 有一份私有副本（按 table_type 过滤 'BASE TABLE'/'VIEW'），命令层目录查询用的是另一份
+// —— 外部表（'FOREIGN'）只在其中一份可见，两条通道对同一个库给出不同诊断
+// （Codex recheck26 P2）。共享后：判据层（object-kinds.ts 的 isBaseTable）统一分类，
+// 只有 'BASE TABLE' 算基表，其余（view / 外部表）一律进「同名对象但不是基表」的诊断。
+const OBJECT_KINDS_SQL = PG_OBJECT_KINDS_SQL
 const SV_COLUMNS_SQL =
   "SELECT column_name FROM information_schema.columns "
   + "WHERE table_schema = current_schema() AND table_name = 'schema_version' ORDER BY ordinal_position"
@@ -638,19 +637,12 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
         '升级到 PostgreSQL 16 或更新版本（读路径依赖 pg_input_is_valid）')
     }
     await client.query({ text: "SET TIME ZONE 'UTC'" })
-    // ⚠️ 名称解析范围必须与目录查询范围一致（Codex recheck25 P1，PG 特有）：
+    // ⚠️ 名称解析范围必须与目录查询范围一致（Codex recheck25 P1 / recheck26 P2，PG 特有）：
     // PG 的未限定名按**整条 search_path** 解析，而目录查询只查 current_schema()。
     // search_path = "qiyu,public" 时，迁移的 `DROP TABLE "sync_gaps"` 会打到 public 里
     // 的同名表（实测：用户自己的表被静默删掉、数据被拷进本 CLI 的表、init 仍报 ok）。
-    // 把会话 search_path 钉到 current_schema()：CLI 的表本来就在这个 schema
-    // （current_schema() 就是 search_path 里第一个存在的 schema，未限定 CREATE 也建在这里），
-    // 钉死后未限定名只可能命中自己的对象 —— 目录口径与解析口径从此同一个。
-    const sch = await client.query({ text: 'SELECT current_schema()', rowMode: 'array' })
-    const schemaName = sch.rows[0]?.[0]
-    if (typeof schemaName === 'string' && schemaName.length > 0) {
-      // 标识符引号转义（名字来自服务端，仍按最小权限自己转义一次）。
-      await client.query({ text: `SET search_path TO "${schemaName.replace(/"/g, '""')}"` })
-    }
+    // 钉死逻辑在 core/pg-session.ts（唯一实现点；读沙箱同款）。
+    await pinPostgresSearchPath((sql) => client.query({ text: sql, rowMode: 'array' }))
     if (mode === 'ro') {
       // 只读会话的第二道防线（CodeRabbit 2026-12-04 major）：不拿咨询锁的 ro Store
       // 此前仍是可写会话 —— 内部 query() 若执行写语句会绕过写者排他。会话默认只读

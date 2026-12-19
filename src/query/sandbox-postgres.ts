@@ -18,6 +18,7 @@ import { sandboxError } from './sandbox-error.js'
 import { deduplicateNames } from './column-names.js'
 import { isModuleNotFound } from '../store/retry.js'
 import { redactConnString } from '../core/db-uri.js'
+import { pinPostgresSearchPath } from '../core/pg-session.js'
 import { translatePlaceholders } from '../core/placeholders.js'
 import { PG_DRIVER_SPEC } from '../store/postgres.js'
 
@@ -353,6 +354,12 @@ export async function openPostgresSandbox(cfg: StoreConfig, deps: PgSandboxDeps 
       await c.connect()
       await c.query({ text: "SET TIME ZONE 'UTC'" })
       await c.query({ text: 'SET default_transaction_read_only = on' })
+      // ⚠️ schema 作用域与写路径一致（Codex recheck26 P2；唯一实现点 core/pg-session.ts）：
+      // PG 的未限定名按整条 search_path 解析 —— 不钉死时，`query --sql 'SELECT … FROM tags'`
+      // 会读到**别的 schema** 的同名表，而同一个库的 Store 侧报「表不存在」，
+      // 同一张表名在两条通道得到两个答案（实测：search_path=qiyu_scope,public 时
+      // 读到 public.tags 的一行，退出码 0）。显式 schema 限定的 SQL 不受影响。
+      await pinPostgresSearchPath((sql) => c.query({ text: sql, rowMode: 'array' }))
     } catch (e) {
       try { await c.end() } catch { /* 忽略 */ }
       throw openError(e, shown)
