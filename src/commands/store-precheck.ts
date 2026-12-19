@@ -27,6 +27,7 @@ import { mapSqliteKindRows, readColumnsSql, readObjectsSql, readSvColumnsSql, re
 import type { BackendName } from '../store/types.js'
 import { objectKinds, isBaseTable, sameObjectName } from '../store/object-kinds.js'
 import { missingTableCauses } from '../query/errors.js'
+import { MAX_ROW_LIMIT } from '../query/sandbox.js'
 import { isObjectDefinitionFailure } from '../query/sandbox-sqlite.js'
 
 /**
@@ -216,12 +217,12 @@ export function undeclaredTablesWarning(undeclared: readonly string[]): string[]
  * 目录类 SQL（对象/列/schema_version 清单）经查询沙箱执行时的行数上限 ——
  * **必须显式传**（CodeRabbit + Codex PR#78 实测）：`SandboxSession.run` 缺省 `limit: 1000`，
  * 一个 1125 个对象的库会返回 1000 行并置 `truncated: true`（探针实测），于是目标表若排在
- * 截断之后就被误报成「缺表」。10000 是 `run` 允许的最大值；对象数超过它仍会截断，
- * 判定前必须检查 `truncated`（沿 `catalogRows()` 的 fail-closed 处理）。
+ * 截断之后就被误报成「缺表」。上限取 `MAX_ROW_LIMIT`（= `run` 允许的最大值，唯一出处）；
+ * 对象数超过它仍会截断，判定前必须检查 `truncated`（沿 `catalogRows()` 的 fail-closed 处理）。
  *
  * `store.query()`（非沙箱路径）没有行数上限，不需要这个常量。
  */
-export const CATALOG_ROW_LIMIT = 10000
+export const CATALOG_ROW_LIMIT = MAX_ROW_LIMIT
 
 /**
  * 目录查询的**唯一读取点**（沙箱路径）：显式放大上限，并拒绝在截断结果上做「存不存在 /

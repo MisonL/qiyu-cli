@@ -31,6 +31,7 @@
 import { TABLES } from '../store/schema.js'
 import { thrownToQueryExit, missingTableCauses } from '../query/errors.js'
 import type { SandboxSession } from '../query/sandbox.js'
+import { MAX_ROW_LIMIT, readCandidates } from '../query/sandbox.js'
 import { openGuardedSession } from './db.js'
 import { DB_PATH_HELP } from './store-flags.js'
 import { catalogObjectKinds, nonBaseTables, sameObjectName } from './store-precheck.js'
@@ -45,8 +46,9 @@ import {
 import type { CommandSpec, FlagSpec } from './spec-types.js'
 import { parseValueFlags, requireFlags, ValueFlagError } from './value-flags.js'
 import {
-  type StaffRow, type GroupRef, BY_VALUES, type ByValue,
+  type StaffRow, type GroupRef, type GroupHit, BY_VALUES, type ByValue,
   groupsOf, staffTarget, requireBaseTables, resolveStaff, resolveGroups,
+  incompleteCandidatesFailure,
 } from './name-resolve.js'
 
 const RESOLVE_FLAGS: FlagSpec[] = [
@@ -79,6 +81,12 @@ const USAGE = `用法：qiyu resolve --name <名字> [--by auto|username|realnam
 存储定位：--db / --profile / --backend（store 命令同族）。
 ${DB_PATH_HELP}
 `
+
+/** 组成员行（staff_group_members × staff 的联表投影）。 */
+interface MemberRow {
+  id: string; username: string | null; realname: string | null
+  nickname: string | null; status: string | null
+}
 
 /** `--by` 的闭集。`auto` = username 优先、再展示名，并同时匹配组名。 */
 export async function resolveCommand(argv: string[]): Promise<number> {
@@ -124,10 +132,25 @@ export async function resolveCommand(argv: string[]): Promise<number> {
     if (missing !== undefined) return missing
 
     // 解析判据的唯一实现在 `name-resolve.ts`（写族 `ticket` 复用同一份）。
-    const staffList = (await resolveStaff(opened.session, name, by))
+    const staffRes = await resolveStaff(opened.session, name, by)
+    // 候选集被读取上限截断 → 命中数与候选清单都不完整，拒绝给出结论（Codex recheck26 P1）。
+    if (staffRes.incomplete) {
+      const f = incompleteCandidatesFailure('staff',
+        syncRunCommand(opened.dbPath, opened.profileFlag, opened.backendFlag))
+      return usageFail(f.message, f.hint)
+    }
+    const staffList = staffRes.hits
       .sort((a, b) => (a.row.id < b.row.id ? -1 : a.row.id > b.row.id ? 1 : 0))
     const hits = new Map(staffList.map((h) => [h.row.id, h]))
-    const groupHits = searchGroups ? await resolveGroups(opened.session, name) : []
+    const groupRes = searchGroups
+      ? await resolveGroups(opened.session, name)
+      : { hits: [] as GroupHit[], incomplete: false }
+    if (groupRes.incomplete) {
+      const f = incompleteCandidatesFailure('group',
+        syncRunCommand(opened.dbPath, opened.profileFlag, opened.backendFlag))
+      return usageFail(f.message, f.hint)
+    }
+    const groupHits = groupRes.hits
 
     const total = hits.size + groupHits.length
 
@@ -183,15 +206,36 @@ export async function resolveCommand(argv: string[]): Promise<number> {
 
     // 唯一命中的组：附成员表（本地联表；0 成员是合法状态、见 warnings）。
     const g = groupHits[0]!
-    const members = (await opened.session.run(
+    const warnings: string[] = []
+    const membersRead = await readCandidates<MemberRow>(opened.session,
       `SELECT s."id", s."username", s."realname", s."nickname", s."status"
        FROM "staff_group_members" m JOIN "staff" s ON s."id" = m."staff_id"
        WHERE m."group_id" = ? ORDER BY s."id"`,
-      { params: [g.ref.id] },
-    )).rows as unknown as Array<{
-      id: string; username: string | null; realname: string | null
-      nickname: string | null; status: string | null
-    }>
+      [g.ref.id])
+    const members = membersRead.rows
+    // 成员数：列表**没被截断**时列表长度就是准确计数；被截断时列表只是前 MAX_ROW_LIMIT 行，
+    // 直接拿长度当计数会**少报**（Codex recheck26 P1）—— 另跑一次 COUNT 拿准确值，
+    // 并用 `members_truncated` 明说列表是残的。
+    let memberCount = members.length
+    if (membersRead.truncated) {
+      const c = await opened.session.run(
+        `SELECT COUNT(*) AS n FROM "staff_group_members" m JOIN "staff" s ON s."id" = m."staff_id"
+         WHERE m."group_id" = ?`,
+        { params: [g.ref.id] },
+      )
+      // ⚠️ COUNT 是 BIGINT，经沙箱的 JSON 层是**字符串** —— 必须 Number() 收敛（见 db.ts 同款）。
+      const n = Number((c.rows[0] ?? {}).n)
+      if (Number.isFinite(n)) memberCount = n
+    }
+    if (members.length === 0) {
+      warnings.push('该组当前没有成员记录。两种成因：①该组确实没有成员（含管理员也未加入）；'
+        + '②staff_group_members 尚未同步 —— 权威来源是 staff.group.list?staff=true 的 staffIdList'
+        + '（含组管理员），用 `' + syncStatusCommand(loc) + '` 确认该任务水位')
+    }
+    if (membersRead.truncated) {
+      warnings.push(`该组成员超过读取上限（${MAX_ROW_LIMIT} 行），members 只列出了前 ${members.length} 行；`
+        + 'member_count 是准确总数（另跑 COUNT 得出），不是列表长度。')
+    }
     return ok({
       query: { name, by },
       matched_by: [g.leaf ? 'name-leaf' : 'name'],
@@ -199,16 +243,13 @@ export async function resolveCommand(argv: string[]): Promise<number> {
         entity: 'group',
         id: g.ref.id,
         name: g.ref.name,
-        member_count: members.length,
+        member_count: memberCount,
         members,
+        members_truncated: membersRead.truncated,
       },
     }, {
       field_notes: resolveFieldNotes(loc),
-      ...(members.length === 0
-        ? { warnings: ['该组当前没有成员记录。两种成因：①该组确实没有成员（含管理员也未加入）；'
-          + '②staff_group_members 尚未同步 —— 权威来源是 staff.group.list?staff=true 的 staffIdList'
-          + '（含组管理员），用 `' + syncStatusCommand(loc) + '` 确认该任务水位'] }
-        : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     })
   } catch (e) {
     return thrownToQueryExit(e, TABLES, false, loc)
@@ -246,8 +287,12 @@ export function resolveFieldNotes(loc?: { db?: string; profile?: string }): Reco
     'target.groups[].name': '组名（完整 `/` 路径）',
     'target.name': '组名（完整 `/` 路径）',
     'target.member_count': '组成员数（= members.length）。⚠️ 允许为 0：'
-      + '要么该组确实无成员，要么成员表未同步（见 meta.warnings）',
-    'target.members': '组成员列表（staff_group_members × staff 的联表）',
+      + '要么该组确实无成员，要么成员表未同步（见 meta.warnings）。'
+      + '⚠️ 成员超过读取上限时它**仍然是准确总数**（另跑 COUNT 得出），而 members 只列前若干行',
+    'target.members': '组成员列表（staff_group_members × staff 的联表）。'
+      + '⚠️ 成员超过读取上限时这是**残缺列表**（见 target.members_truncated）',
+    'target.members_truncated': 'true = 成员数超过读取上限，members 只列出了前若干行（不完整）；'
+      + '此时 member_count 仍是准确总数。false = members 就是完整列表',
     'target.members[].id': 'staffId',
     'target.members[].username': '用户名（唯一无歧义的客服解析键）',
     'target.members[].realname': '真实姓名（展示名，可能重名）',

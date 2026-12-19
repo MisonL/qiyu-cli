@@ -26,6 +26,43 @@ export interface SandboxRunOptions {
 /** 超时的默认 hint（`query` 两个通道的可执行建议；其余命令经 `withTimeoutHint` 覆盖）。 */
 export const DEFAULT_TIMEOUT_HINT = '请缩小时间范围或加过滤条件，把查询收窄到能在超时内完成'
 
+/**
+ * `SandboxSession.run` 允许的**最大** `limit`（四个后端一致：1–10000，越界即 usage 错）。
+ *
+ * 它同时是「一次读取最多能拿到多少行」—— 候选集比它还大时一次读不完，
+ * 由此得出的「唯一 / 多个 / 没有」都不可靠，判定必须 fail-closed（见 `readCandidates`）。
+ */
+export const MAX_ROW_LIMIT = 10000
+
+/** 候选读取的结果：读到的行 + 是否被上限截断（截断 = 候选集不完整）。 */
+export interface CandidateRead<T> {
+  rows: T[]
+  /**
+   * true = 还有更多行没读到（候选集不完整）。
+   * ⚠️ 拿到 true 的调用方**不得**据此给出「唯一 / 多个 / 没有」这类结论。
+   */
+  truncated: boolean
+}
+
+/**
+ * 候选读取的**唯一实现点**（2026-12-20，Codex recheck26 P1）。
+ *
+ * ⚠️ 沙箱的**缺省**上限是 1000 行（实测：1125 个对象的库只回 1000 行并置
+ * `truncated: true`）。要从候选集里判断「唯一 / 多个 / 没有」时，候选集不完整
+ * 就是**假结论**：Codex recheck26 在真实 PostgreSQL 实测 —— 1001 个组时，第 1001 行
+ * 之后的重名组看不见，裸叶子名被当成唯一目标，`ticket transfer --group` 会把工单
+ * 派给**错误的组**。
+ *
+ * 因此候选读取一律**显式放大到上限**，并把「被截断」标记带出来；调用方拿到
+ * `truncated: true` 时必须拒绝给出唯一性结论（而不是退回去用缺省上限）。
+ */
+export async function readCandidates<T>(
+  session: SandboxSession, sql: string, params: unknown[] = [],
+): Promise<CandidateRead<T>> {
+  const r = await session.run(sql, { limit: MAX_ROW_LIMIT, params })
+  return { rows: r.rows as unknown as T[], truncated: r.truncated }
+}
+
 export interface SandboxSession {
   /** 会话所连后端 —— 读路径选择目录/生成式 SQL 方言的唯一依据（C2-read D9）。 */
   readonly backend: BackendName

@@ -15,6 +15,7 @@ import { fail } from '../output.js'
 import { displayStorePath } from '../core/db-uri.js'
 import { missingTableCauses } from '../query/errors.js'
 import type { SandboxSession } from '../query/sandbox.js'
+import { MAX_ROW_LIMIT, readCandidates } from '../query/sandbox.js'
 import { catalogObjectKinds, nonBaseTables, sameObjectName } from './store-precheck.js'
 
 export interface StaffRow {
@@ -104,21 +105,38 @@ export interface StaffHit { row: StaffRow; fields: string[] }
 export interface GroupHit { ref: GroupRef; leaf: boolean }
 
 /**
+ * 客服解析结果：命中 + 候选集是否**被读取上限截断**。
+ *
+ * `incomplete: true` 时命中数已经 > 1（读到上限行必然是多个），「歧义」这个判断本身
+ * 仍成立；但**候选清单与命中数都不完整** —— 调用方必须拒绝给出结论（`incompleteCandidatesFailure`），
+ * 不能把读到的行数当成「同名候选总数」报出去。
+ */
+export interface StaffResolution {
+  hits: StaffHit[]
+  incomplete: boolean
+}
+
+/**
  * 客服匹配。`by='auto'`（默认）：username 是唯一无歧义的解析键 —— 先试它；
  * 只有它 0 命中才落到展示名（realname ∪ nickname 合并去重）。显式 `by` 只查该列。
+ *
+ * 候选一律经 `readCandidates`（显式上限 + 截断标记）读取：沙箱缺省上限只有 1000 行，
+ * 截断页上的「命中数」是假数（Codex recheck26 P1）。
  */
 export async function resolveStaff(
   session: SandboxSession,
   name: string,
   by: ByValue = 'auto',
-): Promise<StaffHit[]> {
-  const matchColumn = async (column: 'username' | 'realname' | 'nickname'): Promise<StaffRow[]> =>
-    (await session.run(
+): Promise<StaffResolution> {
+  const matchColumn = (column: 'username' | 'realname' | 'nickname') =>
+    readCandidates<StaffRow>(
+      session,
       `SELECT ${STAFF_COLS_SQL} FROM "staff" WHERE "${column}" = ? ORDER BY "id"`,
-      { params: [name] },
-    )).rows as unknown as StaffRow[]
+      [name],
+    )
 
   const hits = new Map<string, StaffHit>()
+  let incomplete = false
   const addHits = (rows: StaffRow[], field: string): void => {
     for (const r of rows) {
       const existing = hits.get(r.id)
@@ -132,15 +150,34 @@ export async function resolveStaff(
 
   if (by === 'auto') {
     const byUsername = await matchColumn('username')
-    if (byUsername.length > 0) addHits(byUsername, 'username')
+    incomplete ||= byUsername.truncated
+    if (byUsername.rows.length > 0) addHits(byUsername.rows, 'username')
     else {
-      addHits(await matchColumn('realname'), 'realname')
-      addHits(await matchColumn('nickname'), 'nickname')
+      const byRealname = await matchColumn('realname')
+      incomplete ||= byRealname.truncated
+      addHits(byRealname.rows, 'realname')
+      const byNickname = await matchColumn('nickname')
+      incomplete ||= byNickname.truncated
+      addHits(byNickname.rows, 'nickname')
     }
   } else {
-    addHits(await matchColumn(by), by)
+    const r = await matchColumn(by)
+    incomplete = r.truncated
+    addHits(r.rows, by)
   }
-  return [...hits.values()]
+  return { hits: [...hits.values()], incomplete }
+}
+
+/**
+ * 组解析结果：命中 + 候选集是否被读取上限截断。
+ *
+ * ⚠️ 与 `StaffResolution` 不同，这里的 `incomplete` 直接**推翻**「唯一」结论：
+ * 叶子扫描读的是全表（`ORDER BY "id"`），被截断时排在截断之后的重名组看不见 ——
+ * 于是「全库唯一」可能只是「前 10000 行里唯一」。调用方必须拒绝判定。
+ */
+export interface GroupResolution {
+  hits: GroupHit[]
+  incomplete: boolean
 }
 
 /**
@@ -148,24 +185,30 @@ export async function resolveStaff(
  * 输入自带 `/` 视为**完整路径**，只认精确相等，不做叶子匹配 —— 否则
  * 「客服中心/售后」的末段「售后」会把「区域/华东/售后」也拉进来，误报歧义。
  * 裸叶子名跨父节点撞名时交由调用方报 ambiguous，不替人挑。
+ *
+ * 两条查询都经 `readCandidates`：缺省上限 1000 行会把第 1001 行之后的组藏起来
+ * （Codex recheck26 P1 在真实 PostgreSQL 上实测：唯一性判断因此失真）。
  */
-export async function resolveGroups(session: SandboxSession, name: string): Promise<GroupHit[]> {
+export async function resolveGroups(session: SandboxSession, name: string): Promise<GroupResolution> {
   const groupHits: GroupHit[] = []
-  if (name === '') return groupHits
-  const exact = (await session.run(
+  if (name === '') return { hits: groupHits, incomplete: false }
+  const exact = await readCandidates<GroupRef>(
+    session,
     `SELECT "id", "name" FROM "staff_groups" WHERE "name" = ? ORDER BY "id"`,
-    { params: [name] },
-  )).rows as unknown as GroupRef[]
-  const exactIds = new Set(exact.map((r) => String(r.id)))
-  for (const r of exact) groupHits.push({ ref: r, leaf: false })
+    [name],
+  )
+  let incomplete = exact.truncated
+  const exactIds = new Set(exact.rows.map((r) => String(r.id)))
+  for (const r of exact.rows) groupHits.push({ ref: r, leaf: false })
   const leaf = name
   if (!name.includes('/') && leaf !== '') {
-    const all = (await session.run(
-      `SELECT "id", "name" FROM "staff_groups" ORDER BY "id"`,
-    )).rows as unknown as GroupRef[]
+    const all = await readCandidates<GroupRef>(
+      session, `SELECT "id", "name" FROM "staff_groups" ORDER BY "id"`,
+    )
+    incomplete ||= all.truncated
     // 裸叶子：组名**以 `/` + leaf 结尾**。位置判据（见文件头注释）：末段长度先相等，
     // 再要求从最后一个 `/` 的下一字符起恰好是 leaf 的起点。
-    for (const r of all) {
+    for (const r of all.rows) {
       const full = String(r.name)
       if (exactIds.has(String(r.id))) continue
       const last = full.lastIndexOf('/')
@@ -175,5 +218,29 @@ export async function resolveGroups(session: SandboxSession, name: string): Prom
       groupHits.push({ ref: r, leaf: true })
     }
   }
-  return groupHits
+  return { hits: groupHits, incomplete }
+}
+
+/**
+ * 「候选集被读取上限截断」的**唯一失败文案**（读族 `resolve` 与写族 `resolveRef`
+ * 共用同一份 —— 同一成因两种说法是本仓库反复修的缺陷：两处各写一句，下一轮就漂移）。
+ *
+ * `syncCommand` 由各入口传自己的：`--db`/`--profile`/`--backend` 要原样带上
+ * （新进程只按自己的 argv/环境/配置重解析，省略 flag 会落到默认库）。
+ */
+export function incompleteCandidatesFailure(
+  subject: 'staff' | 'group',
+  syncCommand: string,
+): { message: string; hint: string } {
+  // 客服的候选集就是「同名」的那批（按 username/realname/nickname 过滤）；
+  // 组的候选集来自全表扫描（叶子名），截断时**整个表**都没读完 —— 措辞按这两种口径分开。
+  const subjectCn = subject === 'staff' ? '同名客服候选' : '组候选'
+  return {
+    message: `本地库里的${subjectCn}超过读取上限（${MAX_ROW_LIMIT} 行），无法判定是否唯一 —— `
+      + '本命令不猜，也不静默取第一个。',
+    hint: (subject === 'staff'
+      ? '同名候选太多，无法逐一列出 —— 改用唯一的用户名解析（username 无歧义）或直接传数字 id；'
+      : '候选太多，无法逐一列出 —— 改用完整的 / 路径（组名按层级用 / 连接）或直接传数字 id；')
+      + `先 \`${syncCommand}\` 同步最新数据再试。`,
+  }
 }

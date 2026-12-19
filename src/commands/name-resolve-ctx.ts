@@ -19,7 +19,7 @@ import { mapThrownToExit } from './api.js'
 import { profileFlagProblem } from './credentials-source.js'
 import { openGuardedSession } from './db.js'
 import { parsePositiveInt, ValueFlagError } from './value-flags.js'
-import { resolveStaff, resolveGroups, requireBaseTables } from './name-resolve.js'
+import { resolveStaff, resolveGroups, requireBaseTables, incompleteCandidatesFailure } from './name-resolve.js'
 
 /**
  * 名字解析上下文：本地库会话**惰性打开**（第一次名字解析时才开）。
@@ -149,7 +149,16 @@ export async function resolveRef(
   if (missing !== undefined) return { exit: missing }
 
   if (kind === 'staff') {
-    const hits = await resolveStaff(session, input)
+    const staff = await resolveStaff(session, input)
+    // 候选集被读取上限截断 → 命中数与候选清单都不完整，**拒绝给结论**（写族后果最重：
+    // 取错了会把工单派给错的人）。文案与读族同源（`incompleteCandidatesFailure`）。
+    if (staff.incomplete) {
+      const f = incompleteCandidatesFailure('staff', echoInput
+        ? syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag)
+        : syncRunCommandUnlocated())
+      return { exit: usageFail(f.message, f.hint) }
+    }
+    const hits = staff.hits
     if (hits.length === 0) {
       return { exit: usageFail(
         `${flag}：${echoInput ? describeArgs([input]) : '（不回显输入值）'} 在本地库里找不到对应客服`,
@@ -199,7 +208,15 @@ export async function resolveRef(
   }
 
   const groups = await resolveGroups(session, input)
-  if (groups.length === 0) {
+  // 叶子扫描读的是全表：被上限截断时「全库唯一」可能只是「前 10000 行里唯一」——
+  // 此时取到的组可能是**错的组**（Codex recheck26 P1 实测），必须拒绝判定。
+  if (groups.incomplete) {
+    const f = incompleteCandidatesFailure('group', echoInput
+      ? syncRunCommand(dbPath, ctx.profileFlag, ctx.backendFlag)
+      : syncRunCommandUnlocated())
+    return { exit: usageFail(f.message, f.hint) }
+  }
+  if (groups.hits.length === 0) {
     const where = echoInput ? describeArgs([input]) : '（不回显输入值）'
     return { exit: usageFail(`${flag}：${where} 在本地库里找不到对应组`,
       echoInput
@@ -208,15 +225,15 @@ export async function resolveRef(
         : '组名用完整 `/` 路径（如 上级/下级）；先 `' + syncRunCommandUnlocated() + '` 同步（把本次用到的 --db/--profile/--backend 一并带上）。'
           + '用 `' + syncStatusCommandUnlocated() + '`（同样带上）看水位') }
   }
-  if (groups.length > 1) {
+  if (groups.hits.length > 1) {
     return { exit: fail({
       code: 'ambiguous', kind: 'ambiguous', retryable: false,
-      message: `${flag}：${echoInput ? describeArgs([input]) : '（不回显输入值）'} 匹配到 ${groups.length} 个组（裸叶子名可能跨父节点撞名）`,
+      message: `${flag}：${echoInput ? describeArgs([input]) : '（不回显输入值）'} 匹配到 ${groups.hits.length} 个组（裸叶子名可能跨父节点撞名）`,
       hint: '把候选的完整路径交给人类选定 —— 不要自行选择；选定后改用数字 id 或完整路径',
-      candidates: groups.map((g) => ({ entity: 'group', id: g.ref.id, name: g.ref.name })),
+      candidates: groups.hits.map((g) => ({ entity: 'group', id: g.ref.id, name: g.ref.name })),
     }) }
   }
-  const g = groups[0]!
+  const g = groups.hits[0]!
   const rawGroupId = String(g.ref.id)
   let groupId: number
   try {

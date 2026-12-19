@@ -27,8 +27,8 @@ import { sandboxError, type SandboxError } from './sandbox-error.js'
 import { isInterrupt, isLayer2Blocked, isExtensionAutoloadBlocked, isOutOfMemory, stripOomSolutions } from './native-error.js'
 import { openSqliteSandbox } from './sandbox-sqlite.js'
 
-export { DEFAULT_TIMEOUT_HINT, withTimeoutHint } from './session.js'
-export type { SandboxResult, SandboxRunOptions, SandboxSession } from './session.js'
+export { DEFAULT_TIMEOUT_HINT, withTimeoutHint, MAX_ROW_LIMIT, readCandidates } from './session.js'
+export type { SandboxResult, SandboxRunOptions, SandboxSession, CandidateRead } from './session.js'
 import { DEFAULT_TIMEOUT_HINT, type SandboxResult, type SandboxRunOptions, type SandboxSession } from './session.js'
 
 export interface SandboxDeps {
