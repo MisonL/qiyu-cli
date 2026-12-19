@@ -274,4 +274,14 @@ describe('MIGRATIONS —— 迁移', () => {
     }))).rejects.toThrow(/sync_gaps 实际拼作 SYNC_GAPS.*先备份该库/)
     expect(ran).toEqual([])
   })
+
+  it('v10 自恢复：旧表与临时表都不在 → 停手点名（不建空临时表、不静默产出空表）', async () => {
+    // 旧实现：先 CREATE 临时表、再撞「表不存在」。MySQL 的 DDL 隐式提交 → 临时表留在库里 →
+    // 下一次 init 把它改名成正式表 → **空表冒充有数据**（且版本推进到 10，静默）。
+    const ran: string[] = []
+    const m10 = MIGRATIONS.find((m) => m.version === 10)!
+    await expect(m10.up(execRec(ran, { presence: () => ({ kind: 'absent' }) })))
+      .rejects.toThrow(/既没有 sync_gaps 也没有 sync_gaps_v10.*先备份该库/)
+    expect(ran, '停手前不得发出任何 DDL（不得留下空临时表）').toEqual([])
+  })
 })

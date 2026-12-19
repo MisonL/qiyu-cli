@@ -1991,7 +1991,11 @@ describe('duckdb —— 事务', () => {
             sqls.push(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${type}`)
           },
           // 探测不是迁移语句（不计入多语句检查）。
-          tablePresence: async () => ({ kind: 'absent' as const }),
+          // v10 的重建路径要「旧表在、临时表不在」才走完（两种都不在 → 迁移停手点名，
+          // 后面那句多语句检查就覆盖不到 v10 的 DDL 了）。
+          tablePresence: async (table: string) => (table === 'sync_gaps'
+            ? { kind: 'table' as const, name: 'sync_gaps', type: 'BASE TABLE' }
+            : { kind: 'absent' as const }),
         }))
       for (const sql of sqls) {
         const ex = await c.extractStatements(sql)

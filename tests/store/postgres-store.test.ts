@@ -317,6 +317,119 @@ describePg('PostgreSQL Store 写路径', () => {
     }
   })
 
+  it('search_path 多 schema：迁移不得打到别的 schema 的同名表（Codex recheck25 P1）', async () => {
+    // PG 的未限定名按**整条 search_path** 解析，而目录查询只查 current_schema()：
+    // search_path = "qiyu,public" 时，旧实现的迁移会把 public 里的同名表拷走并 DROP 掉
+    // （实测：用户自己的表被静默删除、数据被拷进本 CLI 的表、init 仍报 ok:true）。
+    // 现在会话 search_path 钉到 current_schema()：未限定名只可能命中自己的对象。
+    const db = `qiyu_t_${process.pid}_${++n}`.toLowerCase()
+    const admin = await pgClient(PG_URL!)
+    await admin.query(`CREATE DATABASE ${db}`)
+    await admin.end()
+    databases.push(db)
+    const u = new URL(PG_URL!)
+    u.pathname = '/' + db
+    u.searchParams.set('options', '-c search_path=qiyu,public')
+    const cfg: StoreConfig = {
+      backend: 'postgres', path: u.toString(), readOnlyRetryMs: 5000, batchSize: 1000,
+    }
+    const setup2 = await pgClient(u.toString())
+    await setup2.query('CREATE SCHEMA qiyu')
+    await setup2.query(`CREATE TABLE public.sync_gaps (dataset text, range_start text, range_end text,
+      reason text, recorded_at text, detail text)`)
+    await setup2.query(`INSERT INTO public.sync_gaps VALUES ('user.data','0','1','kept',
+      '2026-01-01T00:00:00.000Z','用户自己的表')`)
+    await setup2.end()
+
+    // 第一次 init：CLI 的表建在 qiyu（search_path 的第一个存在的 schema）。
+    const s = await open(cfg)
+    await s.init()
+    await s.close()
+    const placed = await pgClient(u.toString())
+    const where = (await placed.query(
+      "SELECT table_schema FROM information_schema.tables WHERE table_name = 'sync_gaps' ORDER BY table_schema",
+    )).rows
+    expect(where.map((r) => (r as unknown as Record<string, unknown>)['table_schema']))
+      .toEqual(['public', 'qiyu'])
+    await placed.end()
+
+    // 造 v10 重放的前置：qiyu.sync_gaps 没了（CLI 的表被手工删过），版本退回 9；
+    // public.sync_gaps 仍在 —— 旧实现会把它拷走并删掉。
+    const edit = await pgClient(u.toString())
+    await edit.query('DROP TABLE qiyu.sync_gaps')
+    await edit.query('DELETE FROM qiyu.schema_version WHERE version = 10')
+    await edit.end()
+
+    const s2 = await open(cfg)
+    await expect(s2.init()).rejects.toThrow(/既没有 sync_gaps 也没有 sync_gaps_v10/)
+    // 用户的表必须原样还在（不被拷走、不被删）
+    const chk = await pgClient(u.toString())
+    const rows = (await chk.query('SELECT dataset, detail FROM public.sync_gaps')).rows
+    expect(rows.length, '用户自己的表不得被迁移动过').toBe(1)
+    expect(rows[0]).toEqual({ dataset: 'user.data', detail: '用户自己的表' })
+    await chk.end()
+  })
+
+  it('未限定名不得落到别的 schema：CLI 的表缺失时报错，不得静默读另一个 schema 的同名表（Codex recheck25 P1）', async () => {
+    // search_path = "qiyu,public" 时，PG 的未限定名会**逐个 schema 往后找**。
+    // 旧行为：qiyu.tags 缺失 → `SELECT COUNT(*) FROM "tags"` 命中 public.tags ——
+    // 另一个 schema 的数据被当成 CLI 自己的表读走（静默错数据）。现在会话 search_path
+    // 钉到 current_schema()，解析范围与目录范围一致 → 缺表就如实报错。
+    const db = `qiyu_t_${process.pid}_${++n}`.toLowerCase()
+    const admin = await pgClient(PG_URL!)
+    await admin.query(`CREATE DATABASE ${db}`)
+    await admin.end()
+    databases.push(db)
+    const u = new URL(PG_URL!)
+    u.pathname = '/' + db
+    u.searchParams.set('options', '-c search_path=qiyu,public')
+    const cfg: StoreConfig = {
+      backend: 'postgres', path: u.toString(), readOnlyRetryMs: 5000, batchSize: 1000,
+    }
+    const setup2 = await pgClient(u.toString())
+    await setup2.query('CREATE SCHEMA qiyu')
+    await setup2.end()
+    const s = await open(cfg)
+    await s.init()
+    await s.close()
+    const edit = await pgClient(u.toString())
+    await edit.query('DROP TABLE qiyu.tags')
+    await edit.query('CREATE TABLE public.tags (id text)')
+    await edit.query(`INSERT INTO public.tags VALUES ('别人的标签')`)
+    await edit.end()
+
+    const s2 = await open(cfg)
+    // 缺表必须报错（不得读到 public.tags 的 1 行）
+    await expect(s2.count('tags')).rejects.toThrow(/tags/)
+  })
+
+  it('同名外部表（foreign table）→ 迁移停手点名类型，不发 DROP（Codex recheck25 P1）', async () => {    // PG 的 information_schema.tables 里外部表的 table_type 是 'FOREIGN'；目录查询此前按
+    // ('BASE TABLE','VIEW') 过滤 → 探针看不见它 → 迁移对它发 DROP TABLE 只会得到
+    // 「"sync_gaps" is not a table」（PG 要求 DROP FOREIGN TABLE）的困惑报错。
+    const { cfg } = await setup()
+    const s = await open(cfg)
+    await s.init()
+    await s.close()
+    const admin = await pgClient(cfg.path)
+    await admin.query('CREATE EXTENSION IF NOT EXISTS postgres_fdw')
+    await admin.query('CREATE SERVER qiyu_fdw FOREIGN DATA WRAPPER postgres_fdw')
+    await admin.query('DROP TABLE "sync_gaps"')
+    await admin.query(`CREATE FOREIGN TABLE "sync_gaps" (dataset text, range_start text, range_end text,
+      reason text, recorded_at text, detail text) SERVER qiyu_fdw`)
+    await admin.query('DELETE FROM "schema_version" WHERE "version" = 10')
+    await admin.end()
+    const s2 = await open(cfg)
+    await expect(s2.init()).rejects
+      .toThrow(/同名但不是基表的对象 sync_gaps（实际是 sync_gaps，类型 FOREIGN）/)
+    // 外部表必须还在（没有对它发 DROP）
+    const chk = await pgClient(cfg.path)
+    const t = (await chk.query(
+      "SELECT table_type FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'sync_gaps'",
+    )).rows
+    expect(t[0]).toEqual({ table_type: 'FOREIGN' })
+    await chk.end()
+  })
+
   it('值归一：BIGINT/NUMERIC 字符串、BYTEA 0x、时间原始文本、NaN/Infinity 字符串', async () => {
     const { cfg } = await setup()
     const s = await open(cfg)

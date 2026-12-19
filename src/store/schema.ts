@@ -523,7 +523,8 @@ export const MIGRATIONS: Migration[] = [
       //   · 旧表在 + 临时表在 → 临时表是上次没跑完的残留副本（旧表数据完好）→ 丢弃重做；
       //   · 旧表不在 + 临时表在 → 已经过了「删旧表」，**数据只在临时表里** → 改名收尾
       //     （此时重做会丢数据：旧表已经没了，拷不出第二份）；
-      //   · 两者都不在 → 下面的拷贝会如实报「表不存在」，不静默产出空表。
+      //   · 两者都不在 → 没有可拷的源 → 停手点名成因（继续跑会先建空临时表再撞「表不存在」，
+      //     MySQL 上还会留下空临时表，下次 init 把它改名成正式表 = 空表冒充有数据）。
       // ⚠️ 同名但不是基表（view 等）或大小写对不上（同名却拼写不同）→ 停下来点名并给出
       // 备份/换路径动作：重建用的 DROP/RENAME 只认带引号的精确基表名，硬跑只会得到
       // 「对象类型不对 / 表不存在」的困惑报错（Codex recheck24 P2）。
@@ -546,6 +547,15 @@ export const MIGRATIONS: Migration[] = [
       if (live.kind === 'absent' && tmp.kind === 'table') {
         await exec('ALTER TABLE "sync_gaps_v10" RENAME TO "sync_gaps"')
         return
+      }
+      // ⚠️ 两张表都不在 → 重建迁移没有可拷的源（v1 一定会建 sync_gaps，所以这不是正常形态）。
+      // 继续跑会先建出空临时表、再撞「表不存在」；在 MySQL 上 DDL 隐式提交 → 临时表留在库里
+      // → 下一次 init 把它改名成正式表，**空表冒充有数据**（静默产出）。这里先停手并说清成因。
+      if (live.kind === 'absent' && tmp.kind === 'absent') {
+        throw new Error(
+          '迁移 v10（重建 sync_gaps）无法继续：当前 schema 里既没有 sync_gaps 也没有 sync_gaps_v10'
+          + '—— 重建迁移要拿旧表拷数据，这张表可能已被手工删过（或库不完整）。先备份该库，'
+          + '再人工补齐这张表；确认其中的同步数据不需要了，才可以删库重建（会丢光该库的同步数据）')
       }
       if (tmp.kind === 'table') await exec('DROP TABLE "sync_gaps_v10"')
       // ⚠️ C2-mysql：新建临时表走 exec.ddl（类型映射按后端），不再内联裸 VARCHAR DDL。

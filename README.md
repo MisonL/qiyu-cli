@@ -209,6 +209,11 @@ shell 历史与 `ps` 输出里）。它把配置写到 `~/.config/qiyu/config.js
   「PostgreSQL 权限建议」。已知边界：结果集 32 MiB 字节上限（另两个后端为流式读取，未加同款
   护栏；本护栏在结果缓冲后检查，行数已被 LIMIT 限制，单行极大值仍可能先占内存）；
   `json/jsonb` 列（仅 `--sql` 通道）按对象返回（DuckDB 为字符串形态）。
+  ⚠️ **schema 作用域**：PG 的未限定名按整条 `search_path` 解析，而本 CLI 的表建在
+  `current_schema()`（`search_path` 里第一个存在的 schema）。CLI 打开连接时会把会话
+  `search_path` 钉到 `current_schema()` —— 本 CLI 的表读写、迁移的 DROP/RENAME 只可能命中
+  自己 schema 里的对象，不会顺着 `search_path` 摸到别的 schema 的同名表（PG 的未限定名会
+  逐个 schema 往后找）。要在别的 schema 里建库，把那个 schema 放到 `search_path` 最前面。
 
 - **MySQL 后端**：`--db` / `profiles.<name>.store.path` 直接写连接串
   （`mysql://user:pass@host:3306/db`），不是文件路径；要求 **MySQL ≥ 8.0.19**（读路径依赖

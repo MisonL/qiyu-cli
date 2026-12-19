@@ -33,6 +33,23 @@
 
 ### 修复
 
+- **PostgreSQL 多 schema 时迁移会打到别的 schema 的同名表**（2026-12-20 全项目复评
+  Codex recheck25 P1）：PG 的未限定名按**整条 `search_path`** 解析，而本 CLI 的对象清单只查
+  `current_schema()` —— `search_path = "qiyu,public"` 时，v10 重建迁移的
+  `DROP TABLE "sync_gaps"` 会命中 public 里的同名表。**真 PG 16 容器实测复现**：本 CLI 自己的
+  `sync_gaps` 被手工删过（版本停在 9）后重跑 `store init` → **用户自己的 `public.sync_gaps`
+  被静默删除**、它的数据被拷进本 CLI 的 `sync_gaps`（伪装成缺口行）、`init` 仍报 `ok:true`
+  （跨 schema 删表 + 静默成功）。三处修：① 打开连接时把会话 `search_path` 钉到
+  `current_schema()` —— 未限定名只可能命中本 CLI 自己的对象（目录口径与解析口径从此同一个；
+  CLI 的表本来就在这个 schema，未限定 CREATE 也建在这里）；② PG 的对象清单不再按
+  `table_type IN ('BASE TABLE','VIEW')` 过滤 —— 外部表（`FOREIGN`）此前探针看不见，迁移会对它
+  发 DROP TABLE（PG 报「is not a table」的困惑报错）；③ v10 迁移在「旧表与临时表都不在」时
+  停手点名（继续跑会先建出空临时表再撞「表不存在」；MySQL 上 DDL 隐式提交 → 临时表留在库里
+  → 下一次 init 把它改名成正式表 = **空表冒充有数据**）。
+  回归：真 PG 容器三条（多 schema 场景下不删他库表且 init 如实报错；本 CLI 的表缺失时不得
+  静默读另一个 schema 的同名表；同名外部表停手点名类型），schema 单测一条（两张表都不在
+  → 零 DDL 停手）。均做过故障注入（去掉 search_path 钉死 / 恢复旧清单过滤 / 去掉停手分支
+  → 对应用例各自翻红）。
 - **同步任务层与引擎层的自动重试认执行标记**（2026-12-18 第四轮审计 P1）：`callPaced` 的远程
   限频重放与引擎 `isTransient` 的 `retryable` 判据此前不看 `mayHaveApplied` —— 会话导出
   （`export.session`，sync 域唯一危险端点）的 create 请求被服务端处理后返回限频或 14500 时，
