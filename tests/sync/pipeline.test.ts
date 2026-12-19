@@ -70,11 +70,14 @@ function crc32(buf: Uint8Array): number {
 }
 
 /** 单条目的 ZipCrypto 加密数据（加密头 12 字节 + deflate 密文），密码即密钥种子。
- * checkByte 缺省 = CRC 高字节（非 bit3 写法）；bit3 时按 PKWARE 约定传修改时间高字节。 */
+ * checkByte 缺省 = CRC 高字节（非 bit3 写法）；bit3 时按 PKWARE 约定传修改时间高字节。
+ * truncateCompBytes：把 deflate 密文截断到指定字节数 —— 造「压缩流中途缺尾」的坏归档
+ * （解压器会先吐出一部分输出，再报流结构错）。CD 的 csize 随之变短，其余字段不动。 */
 function encryptEntry(content: string, password: string,
-  checkByte?: number): { enc: Uint8Array; crc: number; rawLen: number } {
+  checkByte?: number, truncateCompBytes?: number): { enc: Uint8Array; crc: number; rawLen: number } {
   const raw = strToU8(content)
-  const comp = deflateSync(raw, { level: 6 })
+  const full = deflateSync(raw, { level: 6 })
+  const comp = truncateCompBytes === undefined ? full : full.subarray(0, truncateCompBytes)
   // ZipCrypto 密钥初始化与更新（PKWARE APPNOTE）—— 密钥按条目重置（标准行为）
   const keys = [0x12345678, 0x23456789, 0x34567890]
   const upd = (b: number): void => {
@@ -118,15 +121,15 @@ const le = (v: number, bytes: number): Uint8Array => {
  * 且按 PKWARE/Info-ZIP 约定把**加密头校验字节写成 DOS 修改时间高字节**（modTime=0x3A20
  * → 0x3A）——写入方在 bit3 下无法预先知道 CRC（修复批 4 #6）。数据区后补一个 12 字节
  * 数据描述符（可选记录，真实写入器会写；条目定位不得依赖它）。 */
-function makeEncryptedZip(entries: Array<{ name: string; content: string }>, password: string,
+function makeEncryptedZip(entries: Array<{ name: string; content: string; truncateCompBytes?: number }>, password: string,
   bit3 = false): Uint8Array {
   const MOD_TIME = 0x3A20   // 合成 DOS 修改时间：高字节 0x3A（≠ 任何真实 CRC 高字节的概率极高）
   const bodies: Uint8Array[] = []
   const cds: Uint8Array[] = []
   let offset = 0
-  for (const { name, content } of entries) {
+  for (const { name, content, truncateCompBytes } of entries) {
     const { enc, crc, rawLen } = encryptEntry(content, password,
-      bit3 ? ((MOD_TIME >>> 8) & 0xFF) : undefined)
+      bit3 ? ((MOD_TIME >>> 8) & 0xFF) : undefined, truncateCompBytes)
     const nameBytes = strToU8(name)
     const lfh = new Uint8Array(30 + nameBytes.length)
     lfh.set([0x50, 0x4B, 0x03, 0x04])
@@ -365,6 +368,25 @@ describe('zip 解压（密码 = appKey 前 12 字符）', () => {
     expect((await unzipPasswordZip(patched, APP_KEY, 2 * 1024 * 1024)).length).toBe(1024 * 1024)
     // 上限 4 KiB ≪ 实际解出 1 MiB → 仍须显式失败（信自报大小就会放行）
     await expect(unzipPasswordZip(patched, APP_KEY, 4 * 1024)).rejects.toThrow(/解压结果超过上限/)
+  })
+
+  it('截断的坏归档：有上限时先报上限错（证明在解压过程中就停了），无上限时才报流错（CodeRabbit recheck18 major）', async () => {
+    // recheck18 指出上一条用例只看「报出的已解出量」—— 若实现先整包解出、再报第一个
+    // 越界块，断言仍会通过，zip 炸弹的内存风险还在。本用例用**截断的 deflate 流**
+    // 造出「解压器吐出部分输出后必报流结构错」的坏归档：
+    //   · 有上限 → 必须在流错之前撞上限并停手（报「解压结果超过上限」）；
+    //   · 无上限 → 必须报流结构错（证明归档确实是坏流，上面的上限错不是夹具损坏误报）。
+    // 「先整包解出再判」的实现会先撞流错 → 有上限那半边红。
+    const big = 'A'.repeat(16 * 1024 * 1024)
+    // 压缩后约 16 KiB；截掉一半，解压器先吐约 8 MiB 再报流错（实测 Node 24 / fflate）
+    const zip = makeEncryptedZip(
+      [{ name: 'session.txt', content: big, truncateCompBytes: 8 * 1024 }], APP_KEY.slice(0, 12))
+    const capped = await unzipPasswordZip(zip, APP_KEY, 4 * 1024).then(
+      () => '意外解出', (e: unknown) => e)
+    expect(String(capped), '有上限：先撞上限、在坏流报错之前就停手').toMatch(/解压结果超过上限/)
+    const uncapped = await unzipPasswordZip(zip, APP_KEY).then(
+      () => '意外解出', (e: unknown) => e)
+    expect(String(uncapped), '无上限：坏归档必须报流结构错（自检夹具不是合法包）').not.toMatch(/解压结果超过上限/)
   })
 
   it('护栏在 inflate 过程中封顶，不是全解出来以后再判（CodeRabbit recheck17 major）', async () => {

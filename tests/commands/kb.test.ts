@@ -1151,6 +1151,39 @@ describe('kb delete', () => {
       '写请求的凭证必须是 prod 档（否则指纹与发枪指向两个租户）').toContain('appKey=pk-prod')
   })
 
+  it('读期间具名档 appKey 被改写：指纹与发枪仍用同一次解析的凭证（CodeRabbit recheck18 major）', async () => {
+    // CR-A 问：getDetail pending 期间把所选 --profile 档的 appKey 从 A 换成 B，
+    // 会不会「A 的 hash + B 的凭证发删」？答案取决于是否全程用同一个 creds 对象。
+    // 本用例直接改写该档的 appKey（比只改 defaultProfile 更尖锐：连显式档都换了身份）。
+    vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', '')
+    const writeProfile = (key: string): void => writeCredConfig({
+      profiles: { prod: { credentials: { appKey: key, appSecret: 'ps-prod' } } },
+    })
+    writeProfile('pk-prod')
+    const spy = stubRoutes((path) => {
+      if (path === WRITE_PATHS.detail) {
+        // 在 getDetail 的 await 之内改写凭证档：二次解析凭证的实现会因此拿到 beta。
+        writeProfile('bk-beta')
+        return { code: 200, data: DETAIL }
+      }
+      return { code: 200, data: [] }
+    })
+    const prodHash = computeSnapshotHash(1000001, 'prod', credentialIdentityOf('pk-prod'), [{ id: 9, data: DETAIL }])
+    const args = [...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1', '--profile', 'prod']
+    expect(await kbCommand(args)).toBe(4)
+    expect(errorOf().snapshot_hash).toBe(prodHash)
+    expect(errorOf().snapshot_hash, 'hash 不得跟随读期间改写后的 appKey')
+      .not.toBe(computeSnapshotHash(1000001, 'prod', credentialIdentityOf('bk-beta'), [{ id: 9, data: DETAIL }]))
+    out = ''; __resetBuckets()
+    writeProfile('pk-prod')
+    expect(await kbCommand([...args, '--confirm-snapshot', prodHash, '--yes'])).toBe(0)
+    const deleteIdx = pathsOf(spy).map((p, i) => (p === WRITE_PATHS.delete ? i : -1)).filter((i) => i >= 0)
+    expect(deleteIdx, '确认轮只发出一次删除').toHaveLength(1)
+    const deleteUrl = String((spy.mock.calls[deleteIdx[0] as number] as unknown[])[0])
+    expect(deleteUrl, '删除请求的 appKey 必须是 getDetail 之前选定的那一个').toContain('appKey=pk-prod')
+    expect(deleteUrl, '删除请求不得使用读期间改写后的 appKey').not.toContain('appKey=bk-beta')
+  })
+
   it('--profile 具名档成功路径：error.profile 回显、hash 与落盘 profile 绑定具名档、appKey 来自该档', async () => {
     // 环境凭证清空才能用 --profile（并存会被互斥拒绝）；此前所有用例都只走互斥分支，成功路径零覆盖。
     vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', '')
