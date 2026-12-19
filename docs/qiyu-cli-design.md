@@ -1432,6 +1432,11 @@ Version 1 的致命缺口：Agent 写 `SELECT ... FROM staff_satisfaction`，但
 > （username 为解析键、realname/nickname 歧义走候选、组名完整路径精确 + 裸叶子名全库唯一才接受）。
 > 写族的确认门禁与诚实边界见 `docs/superpowers/specs/2026-12-01-工单写命令族-design.md`；
 > 写端点响应信封从未实测（`envelope:null`），输出以 `unverified_endpoint:true` 标注。
+> **（2026-12-20 回写）候选集被读取上限截断时不猜也不取第一个**：裸叶子名的「全库唯一」要读全表
+> 才能成立，而读表有行数上限 —— 候选集读不全时唯一性结论**不成立**。此时读族（`resolve`）与写族
+> （`ticket --group`）都**拒绝判定**（`kind: usage`）并说清改法（完整 `/` 路径或数字 id），
+> 而不是把「前若干行里唯一」当成唯一目标（真 PG 实测：1001 个组时第 1001 行之后的重名组看不见，
+> 工单会被派给**错误的组**）。
 
 ### 9.5 状态码
 
