@@ -74,7 +74,8 @@
   的诊断一律带原样类型（`类型 VIEW` / `类型 FOREIGN` / `类型 VIRTUAL`），判据与清单
   都在 `store/object-kinds.ts` 一处（`nonBaseObjects` / `nonBaseObjectOf`）。
   回归：真 PG 一条（`queryObjectKinds` 保留 FOREIGN 行；`db tables` 点名「类型
-  FOREIGN」且不报「声明有而库中无」）+ DuckDB 一条（warning 点名「类型 VIEW」）。
+  FOREIGN」且不报「声明有而库中无」）+ DuckDB 两条（`db tables` / `store init` 的
+  warning 点名「类型 VIEW」）。
   故障注入两条各自翻红：清单加回类型过滤 → PG 那条红；类型标签退回「view 等」→
   PG 那条与 DuckDB 两条都红。
 - **同步命令的库配置与凭证可能来自两份不同的配置修订**
