@@ -1,4 +1,7 @@
 // src/store/schema.ts
+// 同名对象存在形态的判据与类型都在 object-kinds.ts（库内对象身份的唯一实现点）。
+import type { TablePresence } from './object-kinds.js'
+
 export type TimeColumnKind = 'iso-day' | 'iso-instant' | 'epoch-ms'
 
 export interface ColumnDef {
@@ -398,7 +401,7 @@ export interface MigrationExec {
   /** 幂等补列：DuckDB/PG 用 `ADD COLUMN IF NOT EXISTS`；SQLite 查 `pragma_table_info`；MySQL 查 `information_schema.columns`。 */
   addColumnIfMissing(table: string, column: string, type: 'VARCHAR' | 'INTEGER'): Promise<void>
   /**
-   * 表是否存在（迁移**自恢复**用）。
+   * 同名对象的存在形态（迁移**自恢复**用）。
    *
    * ⚠️ 为什么需要它（Codex recheck23 P2-3）：MySQL 的 DDL 是**隐式提交**的 ——
    * 「建临时表 → 拷数据 → 删旧表 → 改名」这类重建型迁移在中途被杀掉时，前面的 DDL 已经
@@ -406,8 +409,16 @@ export interface MigrationExec {
    * 的表，迁移正文**不知道它处在重建的哪一步**：可能只是残留副本（旧表还在、数据完好），
    * 也可能是**唯一一份数据**（旧表已删、只剩改名没做）。这两种状态的处理方式相反
    * （前者丢弃重做，后者必须改名收尾），所以迁移正文必须能问「这张表现在在不在」。
+   *
+   * ⚠️ 判据必须沿用仓内**同一套对象身份口径**（`object-kinds.ts` 的 `tablePresenceOf`，
+   * Codex recheck24 P2）：只认基表（同名 view 不算「表」），名字比较只折叠 ASCII A–Z ——
+   * 不能用 SQL 的 `lower()` 近似（那是 Unicode 折叠），也不能只看名字不看类型：同名 view
+   * 被当成「有这张表」后，迁移对它做 DROP/RENAME 只会得到「对象类型不对」的困惑报错。
+   * 大小写变体算不算同一个对象由各后端自己给口径（`quotedExactMatch`）：DuckDB/SQLite
+   * 的带引号标识符大小写不敏感（变体就是同一个对象），PG 与 MySQL（lctn=0）按精确拼写
+   * 比较（变体名既不是迁移要动的对象，也不能报「不存在」）—— 判据只有这一处实现。
    */
-  tableExists(table: string): Promise<boolean>
+  tablePresence(table: string): Promise<TablePresence>
 }
 
 /** 迁移条目：函数式（可 ALTER TABLE）。一版本一行；当前版 = MAX(version)（spec §6.2）。 */
@@ -506,20 +517,37 @@ export const MIGRATIONS: Migration[] = [
   {
     version: 10,
     up: async (exec) => {
-      // ⚠️ 自恢复（Codex recheck23 P2-3）：MySQL 的 DDL 隐式提交，重建型迁移被中途杀掉时
-      // 前面的 DDL 已经落库、回滚不回来。先问「当前处在哪一步」，再决定是丢弃残留重做、
-      // 还是改名收尾：
+      // ⚠️ 自恢复（Codex recheck23 P2-3；判定口径按 recheck24 P2 收紧）：
+      // MySQL 的 DDL 隐式提交，重建型迁移被中途杀掉时前面的 DDL 已经落库、回滚不回来。
+      // 先问「当前处在哪一步」，再决定是丢弃残留重做、还是改名收尾：
       //   · 旧表在 + 临时表在 → 临时表是上次没跑完的残留副本（旧表数据完好）→ 丢弃重做；
       //   · 旧表不在 + 临时表在 → 已经过了「删旧表」，**数据只在临时表里** → 改名收尾
       //     （此时重做会丢数据：旧表已经没了，拷不出第二份）；
       //   · 两者都不在 → 下面的拷贝会如实报「表不存在」，不静默产出空表。
-      const live = await exec.tableExists('sync_gaps')
-      const tmp = await exec.tableExists('sync_gaps_v10')
-      if (!live && tmp) {
+      // ⚠️ 同名但不是基表（view 等）或大小写对不上（同名却拼写不同）→ 停下来点名并给出
+      // 备份/换路径动作：重建用的 DROP/RENAME 只认带引号的精确基表名，硬跑只会得到
+      // 「对象类型不对 / 表不存在」的困惑报错（Codex recheck24 P2）。
+      const live = await exec.tablePresence('sync_gaps')
+      const tmp = await exec.tablePresence('sync_gaps_v10')
+      for (const [declared, p] of [['sync_gaps', live], ['sync_gaps_v10', tmp]] as const) {
+        if (p.kind === 'other') {
+          throw new Error(
+            `迁移 v10（重建 sync_gaps）无法继续：库里存在同名但不是基表的对象 ${declared}`
+            + `（实际是 ${p.name}，类型 ${p.type ?? '未知'}）—— 重建型迁移只认基表。先备份该库，`
+            + '再人工处理这个对象（或换 --db 路径重建）')
+        }
+        if (p.kind === 'conflict') {
+          throw new Error(
+            `迁移 v10（重建 sync_gaps）无法继续：库里的对象 ${declared} 实际拼作 ${p.name}`
+            + '（大小写变体，不是同一个对象名）—— 迁移的 DDL 只用带引号的精确名。先备份该库，'
+            + '再人工改名对齐（或换 --db 路径重建）')
+        }
+      }
+      if (live.kind === 'absent' && tmp.kind === 'table') {
         await exec('ALTER TABLE "sync_gaps_v10" RENAME TO "sync_gaps"')
         return
       }
-      if (tmp) await exec('DROP TABLE "sync_gaps_v10"')
+      if (tmp.kind === 'table') await exec('DROP TABLE "sync_gaps_v10"')
       // ⚠️ C2-mysql：新建临时表走 exec.ddl（类型映射按后端），不再内联裸 VARCHAR DDL。
       // 现行 sync_gaps 定义（TABLES）已是 v10 主键；这里只是把同一份定义换个名字建出来。
       await exec.ddl({ ...tableByName('sync_gaps')!, name: 'sync_gaps_v10' })

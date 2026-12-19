@@ -102,3 +102,43 @@ describe('v10 重建迁移的自恢复（Codex recheck23 P2-3）', () => {
     await s.close()
   })
 })
+
+describe('v10 自恢复的形态判据（Codex recheck24 P2）', () => {
+  it('同名 view 占住 sync_gaps_v10 → init 停手点名，一条 DDL 都没发，数据不动、版本不推进', async () => {
+    const s = await fresh()
+    await s.upsert('sync_gaps', [GAP_ROW])
+    await s.query('CREATE VIEW "sync_gaps_v10" AS SELECT * FROM "sync_gaps"')
+    await s.query('DELETE FROM "schema_version" WHERE "version" = 10')
+    await s.close()
+
+    const s2 = await createDuckDbStore(cfg, 'rw')
+    await expect(s2.init()).rejects.toThrow(/同名但不是基表的对象 sync_gaps_v10（实际是 sync_gaps_v10，类型 VIEW）/)
+    // 旧表与数据完好；view 原样还在（没有对它发 DROP/RENAME —— 旧实现正是在这里撞「对象类型不对」）
+    const rows = await s2.query('SELECT dataset, reason FROM "sync_gaps"')
+    expect(rows.rows.length).toBe(1)
+    const v = await s2.query(
+      "SELECT table_type FROM information_schema.tables WHERE table_schema = 'main' AND table_name = 'sync_gaps_v10'")
+    expect(v.rows[0]?.table_type).toBe('VIEW')
+    const sv = await s2.query('SELECT MAX(version) AS v FROM "schema_version"')
+    expect(Number(sv.rows[0]!.v), '失败不推进版本 → 下次 init 仍会重放').toBe(9)
+    await s2.close()
+  })
+
+  it('大小写变体名的残留临时表（DuckDB 里就是同一个对象）→ 仍按残留丢弃重建，不误报冲突', async () => {
+    const s = await fresh()
+    await s.upsert('sync_gaps', [GAP_ROW])
+    await s.query('CREATE TABLE "SYNC_GAPS_V10" AS SELECT * FROM "sync_gaps"')
+    await s.query('DELETE FROM "schema_version" WHERE "version" = 10')
+    await s.close()
+
+    const s2 = await createDuckDbStore(cfg, 'rw')
+    await s2.init()
+    const rows = await s2.query('SELECT dataset, reason FROM "sync_gaps"')
+    expect(rows.rows.length, '重建后不丢不重').toBe(1)
+    expect(rows.rows[0]!.reason).toBe('fetch_failed')
+    const tmp = await s2.query(
+      "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' AND table_name = 'sync_gaps_v10'")
+    expect(tmp.rows.length, '变体名残留表必须被清掉').toBe(0)
+    await s2.close()
+  })
+})

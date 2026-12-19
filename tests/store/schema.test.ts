@@ -1,6 +1,7 @@
 // tests/store/schema.test.ts
 import { describe, it, expect } from 'vitest'
 import { TABLES, MIGRATIONS, LATEST_VERSION, ddlFor, tableByName } from '../../src/store/schema.js'
+import type { TablePresence } from '../../src/store/object-kinds.js'
 
 describe('TABLES —— 表定义', () => {
   it('恰好二十五张表：v1 四张 + v3 批次六张维度表 + v5 批次九张报表表 + v6 批次两张工单表 + v7 sessions + v8 批次三张知识库表', () => {
@@ -150,9 +151,13 @@ describe('ddlFor —— 生成建表语句', () => {
 /**
  * 迁移正文的假执行器：只把**迁移发出的语句**记进 sink。
  * `exists` 模拟「库里的对象现状」（迁移自恢复用，Codex recheck23 P2-3）；
+ * `presence` 直接给形态（'other'/'conflict' 等，Codex recheck24 P2），优先于 `exists`。
  * 默认两张表都不存在 → 走「正常重建」路径。
  */
-const execRec = (sink: string[], opts: { exists?: (table: string) => boolean } = {}) => Object.assign(
+const execRec = (
+  sink: string[],
+  opts: { exists?: (table: string) => boolean; presence?: (table: string) => TablePresence } = {},
+) => Object.assign(
   async (sql: string) => { sink.push(sql) },
   {
     // DuckDB 方言的等价 SQL —— 本文件只断言迁移正文的语义序列。
@@ -164,7 +169,8 @@ const execRec = (sink: string[], opts: { exists?: (table: string) => boolean } =
       sink.push(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${type}`)
     },
     // 探测不是迁移语句，不进 sink（否则「第一条语句是什么」的断言会被探针挤掉）。
-    tableExists: async (table: string) => opts.exists?.(table) ?? false,
+    tablePresence: async (table: string): Promise<TablePresence> =>
+      opts.presence?.(table) ?? { kind: (opts.exists?.(table) ?? false) ? 'table' : 'absent' },
   },
 )
 
@@ -243,5 +249,29 @@ describe('MIGRATIONS —— 迁移', () => {
     expect(ran[0]).toMatch(/ALTER TABLE "sync_gaps_v10" RENAME TO "sync_gaps"/)
     expect(ran.some((s) => /INSERT INTO/.test(s)), '不得重跑拷贝（旧表已经没了）').toBe(false)
     expect(ran.some((s) => /DROP TABLE "sync_gaps"/.test(s)), '不得再删旧表（已经没有旧表）').toBe(false)
+  })
+
+  it('v10 自恢复：同名但不是基表（view 占位）→ 停手点名，一条 DDL 都不发（Codex recheck24 P2）', async () => {
+    // 旧实现把同名 view 数成「表在」：随后对它发 DROP/RENAME 只会得到「对象类型不对」的
+    // 困惑报错。现在必须在任何 DDL 之前停手，点名对象与类型并给出备份/换路径动作。
+    const ran: string[] = []
+    const m10 = MIGRATIONS.find((m) => m.version === 10)!
+    await expect(m10.up(execRec(ran, {
+      presence: (t) => t === 'sync_gaps_v10'
+        ? { kind: 'other', name: 'sync_gaps_v10', type: 'VIEW' }
+        : { kind: 'table', name: 'sync_gaps', type: 'BASE TABLE' },
+    }))).rejects.toThrow(/同名但不是基表的对象 sync_gaps_v10（实际是 sync_gaps_v10，类型 VIEW）.*先备份该库/)
+    expect(ran, '停手前不得发出任何 DDL').toEqual([])
+  })
+
+  it('v10 自恢复：大小写变体（精确名命不中）→ 停手点名实际拼写（Codex recheck24 P2）', async () => {
+    const ran: string[] = []
+    const m10 = MIGRATIONS.find((m) => m.version === 10)!
+    await expect(m10.up(execRec(ran, {
+      presence: (t) => t === 'sync_gaps'
+        ? { kind: 'conflict', name: 'SYNC_GAPS', type: 'BASE TABLE' }
+        : { kind: 'absent' },
+    }))).rejects.toThrow(/sync_gaps 实际拼作 SYNC_GAPS.*先备份该库/)
+    expect(ran).toEqual([])
   })
 })

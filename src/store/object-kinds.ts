@@ -40,4 +40,50 @@ export function sameObjectName(a: string, b: string): boolean {
   return foldAscii(a) === foldAscii(b)
 }
 
+/**
+ * 同名对象的存在形态（迁移自恢复用；Codex recheck23 P2-3 / recheck24 P2）。
+ *   · 'absent'  —— 当前 schema 里没有同一个对象；
+ *   · 'table'   —— 同一个对象是**基表**（重建型迁移的 COPY/DROP/RENAME 会作用在它上面）；
+ *   · 'other'   —— 同一个对象但不是基表（view 等）—— 对它发 TABLE 语句只会得到
+ *                  「对象类型不对」的困惑报错，调用方应停手并给出诊断；
+ *   · 'conflict'—— 只在**按精确名匹配标识符**的后端出现（见 `quotedExactMatch`）：
+ *                  库里只有一个大小写变体名，迁移发出的带引号 DDL 命不中它。
+ */
+export interface TablePresence {
+  kind: 'absent' | 'table' | 'other' | 'conflict'
+  /** 命中对象的原样名字（`kind === 'absent'` 时缺席）。 */
+  name?: string
+  /** 命中对象的原样类型（如 `VIEW`；`kind === 'absent'` 时缺席）—— 诊断文案用。 */
+  type?: string
+}
+
+const classify = (o: ObjectKind): TablePresence =>
+  ({ kind: isBaseTable(o) ? 'table' : 'other', name: o.name, type: o.type })
+
+/**
+ * 在对象清单里找声明名对应的对象并判定形态 —— 迁移自恢复的**唯一判据**
+ * （四个后端共用；Codex recheck24 P2：DuckDB/MySQL/PG 此前各自数
+ * `information_schema.tables` 的行数、SQLite 只认 `type = 'table'`，三方口径不一致，
+ * 且都把同名 view 当成「这张表在」）。
+ *
+ * @param quotedExactMatch 本后端**带引号的标识符**是否按精确拼写比较（迁移的 DDL 全带引号）：
+ *   · false（DuckDB、SQLite）—— 带引号也大小写不敏感（实测见 `sameObjectName`：库里建
+ *     `"TICKETS"`，`FROM "tickets"` 用的就是它）。大小写变体**就是同一个对象**，
+ *     按类型判定即可；报成冲突会把合法状态判红（过严判据，PR#76 同类教训）。
+ *   · true（PostgreSQL；MySQL 在 `lower_case_table_names=0` 时）—— `"sync_gaps"` 命不中
+ *     `SYNC_GAPS`。变体名不是迁移要动的对象，也不能报 'absent'：那样迁移会继续跑到
+ *     拷贝那步才撞出「表不存在」，看不出「库里那张同名不同拼写的表才是成因」。
+ *     精确拼写在场时优先精确（库里可能同时有 `sync_gaps` 和 `SYNC_GAPS` 两个对象）。
+ */
+export function tablePresenceOf(
+  kinds: ReadonlyArray<ObjectKind>, declared: string, quotedExactMatch: boolean,
+): TablePresence {
+  const exact = kinds.find((k) => k.name === declared)
+  if (exact !== undefined) return classify(exact)
+  const variant = kinds.find((k) => sameObjectName(k.name, declared))
+  if (variant === undefined) return { kind: 'absent' }
+  if (!quotedExactMatch) return classify(variant)
+  return { kind: 'conflict', name: variant.name, type: variant.type }
+}
+
 const foldAscii = (s: string): string => s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32))

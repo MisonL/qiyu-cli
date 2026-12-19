@@ -38,7 +38,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { realpathSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { MIGRATIONS, ddlFor, tableByName, type MigrationExec, type TableDef } from './schema.js'
-import { objectKinds, isBaseTable, sameObjectName, type ObjectKind } from './object-kinds.js'
+import { objectKinds, isBaseTable, sameObjectName, tablePresenceOf, type ObjectKind, type TablePresence } from './object-kinds.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
 import { SQLITE_OBJECT_KINDS_SQL, SQLITE_SV_COLUMNS_SQL, mapSqliteKindRows } from './catalog.js'
 import { planUpsert, upsertSql, upsertParams, assertUpsertRows } from './upsert.js'
@@ -588,12 +588,14 @@ export async function createSqliteStore(
           doExec(`ALTER TABLE "${table}" ADD COLUMN "${column}" ${type}`)
         }
       },
-      // 迁移自恢复用（Codex recheck23 P2-3）：pragma_table_list 里 main schema 的基表。
-      tableExists: async (table: string): Promise<boolean> => {
-        const rows = doQuery(
-          "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table' AND name = ?",
-          [table]).rows
-        return rows.length > 0
+      // 迁移自恢复用（Codex recheck23 P2-3 / recheck24 P2）：走仓内**同一套**对象身份口径
+      // （object-kinds.ts 的 tablePresenceOf）—— 只认基表（view/virtual/shadow 不算），
+      // 名字只折叠 ASCII A–Z。SQLite 的目录行已由 mapSqliteKindRows 折成
+      // information_schema 词汇，所以这里与另三个后端共用同一个判据函数。
+      // quotedExactMatch=false：SQLite 的带引号标识符同样大小写不敏感，`SYNC_GAPS`
+      // 就是 `sync_gaps`（报成冲突会把合法状态判红）。
+      tablePresence: async (table: string): Promise<TablePresence> => {
+        return tablePresenceOf(sqliteObjectKinds(), table, false)
       },
     },
   )

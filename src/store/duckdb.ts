@@ -13,7 +13,7 @@
 //（knowledge.categories 的驱动序 SELECT DISTINCT robot_id），不在上述 9 处内。
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { MIGRATIONS, TABLES, ddlFor, tableByName, type TableDef } from './schema.js'
-import { objectKinds, isBaseTable, sameObjectName, type ObjectKind } from './object-kinds.js'
+import { objectKinds, isBaseTable, sameObjectName, tablePresenceOf, type ObjectKind, type TablePresence } from './object-kinds.js'
 import { planUpsert, upsertSql, upsertParams } from './upsert.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
 import { retryWithBackoff, isLockError, isModuleNotFound, lockHolderInfo } from './retry.js'
@@ -1479,14 +1479,17 @@ export async function createDuckDbStore(cfg: StoreConfig, mode: StoreMode, deps:
               addColumnIfMissing: (table: string, column: string, type: 'VARCHAR' | 'INTEGER') =>
                 store.execSql(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${type}`)
                   .then(() => undefined),
-              // 迁移自恢复用（Codex recheck23 P2-3）：只问 main schema 里的对象；DuckDB 标识符
-              // 大小写不敏感，所以按 lower() 比对（与 sameObjectName 同口径）。
-              tableExists: async (table: string): Promise<boolean> => {
+              // 迁移自恢复用（Codex recheck23 P2-3 / recheck24 P2）：走仓内**同一套**对象身份
+              // 口径（object-kinds.ts 的 tablePresenceOf）—— 只认基表、名字只折叠 ASCII A–Z
+              // （不用 SQL 的 lower()：那是 Unicode 折叠）。
+              // quotedExactMatch=false：DuckDB 的带引号标识符也大小写不敏感（实测见
+              // object-kinds.ts 的 sameObjectName）—— 变体名就是同一张表/同一个 view。
+              tablePresence: async (table: string): Promise<TablePresence> => {
                 const r = await store.execSql(
-                  "SELECT COUNT(*) AS n FROM information_schema.tables "
-                  + "WHERE table_schema = 'main' AND lower(table_name) = lower(?)", [table])
-                const rows = (r as { getRowObjectsJson: () => Record<string, unknown>[] }).getRowObjectsJson()
-                return Number(rows[0]?.n ?? 0) > 0
+                  "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'main'")
+                const kinds = objectKinds((r as { getRowObjectsJson: () => Record<string, unknown>[] })
+                  .getRowObjectsJson())
+                return tablePresenceOf(kinds, table, false)
               },
             },
           )

@@ -276,6 +276,47 @@ describePg('PostgreSQL Store 写路径', () => {
     await check.end()
   })
 
+  it('v10 自恢复的形态判据：同名 view → 停手点名；大小写变体 → 报出实际拼写（Codex recheck24 P2）', async () => {
+    // ① 同名 view：旧实现按名字命中就当成「表在」，随后对 view 发 DROP TABLE/RENAME
+    //    → 只得到「对象类型不对」的困惑报错。现在必须在任何 DDL 前停手并点名。
+    {
+      const { cfg } = await setup()
+      const s = await open(cfg)
+      await s.init()
+      await s.close()
+      const admin = await pgClient(cfg.path)
+      await admin.query('CREATE VIEW "sync_gaps_v10" AS SELECT * FROM "sync_gaps"')
+      await admin.query('DELETE FROM "schema_version" WHERE "version" = 10')
+      await admin.end()
+      const s2 = await open(cfg)
+      await expect(s2.init()).rejects
+        .toThrow(/同名但不是基表的对象 sync_gaps_v10（实际是 sync_gaps_v10，类型 VIEW）/)
+      // view 原样还在（没有对它发 DROP/RENAME），版本没有推进
+      const chk = await pgClient(cfg.path)
+      const vt = (await chk.query(
+        "SELECT table_type FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'sync_gaps_v10'",
+      )).rows
+      expect(vt.length).toBe(1)
+      const sv = (await chk.query('SELECT MAX(version) AS v FROM "schema_version"')).rows
+      expect(Number((sv[0] as unknown as Record<string, unknown>)['v'])).toBe(9)
+      await chk.end()
+    }
+    // ② 大小写变体：PG 的带引号标识符按精确拼写比较 → `"sync_gaps"` 命不中 `SYNC_GAPS`，
+    //    必须在任何 DDL 前停手并报出实际拼写（不像旧实现那样撞「表不存在」）。
+    {
+      const { cfg } = await setup()
+      const s = await open(cfg)
+      await s.init()
+      await s.close()
+      const admin = await pgClient(cfg.path)
+      await admin.query('ALTER TABLE "sync_gaps" RENAME TO "SYNC_GAPS"')
+      await admin.query('DELETE FROM "schema_version" WHERE "version" = 10')
+      await admin.end()
+      const s2 = await open(cfg)
+      await expect(s2.init()).rejects.toThrow(/sync_gaps 实际拼作 SYNC_GAPS/)
+    }
+  })
+
   it('值归一：BIGINT/NUMERIC 字符串、BYTEA 0x、时间原始文本、NaN/Infinity 字符串', async () => {
     const { cfg } = await setup()
     const s = await open(cfg)

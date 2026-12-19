@@ -169,6 +169,43 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
     }
   })
 
+  it('v10 自恢复的形态判据：同名 view / 大小写变体 → init 停手点名（Codex recheck24 P2）', async () => {
+    // ① 同名 view：旧实现数 information_schema 的行数当「表在」，随后对 view 发 DROP TABLE
+    //    → 只得到「对象类型不对」的困惑报错。现在必须在任何 DDL 前停手并点名。
+    const url = await fresh()
+    expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })
+    const c = await admin(url)
+    await c.query('CREATE VIEW `sync_gaps_v10` AS SELECT * FROM `sync_gaps`')
+    await c.query('DELETE FROM schema_version WHERE version = 10')
+    await c.end()
+
+    out = ''; err = ''
+    expect(await storeCommand(['init', '--backend', 'mysql', '--db', url]), '同名 view 必须被拒').not.toBe(0)
+    expect(String((parse(out).error as Record<string, unknown>)['message'] ?? ''))
+      .toMatch(/同名但不是基表的对象 sync_gaps_v10（实际是 sync_gaps_v10，类型 VIEW）/)
+    // view 原样还在（没有对它发 DROP/RENAME），版本没有推进
+    const c2 = await admin(url)
+    const vt = (await c2.query(
+      "SELECT TABLE_TYPE AS t FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'sync_gaps_v10'",
+    )) as Array<Array<{ t: string }>>
+    expect(vt[0]?.[0]?.t).toBe('VIEW')
+    const sv = (await c2.query('SELECT MAX(version) AS v FROM schema_version')) as Array<Array<{ v: number }>>
+    expect(Number(sv[0]?.[0]?.v)).toBe(9)
+    await c2.end()
+
+    // ② 大小写变体（lctn=0：带引号的精确名命不中它）→ 停手并报出实际拼写。
+    const url2 = await fresh()
+    expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url2]))).toMatchObject({ ok: true })
+    const c3 = await admin(url2)
+    await c3.query('RENAME TABLE `sync_gaps` TO `SYNC_GAPS`')
+    await c3.query('DELETE FROM schema_version WHERE version = 10')
+    await c3.end()
+    out = ''; err = ''
+    expect(await storeCommand(['init', '--backend', 'mysql', '--db', url2]), '大小写变体必须停手').not.toBe(0)
+    expect(String((parse(out).error as Record<string, unknown>)['message'] ?? ''))
+      .toMatch(/sync_gaps 实际拼作 SYNC_GAPS/)
+  })
+
   it('读沙箱：真查询 + 拒绝集（多语句/DDL/EXPLAIN ANALYZE/OUTFILE）', async () => {
     const url = await fresh()
     expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })

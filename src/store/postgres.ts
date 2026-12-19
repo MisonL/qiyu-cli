@@ -15,7 +15,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { MIGRATIONS, ddlFor, tableByName, type MigrationExec, type TableDef } from './schema.js'
-import { objectKinds, isBaseTable, sameObjectName, type ObjectKind } from './object-kinds.js'
+import { objectKinds, isBaseTable, sameObjectName, tablePresenceOf, type ObjectKind, type TablePresence } from './object-kinds.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
 import { planUpsert, upsertSql, upsertParams, assertUpsertRows } from './upsert.js'
 import { isModuleNotFound } from './retry.js'
@@ -495,13 +495,17 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
         // PostgreSQL 原生支持 IF NOT EXISTS（与 DuckDB 同款）。
         await doExec(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${type}`)
       },
-      // 迁移自恢复用（Codex recheck23 P2-3）：只问**当前 schema**（current_schema() 跟随
-      // search_path），与 readEnabledColumn 的元数据口径一致。
-      tableExists: async (table: string): Promise<boolean> => {
-        const r = await doQuery(
-          'SELECT COUNT(*) AS n FROM information_schema.tables '
-          + 'WHERE table_schema = current_schema() AND table_name = ?', [table])
-        return Number(r.rows[0]?.n ?? 0) > 0
+      // 迁移自恢复用（Codex recheck23 P2-3 / recheck24 P2）：走仓内**同一套**对象身份口径
+      // （object-kinds.ts 的 tablePresenceOf）—— 只认基表（同名 view 不算「表」），
+      // 名字只折叠 ASCII A–Z（不用 SQL 的 lower()：那是 Unicode 折叠）。
+      // ⚠️ PG 的 information_schema.tables 里 table_type 可能是 'BASE TABLE'/'VIEW'/
+      // 'FOREIGN TABLE'/'LOCAL TEMPORARY'…；目录查询已按 'BASE TABLE'/'VIEW' 取，
+      // isBaseTable 再把 view 判成「不是基表」，迁移据此停手并点名。
+      // ⚠️ PG 的带引号标识符按**精确拼写**比较（`"sync_gaps"` 命不中 `SYNC_GAPS`）→
+      // quotedExactMatch=true：大小写变体既不是迁移要动的对象，也不能报「不存在」
+      // 让迁移继续跑到拷贝才炸 —— 报成冲突才能点名成因。
+      tablePresence: async (table: string): Promise<TablePresence> => {
+        return tablePresenceOf(await readKinds(), table, true)
       },
     },
   )

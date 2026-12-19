@@ -21,7 +21,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { MIGRATIONS, tableByName, type MigrationExec, type TableDef } from './schema.js'
-import { objectKinds, isBaseTable, sameObjectName, type ObjectKind } from './object-kinds.js'
+import { objectKinds, isBaseTable, sameObjectName, tablePresenceOf, type ObjectKind, type TablePresence } from './object-kinds.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
 import { planUpsert, assertUpsertRows, type UpsertPlan } from './upsert.js'
 import { isModuleNotFound } from './retry.js'
@@ -561,6 +561,25 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
     return foreignStoreMessage(await readIdentity(kinds), displayPath, latest)
   }
 
+  // 表名大小写口径：服务端 `lower_case_table_names`（spec M7：Linux 默认 0）。
+  //   0 → 名字按原样存、比较**区分**大小写 → 迁移的带引号精确名命不中变体名；
+  //   1 → 名字存成小写；2 → 按原样存但比较**不区分**大小写。
+  // 只有 0 需要 quotedExactMatch=true。惰性读一次（只有迁移问存在形态时才查这行）。
+  let quotedExactTableNamesCache: boolean | undefined
+  const quotedExactTableNames = async (): Promise<boolean> => {
+    if (quotedExactTableNamesCache === undefined) {
+      const raw = (await doQuery('SELECT @@lower_case_table_names AS v', [])).rows[0]?.['v']
+      const n = Number(raw)
+      if (n !== 0 && n !== 1 && n !== 2) {
+        throw new Error(
+          `无法读取 MySQL 的 lower_case_table_names（得到 ${String(raw)}）—— `
+          + '迁移无法判定表名的大小写口径；请在 MySQL 上确认 SELECT @@lower_case_table_names 的取值')
+      }
+      quotedExactTableNamesCache = n === 0
+    }
+    return quotedExactTableNamesCache
+  }
+
   const migrationExec = (): MigrationExec => Object.assign(
     async (sql: string) => { await doExec(sql) },
     {
@@ -573,13 +592,17 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
           await doExec(`ALTER TABLE "${table}" ADD COLUMN "${column}" ${mysqlColumnType(t, column, type)}`)
         }
       },
-      // 迁移自恢复用：只问**当前库**（DATABASE()）里的对象，按 ASCII 大小写不敏感同名
-      // （与 `sameObjectName` 的口径一致；SQL 层 lower() 对 ASCII 表名等价）。
-      tableExists: async (table: string): Promise<boolean> => {
-        const r = await doQuery(
-          'SELECT COUNT(*) AS n FROM information_schema.tables '
-          + 'WHERE table_schema = DATABASE() AND LOWER(table_name) = LOWER(?)', [table])
-        return Number(r.rows[0]?.n ?? 0) > 0
+      // 迁移自恢复用（Codex recheck23 P2-3 / recheck24 P2）：走仓内**同一套**对象身份口径
+      // （object-kinds.ts 的 tablePresenceOf）—— 只认基表（同名 view 不算「表」），
+      // 名字只折叠 ASCII A–Z。
+      // ⚠️ 不用 SQL 的 `LOWER(table_name) = LOWER(?)`：那是按排序规则的 Unicode 折叠，比
+      // sameObjectName 宽（MySQL 上非 ASCII 字母会被折成同名）—— 折宽了就会把 DDL
+      // 指不到的对象当成「这张表在」。
+      // ⚠️ 大小写口径由服务端 `lower_case_table_names` 决定（spec M7：Linux 默认 0）：
+      // 只有 0 下带引号的精确名命不中变体名（报 'conflict' 点名）；1 存成小写、
+      // 2 若存原样但比较不区分大小写 —— 变体名就是同一个对象，按基表判定即可。
+      tablePresence: async (table: string): Promise<TablePresence> => {
+        return tablePresenceOf(await readKinds(), table, await quotedExactTableNames())
       },
     },
   )

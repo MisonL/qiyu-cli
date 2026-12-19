@@ -217,10 +217,25 @@
   `schema_version` 又是迁移跑完才写，于是下一次 `init` 重放 v10 时只看到残留的
   `sync_gaps_v10`，要么撞「表已存在」失败，要么把数据拷进残留表。README 此前只能写
   「删掉该库重新 `store init`」（丢光同步数据）。现在迁移正文先问「当前处在哪一步」
-  （`MigrationExec.tableExists`，各方言各自的元数据查询）：旧表还在 → 残留的临时表丢弃重做；
-  旧表已删、**数据只在临时表** → 直接改名收尾（重做会丢数据，拷不出第二份）。
+  （`MigrationExec.tablePresence`，判据见 `store/object-kinds.ts` 的 `tablePresenceOf`）：旧表还在 →
+  残留的临时表丢弃重做；旧表已删、**数据只在临时表** → 直接改名收尾（重做会丢数据，拷不出第二份）。
   真 DuckDB 库上的两个中断形态都有回归用例（数据一条不少、无重复行、临时表不残留）；
-  MySQL 的同一组形态由 CI 的 `mysql:8.4` 集成用例覆盖（本机无 MySQL，未本地验证）。
+  MySQL 的同一组形态由 CI 的 `mysql:8.4` 集成用例覆盖（2026-12-19 本机真容器复验通过）。
+- **迁移自恢复的存在判据统一到「基表 + ASCII 大小写 + 各后端口径」**（2026-12-19 全项目复评
+  Codex recheck24 P2）：v10 重建迁移问「这张表现在在不在」时，四个后端此前各写一份元数据
+  查询 —— DuckDB 数 `information_schema.tables` 的行数、PG 按 `table_name = ?` 精确比对、
+  MySQL 用 SQL 的 `LOWER(table_name) = LOWER(?)`（那是 Unicode 折叠）、SQLite 只认
+  `type = 'table'`：口径各不相同，且**都把同名 view 当成「这张表在」**。迁移随后对 view
+  发 DROP/RENAME，只会得到「对象类型不对」的困惑报错（PG 的精确比对还漏掉大小写变体）。
+  现在判据收敛到唯一实现点 `store/object-kinds.ts` 的 `tablePresenceOf`：只认基表
+  （view/virtual/shadow 一律不算）、名字只折叠 ASCII A–Z，并按各后端的标识符口径区分
+  大小写变体 —— DuckDB/SQLite 的带引号标识符大小写不敏感（变体就是同一个对象，按基表
+  判定）；PG 与 MySQL（`lower_case_table_names=0`，运行时读该变量）按精确拼写比较，
+  变体名既不是迁移要动的对象、也不能报成「不存在」，一律报「大小写冲突」并点名实际拼写。
+  检测到同名 view 或大小写冲突时，迁移**在任何 DDL 之前**停手，给出备份/换 `--db` 路径
+  的动作，而不是把对象类型错误包装成「自恢复失败」。
+  回归用例：真 DuckDB 库上的同名 view（停手点名、旧数据不动、版本不推进）与大小写变体
+  残留表（仍按残留丢弃重建，不误报冲突）；PG/MySQL 真容器上的同名 view 与大小写变体。
 
 ## [0.7.3] - 2026-12-07
 
