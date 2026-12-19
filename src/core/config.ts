@@ -609,6 +609,21 @@ export function resolveProfileName(opts: {
 }
 
 /**
+ * 已读入的配置文件（**一次读取**的配对载体）。
+ *
+ * ⚠️ 为什么需要它（CodeRabbit recheck26 major）：库路径与凭证若各读一次配置，
+ * 两次读之间配置被改写（`auth login` 是原子 rename 换入）就会**配错对**：
+ * 库取自修订 A（defaultProfile=A）、凭证取自修订 B（defaultProfile=B）→
+ * 用 B 租户的凭证往 A 的库里写。调用方读一次、把这份 `loaded` 同时交给两侧，
+ * 两侧的取值就出自同一份修订。
+ */
+export interface LoadedConfig {
+  file: QiyuConfigFile
+  /** 配置文件是否存在（不存在 = 读到的空配置）。 */
+  exists: boolean
+}
+
+/**
  * 读配置里某个 profile 的块（G1：凭证与 robots 都从这里取）。
  *
  * ⚠️ 走 `loadConfigChecked` —— **权限裁决与读取同源**，否则会出现
@@ -621,15 +636,20 @@ export function resolveProfileName(opts: {
  * 走同一个 `resolveProfileName`：`QIYU_PROFILE=staging qiyu sync run --profile prod`
  * 若凭证据 env 选档、库按 flag 选档，就会拿 staging 的凭证往 prod 的库里写。
  * 优先级 flag > env > defaultProfile 由 `resolveProfileName` 保证（唯一实现）。
+ *
+ * ⚠️ `loaded` 是**同一次读取**的配对载体（见 `LoadedConfig`）：给了它就不再读文件 ——
+ * 调用方负责把两侧的取值钉在同一份修订上。⚠️ 给了 `loaded` 时本函数**不再做权限裁决**
+ * （裁决随读取同源，见上）；调用方必须自己裁决过（sync 命令族由 store 侧裁决）。
  */
 export function fileProfile(
   configPath: string = configPathFor(),
   envProfile: string | undefined = process.env.QIYU_PROFILE,
   flagProfile?: string | undefined,
+  loaded?: LoadedConfig,
 ): FileProfileResult {
   let file: QiyuConfigFile
   try {
-    file = loadConfigChecked(configPath).file
+    file = loaded?.file ?? loadConfigChecked(configPath).file
   } catch (e) {
     // 配置读不出来时只能按 flag/env 判档名（defaultProfile 也读不到）—— 空串口径与下面同源。
     const name = resolveProfileName({ flag: flagProfile, envProfile }).name
@@ -648,8 +668,9 @@ export function fileCredentials(
   configPath?: string,
   envProfile?: string,
   flagProfile?: string,
+  loaded?: LoadedConfig,
 ): FileProfileResult & { creds?: CredentialsBlock } {
-  const r = fileProfile(configPath, envProfile, flagProfile)
+  const r = fileProfile(configPath, envProfile, flagProfile, loaded)
   return r.profile?.credentials === undefined ? r : { ...r, creds: r.profile.credentials }
 }
 

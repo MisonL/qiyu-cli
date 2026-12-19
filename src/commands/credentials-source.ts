@@ -15,7 +15,7 @@
 
 import { resolveCredentials, unsetHint } from '../core/credentials.js'
 import type { Credentials } from '../core/credentials.js'
-import { fileCredentials, isWhitespaceOnly, nonEmptyValue } from '../core/config.js'
+import { fileCredentials, isWhitespaceOnly, nonEmptyValue, type LoadedConfig } from '../core/config.js'
 
 export interface CredEnv { appKey?: string; appSecret?: string }
 
@@ -161,7 +161,15 @@ export function profileFlagProblem(
  */
 export function resolveCredentialsWithLabel(
   env: CredEnv = currentCredentialEnv(),
-  opts: { configPath?: string; profile?: string; envProfile?: string } = {},
+  opts: {
+    configPath?: string; profile?: string; envProfile?: string
+    /**
+     * 已读入的配置文件（**与库路径同一次读取**的配对载体；CodeRabbit recheck26 major）。
+     * 给了它就不再读文件 —— 库路径与凭证因此出自同一份修订（默认档位在两次读之间被
+     * 改写时，不会出现「A 的库 + B 的凭证」）。
+     */
+    loaded?: LoadedConfig
+  } = {},
 ): CredResolution {
   const envKey = has(env.appKey)
   const envSecret = has(env.appSecret)
@@ -211,7 +219,7 @@ export function resolveCredentialsWithLabel(
     // （返回形状多了一个 `profileLabel`，见函数文档）。
     // `envProfile` 可注入只为测试不碰真实 `QIYU_PROFILE`（生产调用点一律走缺省）。
     const envProfile = effectiveEnvProfile
-    const r = fileCredentials(opts.configPath, envProfile, opts.profile)
+    const r = fileCredentials(opts.configPath, envProfile, opts.profile, opts.loaded)
     if (r.fatal !== undefined) {
       // 权限拒绝带 kind（config_insecure）：如实透出 —— 退出码 1、hint 点名 chmod。
       const t = r.fatal as ErrorEnvelope & { message: string }
@@ -266,7 +274,11 @@ export function resolveCredentialsWithLabel(
  */
 export function resolveCredentialsUsingFile(
   env: CredEnv = currentCredentialEnv(),
-  opts: { configPath?: string; profile?: string; envProfile?: string } = {},
+  opts: {
+    configPath?: string; profile?: string; envProfile?: string
+    /** 已读入的配置文件（与库路径同一次读取的配对载体；见 `resolveCredentialsWithLabel`）。 */
+    loaded?: LoadedConfig
+  } = {},
 ): CredOutcome {
   const r = resolveCredentialsWithLabel(env, opts)
   return r.ok ? { ok: true, creds: r.creds } : r

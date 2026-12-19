@@ -41,6 +41,7 @@ import { suggestNames } from '../query/errors.js'
 import { parseTimeArg, shanghaiIso } from '../core/time.js'
 import { resolveMonthFlags } from '../core/month.js'
 import { resolveStoreConfig, currentStoreEnv } from '../store/config.js'
+import { configPathFor, loadConfigFile, type LoadedConfig } from '../core/config.js'
 import { openStore } from '../store/index.js'
 import { TABLES, tableByName } from '../store/schema.js'
 import { resolveCredentialsUsingFile, currentCredentialEnv } from './credentials-source.js'
@@ -259,13 +260,25 @@ interface StoreFlags { db?: string; profile?: string; backend?: string }
 function resolveConfig(flags: StoreFlags): {
   path: string; backend: string; config: Parameters<typeof openStore>[0]
   profileFlag?: string; backendFlag?: string
+  /**
+   * 本次**一次读取**的配置（CodeRabbit recheck26 major）：库路径与凭证必须出自同一份
+   * 修订 —— 两次各读一次时，默认档位在两次读之间被改写（`auth login` 原子换入）会得到
+   * 「A 的库 + B 的凭证」。要发上游请求的调用方（`sync verify`）把 `loaded`/`configPath`
+   * 一起交给凭证解析。
+   */
+  loaded: LoadedConfig; configPath: string
 } {
+  const configPath = configPathFor()
+  const loaded = loadConfigFile(configPath)
   const resolved = resolveStoreConfig({
     flags,
     env: currentStoreEnv(),
+    configPath,
+    loaded,
   })
   return {
     path: redactConnString(resolved.config.path), backend: resolved.config.backend, config: resolved.config,
+    loaded, configPath,
     ...(resolved.profileFlag !== undefined ? { profileFlag: resolved.profileFlag } : {}),
     // 显式来源的后端（C2-core）：恢复命令 hint 必须回显，否则按配置默认建出错误格式的库。
     ...(resolved.backendFlag !== undefined ? { backendFlag: resolved.backendFlag } : {}),
@@ -648,7 +661,10 @@ async function syncVerify(argv: string[]): Promise<number> {
   let creds: { appKey: string; appSecret: string } | undefined
   let credError: ErrorInput | null = null
   if (needsUpstream) {
-    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile: parsed.values['--profile'] })
+    // ⚠️ 复用**同一次读取**的配置（CodeRabbit recheck26 major）：库与凭证必须同源同修订。
+    const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), {
+      profile: parsed.values['--profile'], configPath: resolved.configPath, loaded: resolved.loaded,
+    })
     if (credOutcome.ok) creds = credOutcome.creds
     else credError = credOutcome.error
   }

@@ -17,7 +17,7 @@
 //      水位不推，下次 run 从水位续跑（红线 3 钉死用例覆盖）。
 import { openStore } from '../store/index.js'
 import { resolveStoreConfig, currentStoreEnv } from '../store/config.js'
-import { fileProfile } from '../core/config.js'
+import { fileProfile, configPathFor, loadConfigFile, type LoadedConfig } from '../core/config.js'
 import { judgeId, idProblemText } from '../core/ids.js'
 import { resolveCredentialsUsingFile, currentCredentialEnv } from './credentials-source.js'
 import { RateGate } from '../sync/rate-gate.js'
@@ -433,10 +433,20 @@ export async function runSyncRun(argv: string[]): Promise<number> {
   // 而缺凭证是环境错误（auth_missing，退出码 1）。凭证侧按 `--profile` 选档后报
   // 「缺少 appKey」会把拼错的档名说成「没配凭证」—— 参数错误必须排在环境错误之前。
   let resolved
+  // ⚠️ 库路径与凭证必须来自**同一份配置修订**（CodeRabbit recheck26 major）：
+  // 两侧各读一次配置时，默认档位在两次读之间被改写（`auth login` 是原子 rename 换入）
+  // 就会得到「A 的库 + B 的凭证」—— 凭证本身有效，错误检查拦不住，于是用 B 租户的凭证
+  // 往 A 的库里写。故这里读一次，两侧共用（`loaded`）。
+  let configPath: string
+  let loadedConfig: LoadedConfig
   try {
+    configPath = configPathFor()
+    loadedConfig = loadConfigFile(configPath)
     resolved = resolveStoreConfig({
       flags: { db: flags['--db'], profile: flags['--profile'], backend: flags['--backend'] },
       env: currentStoreEnv(),
+      configPath,
+      loaded: loadedConfig,
     })
     // ⚠️ failFromTagged（不是 usageFail）：配置层会抛带 `kind: config_insecure` 的错误
     // （含凭证且权限过宽 —— 退出码 1、只能由人 chmod）。包成 usageFail 会把它降级成
@@ -444,7 +454,9 @@ export async function runSyncRun(argv: string[]): Promise<number> {
   } catch (e) { return failFromTagged(e) }
 
   // —— 凭证前置（api.ts 同族：缺凭证是环境问题 → auth_missing 退出码 1）——
-  const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), { profile: flags['--profile'] })
+  const credOutcome = resolveCredentialsUsingFile(currentCredentialEnv(), {
+    profile: flags['--profile'], configPath, loaded: loadedConfig,
+  })
   if (!credOutcome.ok) return fail(credOutcome.error)
   const creds = credOutcome.creds
 

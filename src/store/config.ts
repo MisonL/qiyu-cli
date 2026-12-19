@@ -12,13 +12,21 @@ import { homedir } from 'node:os'
 import { join, isAbsolute } from 'node:path'
 import type { BackendName, StoreConfig } from './types.js'
 import { configPathFor, loadConfigFile, checkPermissions, configHasCredentials, insecureConfigError, nonEmptyValue, resolveProfileName } from '../core/config.js'
-import type { ProfileBlock } from '../core/config.js'
+import type { LoadedConfig, ProfileBlock } from '../core/config.js'
 import { isMysqlUri, isPostgresUri } from '../core/db-uri.js'
 import { stderrDiagnostic } from '../core/stderr-notice.js'
 
 export interface StoreEnv { QIYU_DB_PATH?: string; QIYU_STORE_BACKEND?: string; QIYU_PROFILE?: string }
 export interface StoreFlags { db?: string; backend?: string; profile?: string }
-export interface ResolveOpts { flags?: StoreFlags; env?: StoreEnv; home?: string; configPath?: string }
+export interface ResolveOpts {
+  flags?: StoreFlags; env?: StoreEnv; home?: string; configPath?: string
+  /**
+   * 已读入的配置文件（**与凭证同一次读取**的配对载体；CodeRabbit recheck26 major）。
+   * 给了它就不再读文件 —— 库路径与凭证因此出自同一份修订（默认档位在两次读之间被
+   * 改写时，不会出现「A 的库 + B 的凭证」）。
+   */
+  loaded?: LoadedConfig
+}
 
 export const DEFAULTS = {
   relPath: join('.qiyu', 'duckdb', 'qiyu.duckdb'),
@@ -163,7 +171,7 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
 
   // ⚠️ 读文件与结构解析都在 core 层 —— 「未知键 / JSON 畸形 / 形态不对」的文案
   // 与 auth/api 看到的是同一份，不会出现两套口径。
-  const { file, exists: configExists } = loadConfigFile(configPath)
+  const { file, exists: configExists } = opts.loaded ?? loadConfigFile(configPath)
 
   if (configExists) {
     // ⚠️ 权限检查（spec §3.4）：文件权限过宽 → 警告；**含凭证时升级为拒绝**（G1）。
