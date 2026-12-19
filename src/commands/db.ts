@@ -30,9 +30,9 @@ import {
 } from './store-precheck.js'
 import { suggestNames, thrownToQueryExit, missingTableCauses } from '../query/errors.js'
 import { TABLES, tableByName } from '../store/schema.js'
-import type { ColumnDef, TableDef, TimeColumnKind } from '../store/schema.js'
+import type { ColumnDef, TableDef } from '../store/schema.js'
 import type { StoreConfig } from '../store/types.js'
-import { msToShanghaiIso, MAX_SHANGHAI_SAFE_MS } from '../core/time.js'
+import { msToShanghaiIso } from '../core/time.js'
 import {
   ok, fail, usageFail, failFromTagged, sanitizeControlChars, describeArgs, setPretty,
   dbTablesCommand, querySqlCommand, SQL_ARG_REPLACE_NOTE, metadataTimeoutHint,

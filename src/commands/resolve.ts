@@ -29,12 +29,10 @@
 // ⚠️ 本命令的 data 形态是**本 CLI 的契约**（不是厂商载荷透传），字段都要有图例；
 // `tests/command-legends-reverse.test.ts` 逐叶子断言，新增字段必须同步图例。
 import { TABLES } from '../store/schema.js'
-import { thrownToQueryExit, missingTableCauses } from '../query/errors.js'
-import type { SandboxSession } from '../query/sandbox.js'
+import { thrownToQueryExit } from '../query/errors.js'
 import { MAX_ROW_LIMIT, readCandidates } from '../query/sandbox.js'
 import { openGuardedSession } from './db.js'
 import { DB_PATH_HELP } from './store-flags.js'
-import { catalogObjectKinds, sameObjectName } from './store-precheck.js'
 import {
   ok, fail, usageFail, sanitizeControlChars, describeArgs, setPretty,
   storeLocationOf, metadataTimeoutHint,
@@ -46,7 +44,7 @@ import {
 import type { CommandSpec, FlagSpec } from './spec-types.js'
 import { parseValueFlags, requireFlags, ValueFlagError } from './value-flags.js'
 import {
-  type StaffRow, type GroupRef, type GroupHit, BY_VALUES, type ByValue,
+  type GroupHit, BY_VALUES, type ByValue,
   groupsOf, staffTarget, requireBaseTables, resolveStaff, resolveGroups,
   incompleteCandidatesFailure,
 } from './name-resolve.js'
