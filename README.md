@@ -211,9 +211,11 @@ shell 历史与 `ps` 输出里）。它把配置写到 `~/.config/qiyu/config.js
   `json/jsonb` 列（仅 `--sql` 通道）按对象返回（DuckDB 为字符串形态）。
   ⚠️ **schema 作用域**：PG 的未限定名按整条 `search_path` 解析，而本 CLI 的表建在
   `current_schema()`（`search_path` 里第一个存在的 schema）。CLI 打开连接时会把会话
-  `search_path` 钉到 `current_schema()` —— 本 CLI 的表读写、迁移的 DROP/RENAME 只可能命中
-  自己 schema 里的对象，不会顺着 `search_path` 摸到别的 schema 的同名表（PG 的未限定名会
-  逐个 schema 往后找）。要在别的 schema 里建库，把那个 schema 放到 `search_path` 最前面。
+  `search_path` 钉到 `current_schema()` —— **写连接与只读沙箱连接都钉**：本 CLI 的表读写、
+  迁移的 DROP/RENAME、`query --sql` 的未限定名都只可能命中自己 schema 里的对象，不会顺着
+  `search_path` 摸到别的 schema 的同名表（PG 的未限定名会逐个 schema 往后找）。
+  要在别的 schema 里建库，把那个 schema 放到 `search_path` 最前面；要跨 schema 查别的
+  schema 的表，在 SQL 里**显式写 schema 名**（`other_schema."表名"`）。
 
 - **MySQL 后端**：`--db` / `profiles.<name>.store.path` 直接写连接串
   （`mysql://user:pass@host:3306/db`），不是文件路径；要求 **MySQL ≥ 8.0.19**（读路径依赖
@@ -443,7 +445,8 @@ qiyu kb delete --robot-id <id> --knowledge-id <id>... --confirm-delete <n>
                                      批量删除标准问题（1..10 个且不重复；首次 preview 给
                                      snapshot_hash，--yes 重跑须带 --confirm-snapshot，内容或凭证身份变化会重新确认）
 qiyu resolve --name <名字> [--by auto|username|realname|nickname]
-                                     名字 → id（客服/客服组；本地库零外呼，重名返回候选不替你选）
+                                     名字 → id（客服/客服组；本地库零外呼，重名返回候选不替你选；
+                                     候选超过读取上限（10000 行）时拒绝判定、不猜也不取第一个）
 qiyu ticket search [--since T] [--until T] [--op-since T] [--op-until T] [--status n]
                                      [--template-id n] [--limit n] [--offset n] [--profile <档>]
                                      工单检索（实时；双时间轴语义校验：op 轴成对且跨度≤90 天、

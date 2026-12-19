@@ -12,6 +12,15 @@
 - 2026-12-02 C2-core、C2-read 先后交付并于 0.3.0 / 0.4.0 发布；C2-pg 为既定第四段（第三段）。
 - **红线不变**：开发与测试不向真实七鱼服务发任何请求；凭证不进 stdout（连接串密码连末四位
   也不出现）；仓库（含历史）不含企业专属信息，真实 PG 连接串只放 gitignored `private/` 或环境变量。
+- **2026-12-20 修订 D14 的 search_path 裁决**（全项目复评 recheck25 P1 / recheck26 P2）：
+  D14 原写「会话 `search_path` 不改（避免破坏用户表名解析）」，实测该口径会让本 CLI 的
+  **未限定名**解析范围宽于它自己的对象清单范围 —— PG 按整条 `search_path` 逐个 schema 往后找，
+  而本 CLI 的表建在 `current_schema()`：`search_path = "qiyu,public"` 时迁移的
+  `DROP TABLE "sync_gaps"` 会打到 public 的同名表（真 PG 实测：用户自己的表被静默删除、
+  数据被拷进本 CLI 的表、`init` 仍报 ok）。现在**写连接与只读沙箱连接都把会话 `search_path`
+  钉到 `current_schema()`**（唯一实现点 `src/core/pg-session.ts`）：解析范围与目录范围从此
+  同一个，D14 的顾虑（破坏用户表名解析）由「**显式 schema 限定**」满足 —— 跨 schema 查询
+  照旧可写 `other_schema."表名"`。D14 的 `pg_catalog.` 前缀做法不受影响（它管的是函数解析）。
 
 ## 一、目标与非目标
 
@@ -83,7 +92,7 @@
   - 极值：按比较键 `ORDER BY key LIMIT 1`（NULL 由判据键排除），返回原值。
   - JSON：`CASE WHEN pg_input_is_valid(x,'jsonb') THEN x::jsonb END` + `jsonb_each`/`jsonb_typeof`（P14，小写类型名、字符串/数值区分与 DuckDB json 一致）。
   - 目录：`information_schema` 限定 `current_schema()`；`table_type='BASE TABLE'`。
-  - **所有内建函数调用一律写 `pg_catalog.` 前缀**（`pg_catalog.pg_input_is_valid`、`pg_catalog.round`、`pg_catalog.timezone`、`pg_catalog.to_char`、`pg_catalog.jsonb_each`…）；会话 `search_path` 不改（避免破坏用户表名解析）。 | 每个 SQL 生成点经唯一方言层；三方 parity 钉住。 | 只读角色若在 `public` 建同名函数，无前缀调用可能被解析到用户函数（Codex 评审 m1）；加前缀后与 search_path 无关。 |
+  - **所有内建函数调用一律写 `pg_catalog.` 前缀**（`pg_catalog.pg_input_is_valid`、`pg_catalog.round`、`pg_catalog.timezone`、`pg_catalog.to_char`、`pg_catalog.jsonb_each`…）；会话 `search_path` 不改（避免破坏用户表名解析）—— ⚠️ **2026-12-20 修订**：会话 search_path 改为钉到 `current_schema()`（写连接与只读沙箱同款，见 §〇 修订记录）；本行的顾虑由「显式 schema 限定」满足。 | 每个 SQL 生成点经唯一方言层；三方 parity 钉住。 | 只读角色若在 `public` 建同名函数，无前缀调用可能被解析到用户函数（Codex 评审 m1）；加前缀后与 search_path 无关。 |
 | **D15** | **错误翻译**：`classifyPgError` 按 SQLSTATE 锚定：`42P01`/`42703` → usage + 候选名（复用 `suggestNames`）；`42601` → usage/query_error（SQL 语法错误）；`42883` → usage（函数不存在）；`25006`/`42501` → `sandbox_blocked`（42501 的 hint 指向最小权限清单与 `GRANT SELECT`）；`57014` → `query_timeout`；`28P01`/`3D000`/`ECONNREFUSED`/`ENOTFOUND`/超时连接 → 打开类错误（`store_not_initialized` 或网络分类，文案点名 host/db 且**不含密码**）。所有报文过 `sanitizeMessage`。 | 与 SQLite/C2-read D11 同结构；Agent 拿得到候选与可执行修法。 | `retryable` 一律 false（与另两端同口径；D8 的 BUSY 面在 PG 上主要是连接失败，按打开重试预算处理）。 |
 | **D16** | **读路径前置检查去文件化**：`statGuard` 只对文件后端生效（duckdb/sqlite）；PG 跳过。`schema_version` 探测与目录查询统一走方言（`current_schema()`）；`storeLocationOf` 对 postgres 经 `redactConnString`；`openGuardedSession` 的返回字段 `dbPath` 更名 `storeLocation`（或保留名、语义改文档），错误文案「库文件」→ 按后端分档（文件/数据库）。 | 现有四个命令文件与 precheck 都假设「路径 = 文件」。 | 文案与断言逐处更新；`db describe`/`stats` 的「未初始化」hint 指向 `store init --backend postgres`。 |
 | **D17** | **能力闸门**：`READ_SANDBOX_BACKENDS` 加入 `'postgres'`；`assertReadPathBackend` 对 mysql 继续拒绝，文案「该后端没有只读沙箱实现」。 | 唯一收口点不动。 | 无。 |

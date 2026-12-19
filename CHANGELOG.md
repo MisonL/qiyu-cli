@@ -33,6 +33,53 @@
 
 ### 修复
 
+- **名称解析在候选集被截断时把「前若干行里唯一」当成全库唯一**（2026-12-20 全项目复评
+  Codex recheck26 P1）：`resolve --name` 与 `ticket --group` 的名字解析从候选集里判断
+  「唯一 / 多个 / 没有」，而候选读取走的是沙箱的**缺省上限 1000 行**，且 `truncated` 标记被
+  直接丢弃 —— 候选集不完整时这个判断是**假结论**。**真 PostgreSQL 隔离库实测复现**：
+  1001 个组时第 1001 行之后的重名组看不见 → 裸叶子名 `support` 被当成唯一目标
+  （命中的是 `A/support`，真正重名的 `B/support` 被吞掉）→ `ticket transfer --group support`
+  的 preview 直接指向**错误的组**，加确认参数就会真的把工单派过去。
+  修法：候选读取一律**显式放大到上限（10000，`run` 允许的最大值）**并把截断标记带出来
+  （唯一实现点 `query/session.ts` 的 `readCandidates`；目录查询的 `CATALOG_ROW_LIMIT`
+  改为引用同一个上限）；**候选集不完整时拒绝给出唯一性结论** —— 读族与写族都报
+  `kind: usage`（退出码 2）并说清成因与改法（改用完整 `/` 路径或数字 id），
+  绝不静默取第一个。组成员列表另有一条同类缺陷：读取的 `truncated` 被丢弃，
+  `member_count = members.length` 会**少报** —— 现在 `member_count` 是**准确总数**
+  （截断时另跑 `COUNT(*)`），并新增 `target.members_truncated` 明说列表是否残缺。
+  回归：真 DuckDB 夹具六条（读族/写族各一条拒绝判定；完整路径仍可解析；
+  组数超过缺省上限但未超显式上限时**照常解析**（钉的是「显式放大上限」这半边）；
+  成员截断时计数准确且 `members_truncated` 为真；未截断时不得误报截断）。
+  故障注入四条各自翻红：忽略截断标记 → 三条红；退回缺省上限 → 两条红；
+  `member_count` 改回列表长度 → 一条红。
+- **PostgreSQL 读沙箱漏了 schema 固定，正常 SQL 查询会静默读别的 schema 的同名表**
+  （2026-12-20 全项目复评 Codex recheck26 P2）：写连接此前把会话 `search_path` 钉到
+  `current_schema()`，**只读沙箱的连接没有** —— 同一个库、同一个未限定表名，Store 与
+  `query --sql` 会落到**不同的对象**。**真 PG 隔离库实测复现**：`search_path=qiyu_scope,public`、
+  删掉 `qiyu_scope.tags` 并在 `public.tags` 放一行合成数据 → 只读 `Store.count('tags')`
+  如实报「表不存在」，而 `query --sql 'SELECT id FROM tags'` 却**退出码 0、返回那行合成数据、
+  零 warning**（结果被当成功查询交给 Agent）。现在写连接与读沙箱连接共用同一份固定逻辑
+  （唯一实现点 `core/pg-session.ts`），未限定名只可能命中本 CLI 自己的 schema；
+  跨 schema 查询照旧用**显式 schema 限定**表达。回归：真 PG 一条（`query --sql` 如实报错、
+  输出不含别 schema 的数据）；故障注入去掉钉死 → 该条翻红。
+- **PostgreSQL 的对象类型清单有两份，命令层继续漏掉外部表（FOREIGN）**
+  （2026-12-20 全项目复评 Codex recheck26 P2）：命令目录选择器用的清单仍按
+  `table_type IN ('BASE TABLE','VIEW')` 过滤 —— 外部表在清单里**根本不存在**，
+  `db tables` 会把它诊断成「声明有而库中无」（其缺表提示还引导重建库），与迁移侧
+  已能点名 `FOREIGN` 的行为分裂。现在 PG 的对象清单**只有一份**
+  （`store/catalog.ts` 的 `PG_OBJECT_KINDS_SQL`，不再按类型过滤），由同一个判据
+  `isBaseTable` 识别基表，外部表进类型诊断而不是消失。
+- **同步命令的库配置与凭证可能来自两份不同的配置修订**
+  （2026-12-20 全项目复评 CodeRabbit recheck26 major）：`sync run` / `sync verify`
+  此前分别读配置（一次给库定位、一次给凭证），两次读之间配置被改档就会**用 A 档的库
+  配 B 档的凭证**。现在两侧共用**同一次**配置读取的结果（`LoadedConfig` 贯穿
+  `resolveStoreConfig` 与 `resolveCredentialsUsingFile`）。回归：读次数守卫一条
+  （`vi.mock('node:fs')` 数配置文件的 `readFileSync` 次数，断言恰好 1 次）；
+  故障注入让凭证侧不共享 → 计数变 2 → 翻红。
+- **缺表恢复提示建议删库**（2026-12-20 全项目复评 Codex recheck26 P3）：v10 的
+  「两表都不在」错误此前建议「确认同步数据不要了才可删库重建」—— PG 的一个库里可能还有
+  别的 schema 的业务表，照字面删库会越过故障所在的 schema。现在改为保留完整备份 +
+  人工恢复旧表，并指向**另一个 `--db` 路径或另一个 schema** 重建，不再建议删原库。
 - **PostgreSQL 多 schema 时迁移会打到别的 schema 的同名表**（2026-12-20 全项目复评
   Codex recheck25 P1）：PG 的未限定名按**整条 `search_path`** 解析，而本 CLI 的对象清单只查
   `current_schema()` —— `search_path = "qiyu,public"` 时，v10 重建迁移的
@@ -48,8 +95,11 @@
   → 下一次 init 把它改名成正式表 = **空表冒充有数据**）。
   回归：真 PG 容器三条（多 schema 场景下不删他库表且 init 如实报错；本 CLI 的表缺失时不得
   静默读另一个 schema 的同名表；同名外部表停手点名类型），schema 单测一条（两张表都不在
-  → 零 DDL 停手）。均做过故障注入（去掉 search_path 钉死 / 恢复旧清单过滤 / 去掉停手分支
-  → 对应用例各自翻红）。
+  → 零 DDL 停手）。故障注入逐条实测（2026-12-20 复评复核，如实记录哪条会红哪条不会红）：
+  去掉 `search_path` 钉死 → **「未限定名不得落到别的 schema」那条翻红**，而**多 schema 迁移
+  那条仍绿** —— v10 的「两表皆不在」停手先一步挡住了它（钉死在那条路径上是第二道防线，
+  不是唯一一道）；恢复 PG 清单的 `table_type` 过滤 → **同名外部表那条翻红**；
+  去掉 v10 停手分支 → **schema 单测翻红**。
 - **同步任务层与引擎层的自动重试认执行标记**（2026-12-18 第四轮审计 P1）：`callPaced` 的远程
   限频重放与引擎 `isTransient` 的 `retryable` 判据此前不看 `mayHaveApplied` —— 会话导出
   （`export.session`，sync 域唯一危险端点）的 create 请求被服务端处理后返回限频或 14500 时，
