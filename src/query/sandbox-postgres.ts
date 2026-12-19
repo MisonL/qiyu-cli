@@ -511,7 +511,11 @@ function mapExecError(e: unknown, shown: string, timeoutMs: number, timeoutHint:
     })
   }
   if (code === '42P01' || code === '42703' || code === '42601' || code === '42883') {
-    // 交给 errors.ts 细化：表/列候选、语法错措辞（cause 原文）。
+    // 交给 errors.ts 细化：表/列候选、语法错措辞、函数不可见（cause 原文）。
+    // ⚠️ 42883 与 42P01/42703/42601 一起走这条路，但 errors.ts 的已分类分支里
+    // **只补算**表/列不存在与原生语法错 —— 函数不可见那一支此前**永远走不到**
+    // （`classifyDuckDbError` 见到已分类错误就早退，2026-12-20 全项目复评 recheck27 P3-5）。
+    // 补算加在 `errors.ts` 的已分类分支里（与本处同一套 cause 原文）。
     return sandboxError('usage', `查询执行失败（底层：${msg}）`, { code: 'query_error', cause: e })
   }
   if (code === '57P01' || code === '08006' || code === '08003') {

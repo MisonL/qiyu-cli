@@ -304,6 +304,29 @@ function missingNameFailure(
 }
 
 /**
+ * PG「函数不可见」的唯一文案（未包装分支与已分类分支共用）。
+ *
+ * ⚠️ 报文的成因**不是**「函数不存在」（2026-12-20 全项目复评 recheck27 P1-1 实测）：
+ * PG 对「函数不存在」与「函数不在当前 `search_path` 里」**一律**说
+ * `function X(...) does not exist`。本 CLI 把会话 `search_path` 钉到 `current_schema()`
+ * （`core/pg-session.ts`），于是当前 schema 之外的扩展函数（如装在 `public` 的
+ * pgcrypto 的 `digest`）会以这句话报错 —— **函数其实存在**，只是被移出了解析范围。
+ *
+ * ⚠️ 照原文说「函数不存在」会把 Agent 引向错误结论（改函数名、放弃调用）。报文必须
+ * 点破真实成因，并把**唯一可用的改法**说出来：显式写 schema 名。
+ *
+ * ⚠️ 这条只覆盖 PG；别的后端没有 `search_path` 概念，函数不在解析范围是字面意思上的
+ * 不存在（那条走 ⑥ 的通用「SQL 无法执行」，不在本函数范围内）。
+ */
+function pgMissingFunctionFailure(msg: string): { message: string; hint: string } {
+  return {
+    message: `SQL 引用的函数在当前 schema 的搜索路径里不可见：${msg}`,
+    hint: '本 CLI 把会话 search_path 钉到本库所在的 schema，未限定名只解析该 schema 内的对象；'
+      + '该函数若装在别的 schema，请显式写 schema 名调用（如 public.digest(...)）',
+  }
+}
+
+/**
  * 原生错误 → QueryFailure（spec §十一 分派表）。
  *
  * 分派顺序有意义：先透传已分类错误，再按原文形态分流。
@@ -341,6 +364,14 @@ export function classifyDuckDbError(e: unknown, tables: readonly TableDef[], loc
           // cause 是原生语法错时把包装语从「SQL 无法执行」纠正为「SQL 语法错误」——
           // 与未包装分支同一措辞（两条路径对同一成因说法一致）。DuckDB 与 SQLite 共用。
           f.message = `SQL 语法错误：${causeMsg}`
+        } else if (isPgMissingFunction(causeMsg)) {
+          // ⚠️ PG 函数不可见（2026-12-20 全项目复评 recheck27 P3-5）：此前这条补算
+          // **只存在于未包装分支**（④d），而 PG 沙箱把 42883 分类成 usage 并挂了 cause
+          // → 走的是本分支（已分类）→ ④d 永远走不到，文案与 hint 从落地起就没生效过。
+          // 补在这里（与 ④d 同一份文案，见 `pgMissingFunctionFailure`）才真正可达。
+          const pgFn = pgMissingFunctionFailure(causeMsg)
+          f.message = pgFn.message
+          f.hint = pgFn.hint
         }
       }
       // R11：sandbox 的执行期 catch 把 OOM 包成 internal 且（修复后）挂 cause ——
@@ -399,13 +430,11 @@ export function classifyDuckDbError(e: unknown, tables: readonly TableDef[], loc
     }
   }
 
-  // ④d PostgreSQL 函数不存在（C2-pg）：只读通道只保证内建函数。
+  // ④d PostgreSQL 函数不可见（C2-pg）：**唯一实现点**（未包装分支与已分类分支共用 ——
+  // 2026-12-20 全项目复评 recheck27 P3-5：此前它只写在未包装分支里，而 PG 沙箱把
+  // 42883 分类成 usage 并挂 cause → 走的永远是已分类分支 → 这段从落地起就是死代码）。
   if (isPgMissingFunction(msg)) {
-    return {
-      kind: 'usage', code: 'query_error', retryable: false,
-      message: `SQL 引用了不存在的函数：${msg}`,
-      hint: '检查函数名与参数类型；只读沙箱只保证 PostgreSQL 内建函数可用',
-    }
+    return { kind: 'usage', code: 'query_error', retryable: false, ...pgMissingFunctionFailure(msg) }
   }
 
   // ⑤ 未绑参：spec §十一 行 6（「SQL 语法错 / 未绑参」同归 usage/query_error）。

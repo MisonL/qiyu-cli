@@ -181,3 +181,49 @@ describePg('query --sql（postgres）：读沙箱的 schema 范围与 Store 一�
     expect(out).not.toContain('foreign_tag')
   })
 })
+
+describePg('query --sql（postgres）：函数不可见的成因要说准（2026-12-20 全项目复评 recheck27 P1-1）', () => {
+  captureIt('扩展函数在别的 schema 时，报文点破「搜索路径」而非「函数不存在」', async () => {
+    // PG 用**同一条** search_path 解析表名与函数名。本 CLI 把它钉到 current_schema() →
+    // 装在 public 的 pgcrypto digest 在未限定调用下不可见，而 PG 一律报
+    // `function digest(...) does not exist` —— 真实成因是「不在搜索路径里」，不是「不存在」。
+    // 照原文说会把 Agent 引向错误结论（改函数名 / 放弃调用），必须点破并给出显式 schema 名的改法。
+    const db = `qiyu_fn_${process.pid}_${++n}`.toLowerCase()
+    await adminQuery(PG_URL!, `CREATE DATABASE ${db}`)
+    dbs.push(db)
+    const u = new URL(PG_URL!)
+    u.pathname = '/' + db
+    u.searchParams.set('options', '-c search_path=qiyu_scope,public')
+    const url = u.toString()
+    await adminQuery(url, 'CREATE SCHEMA qiyu_scope')
+    await adminQuery(url, 'CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA public') // 装在 public
+    expect(await storeCommand(['init', '--backend', 'postgres', '--db', url])).toBe(0)
+    out = ''
+    const code = await queryCommand(['--sql', "SELECT digest('x','sha256')", '--backend', 'postgres', '--db', url])
+    expect(code, '未限定调用当前 schema 之外的函数必须失败').not.toBe(0)
+    // 报文要点破真实成因（搜索路径），而不是照抄 PG 的「does not exist」。
+    expect(out, '必须点破是搜索路径问题').toContain('搜索路径')
+    // ⚠️ 只断言「不照抄 does not exist」是不够的 —— PG 原文就含它；本 CLI 的文案把
+    // 原文嵌在报文里（给排查用），所以判据落在**本 CLI 自己那句成因**上。
+    expect(out, '不得把成因说成「函数不存在」').not.toContain('不存在的函数')
+    // 必须给出唯一可用的改法：显式写 schema 名。
+    expect(out, '必须给出显式 schema 名的改法').toContain('public.digest')
+  })
+
+  captureIt('显式写 schema 名后，同一个函数调用成功（证明函数确实存在）', async () => {
+    const db = `qiyu_fn2_${process.pid}_${++n}`.toLowerCase()
+    await adminQuery(PG_URL!, `CREATE DATABASE ${db}`)
+    dbs.push(db)
+    const u = new URL(PG_URL!)
+    u.pathname = '/' + db
+    u.searchParams.set('options', '-c search_path=qiyu_scope,public')
+    const url = u.toString()
+    await adminQuery(url, 'CREATE SCHEMA qiyu_scope')
+    await adminQuery(url, 'CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA public')
+    expect(await storeCommand(['init', '--backend', 'postgres', '--db', url])).toBe(0)
+    out = ''
+    const code = await queryCommand(['--sql', "SELECT public.digest('x','sha256') IS NOT NULL", '--backend', 'postgres', '--db', url])
+    expect(code, `显式写 schema 名后必须成功；输出：${out.slice(0, 400)}`).toBe(0)
+    expect(out).toContain('true')
+  })
+})

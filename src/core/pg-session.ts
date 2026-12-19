@@ -26,6 +26,21 @@ export type PgQuery = (sql: string) => Promise<{ rows: unknown[][] }>
  * ⚠️ `current_schema()` 为 NULL（search_path 里的 schema 都不存在）时**不改**设置 ——
  * 那种状态下建表会以「no schema has been selected to create in」失败，由调用方如实报出，
  * 不在这里猜一个 schema。
+ *
+ * ⚠️ **作用域同时管到函数与操作符**（2026-12-20 全项目复评 recheck27 P1-1 实测）：
+ * PG 用**同一条** `search_path` 解析表名、函数名与操作符名，没有分开的开关。因此钉死之后，
+ * 当前 schema 之外的扩展函数（如装在 `public` 的 pgcrypto `digest`）在**未限定调用**下
+ * 不可见 —— PG 报 `function digest(...) does not exist`，而真实成因是「不在搜索路径里」。
+ * 跨 schema 调用必须**显式写 schema 名**（`public.digest(...)`）。
+ *
+ * ⚠️ 为什么仍然要钉（作用域收窄是有代价的，代价已知且有界）：
+ * ① 本 CLI 的对象清单只查 `current_schema()`（`store/catalog.ts`）—— 不钉的话，未限定名
+ *    可能解析到别的 schema 的同名表，而清单里没有它（recheck25 P1 实测：迁移的
+ *    `DROP TABLE "sync_gaps"` 静默删掉了用户 `public` 里的同名表）；
+ * ② 目录口径与解析口径必须**同一个** —— 否则 `store status` 说「表不存在」而
+ *    `query --sql` 读得出数据，两条路径对同一个库给出不同答案（recheck26 P2）。
+ * 本 CLI 自己生成的 SQL 不受收窄影响（内建函数一律带 `pg_catalog.` 前缀，
+ * `query/dialect.ts`），受影响的只有用户自己写的 `query --sql`。
  */
 export async function pinPostgresSearchPath(query: PgQuery): Promise<void> {
   const res = await query('SELECT current_schema()')
