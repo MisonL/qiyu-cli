@@ -8,8 +8,10 @@
 //   · snapshot_hash：sha256_hex_utf8(JSON.stringify([robotId, profileLabel, credId,
 //     idsAsc.map(id => [id, canonicalJson(data)])])) —— 绑定 robotId、凭证档位标签与
 //     **凭证身份** credId（credentialIdentityOf(appKey)：域分隔 sha256，不回显/不落盘 appKey
-//     原文）。确认与 `--yes` 重跑之间换凭证/档位/来源 → 重算 hash 不符 → 退出 4 重新确认，
-//     不会把删除发到另一租户的同一 robotId；只换 appSecret 不换 appKey 视为同一应用。
+//     原文）。确认与 `--yes` 重跑之间，**appKey（凭证身份）或 profileLabel（档位标签）任一
+//     变了** → 重算 hash 不符 → 退出 4 重新确认，不会把删除发到另一租户的同一 robotId；
+//     只换 appSecret 不换 appKey 视为同一应用；在环境凭证与文件凭证之间切换来源时只有
+//     appKey 或标签因此不同才失配（同一 appKey + 同一标签 = 同一租户 → 确认继续有效）。
 //   · writeSnapshotFile：目录 0700、文件 0600、`wx` 独占创建（EEXIST 追加 -2/-3… 绝不覆盖既有
 //     恢复记录）、写完 fsync 文件（POSIX 另 fsync 父目录）；任一步失败清理残留并抛错（调用方拒发）。
 import { createHash } from 'node:crypto'

@@ -896,6 +896,8 @@ describe('kb delete', () => {
     expect(String(e.hint)).toContain('指纹绑定凭证身份')
     expect(String(e.hint)).toContain('hash 不符 → 退出 4 重新确认')
     expect(String(e.hint)).toContain('只换 QIYU_APP_SECRET 不换 appKey 视为同一应用')
+    // 限定：同一 appKey + 同一标签（同一租户）时确认继续有效，不得把合法确认也拒了（CR recheck15 F1）
+    expect(String(e.hint)).toContain('同一 appKey + 同一标签 = 同一租户 → 确认继续有效')
 
     // 无 --yes 时给了 --confirm-snapshot 也不校验（仍按 preview 处理）
     out = ''; __resetBuckets()
@@ -1013,10 +1015,31 @@ describe('kb delete', () => {
     expect(String(notes.snapshot_hash)).toContain('不回显也不落盘 appKey 原文')
     expect(String(notes.snapshot_hash)).toContain('只换 QIYU_APP_SECRET 不换 appKey 视为同一应用')
     expect(String(notes.snapshot_hash)).not.toContain('不在绑定内')
-    // 标签与实际选档同源（含 defaultProfile）→ 换档/换来源的路径也必须点名（2026-12-17 审计）
+    // 标签与实际选档同源（含 defaultProfile）→ 换档的路径也必须点名（2026-12-17 审计）
     expect(String(notes.snapshot_hash)).toContain('--profile > QIYU_PROFILE > 配置 defaultProfile > default，与实际选档同源')
-    expect(String(notes.snapshot_hash)).toContain('改配置 defaultProfile')
+    expect(String(notes.snapshot_hash)).toContain('档位标签（--profile / QIYU_PROFILE / 配置 defaultProfile）')
     expect(String(notes.snapshot_hash)).toContain('在环境凭证与文件凭证之间切换来源')
+    // 限定到「appKey 或标签变了才失配」——同一 appKey+同一标签（同租户）确认继续有效（CR recheck15 F1）
+    expect(String(notes.snapshot_hash)).toContain('只有 appKey 或标签因此不同才失配（同一 appKey + 同一标签 = 同一租户 → 确认继续有效')
+  })
+
+  it('环境凭证 ↔ 文件默认档（同一 appKey、同一标签）→ snapshot_hash 不变、确认继续有效（CR recheck15 F1）', async () => {
+    // 文案从「换来源一定失配」限定为「appKey 或标签变了才失配」的可执行答案：
+    // 预览用环境凭证 k-test（标签 default），重跑改用文件默认档但 appKey 也是 k-test ——
+    // 凭证身份与档位标签都没变（同一租户），旧 --confirm-snapshot 必须继续有效，不得误拒。
+    const expected = computeSnapshotHash(1000001, 'default', credentialIdentityOf('k-test'), [{ id: 9, data: DETAIL }])
+    let spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] }))
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1'])).toBe(4)
+    expect(errorOf().snapshot_hash).toBe(expected)
+    out = ''; __resetBuckets()
+    vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', '')
+    // 文件档同一 appKey、**不同 appSecret**：身份只取 appKey → hash 不变、旧确认仍有效
+    //（变异：把 appSecret 也掺进身份 → 本用例变红）
+    writeCredConfig({ profiles: { default: { credentials: { appKey: 'k-test', appSecret: 's-file-other' } } } })
+    spy = stubRoutes((path) => (path === WRITE_PATHS.detail ? { code: 200, data: DETAIL } : { code: 200, data: [] }))
+    expect(await kbCommand([...deleteBase, '--knowledge-id', '9', '--confirm-delete', '1',
+      '--confirm-snapshot', expected, '--yes'])).toBe(0)
+    expect(pathsOf(spy)).toEqual([WRITE_PATHS.detail, WRITE_PATHS.delete])
   })
 
   it('同标签下切换环境凭证改变 snapshot_hash（凭证身份在绑定内）→ --yes 用旧 hash 退出 4 零写（Codex recheck14 P1）', async () => {

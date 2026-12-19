@@ -274,7 +274,8 @@ async function inflateRaw(data: Uint8Array, maxBytes: number): Promise<Uint8Arra
       try { await reader.cancel() } catch { /* 已确定要抛超限错误 */ }
       throw new Error(`导出包解压结果超过上限（上限 ${(maxBytes / 1024 / 1024).toFixed(1)} MiB，` +
         `已解出 ${(len / 1024 / 1024).toFixed(1)} MiB）——疑似高压缩比异常归档（zip 炸弹）或窗口过大；` +
-        '已中止，本窗未落库。请用 `qiyu sync run sessions.export --since <起> --until <止>` 缩小窗口分批同步')
+        '已中止，本窗业务数据未落库（水位不推进，缺口照常记入）。'
+        + '请用 `qiyu sync run sessions.export --since <起> --until <止>` 缩小窗口分批同步')
     }
     chunks.push(value)
   }

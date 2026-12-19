@@ -27,14 +27,19 @@ function chunkedStream(chunks: Uint8Array[], onCancel?: () => void): ReadableStr
 }
 
 describe('导出包下载字节上限', () => {
-  it('① content-length 声明超限 → 显式失败，且不开始读 body', async () => {
-    // 判据用 bodyUsed：构造时 ReadableStream 会预拉 pull，不能拿「pull 有没有跑」当信号。
-    const resp = new Response('payload', {
+  it('① content-length 声明超限 → 显式失败，不开始读 body，且取消 body 释放连接', async () => {
+    // 判据用底层流的 cancel 回调：声明超限时我们从不读 body（不 attach reader），但仍必须
+    // 取消它以释放连接（undici 要求 consume 或 cancel —— CodeRabbit recheck15 minor）。
+    let cancelled = false
+    const stream = new ReadableStream<Uint8Array>({
+      cancel() { cancelled = true },
+    })
+    const resp = new Response(stream, {
       status: 200, headers: { 'content-length': String(MAX_ZIP_DOWNLOAD_BYTES + 1) },
     })
     vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(resp)))
     await expect(downloadZip('https://qiyukf.com/export/x.zip')).rejects.toThrow(/超过上限/)
-    expect(resp.bodyUsed, '声明超限就不该开始读 body').toBe(false)
+    expect(cancelled, '声明超限也要取消 body，别把连接挂着').toBe(true)
   })
 
   it('② 流式累计超限 → 显式失败并取消连接（不留着继续收）', async () => {

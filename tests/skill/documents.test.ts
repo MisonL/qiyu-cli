@@ -205,6 +205,21 @@ describe('skill 文档', () => {
         file: 'errors.md',
         pattern: /内容或\*\*凭证身份\/档位\*\*变化会再退出 4 给出新 hash、需重新确认/,
       },
+      // recheck15（CR minor + Codex P2 两路一致）：绑定的承诺必须带限定 —— 换来源只在
+      // appKey 或档位标签因此变化时才失配；同一 appKey + 同一标签（同一租户）确认继续
+      // 有效。只锚无条件句会让「来源切换必然失配」的过宽文案通过守卫。
+      {
+        since: 15,
+        name: 'kb delete 指纹绑定凭证身份的限定语义：SKILL.md（换来源只在 appKey/标签变化时失配）',
+        file: 'SKILL.md',
+        pattern: /只有 appKey 或标签因此不同才失配（同一 appKey \+ 同一标签 = 同一租户 → 确认继续有效）/,
+      },
+      {
+        since: 15,
+        name: 'kb delete 指纹绑定凭证身份的限定语义：errors.md（换来源但 appKey 与标签相同 = 同租户 → 确认继续有效）',
+        file: 'errors.md',
+        pattern: /在环境凭证与文件凭证之间换来源但两边 appKey 与标签相同（同一租户）则确认继续有效/,
+      },
     ]
 
     it('每个契约版本（2..当前）至少有一条结构标记，且不出现越界版本号', () => {

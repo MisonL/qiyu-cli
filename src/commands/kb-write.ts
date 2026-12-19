@@ -538,9 +538,11 @@ export function kbDeleteFieldNotes(): Record<string, string> {
       + '--yes 重跑必须原样回传为 --confirm-snapshot，'
       + '内容或凭证身份变了会重新确认。覆盖边界：只覆盖 getDetail 可见字段（含 updateTime），连 updateTime 都不变的不可见变更'
       + '（例如只改有效期窗口）检测不到，指纹只比对发送前重新读取的内容，N 次读取之间及读取后到删除请求之间的并发修改'
-      + '没有服务端版本条件可检测（API 无版本字段）。确认与 --yes 重跑之间换凭证（改 QIYU_APP_KEY、改配置 defaultProfile、'
-      + '在环境凭证与文件凭证之间切换来源、换 --profile）会因凭证身份或档位标签不同而 hash 不符 → 退出 4 重新确认，'
-      + '不会把删除发到另一租户的同一 robotId。只换 QIYU_APP_SECRET 不换 appKey 视为同一应用（身份不变，不触发重新确认）',
+      + '没有服务端版本条件可检测（API 无版本字段）。确认与 --yes 重跑之间，'
+      + '只要凭证身份（appKey）或档位标签（--profile / QIYU_PROFILE / 配置 defaultProfile）任一变了就 hash 不符 → 退出 4 重新确认，'
+      + '不会把删除发到另一租户的同一 robotId。在环境凭证与文件凭证之间切换来源时，'
+      + '只有 appKey 或标签因此不同才失配（同一 appKey + 同一标签 = 同一租户 → 确认继续有效，不会误拒合法确认）。'
+      + '只换 QIYU_APP_SECRET 不换 appKey 视为同一应用（身份不变，不触发重新确认）',
     result: '按响应形状判定重组的删除结果。仅当载荷是整数数组、无重复、数量不超过请求数且元素全部在请求 id 集合内才给 status:ok，'
       + '其余形状一律 status:unknown 并附 warning —— 绝不把未知结果报告成全部成功',
     'result.status': 'ok = 响应形状可判定（failed 是失败 id 列表，空数组 = 全部成功）。'
@@ -1041,8 +1043,10 @@ const DELETE_CONFIRM_HINT =
   + '⚠️ 指纹只比对发送前重新读取的内容：N 次读取之间以及读取后到删除请求之间的并发修改'
   + '（API 没有版本条件可检测）无法拦截，需租户侧串行维护。'
   + '⚠️ 指纹绑定凭证身份（本次实际发送所用 appKey 的 sha256 摘要；不回显也不落盘 appKey 原文）：'
-  + '确认与 --yes 重跑之间切换 QIYU_APP_KEY（含改配置 defaultProfile、在环境凭证与文件凭证之间切换来源、换 --profile）'
-  + '会因凭证身份或档位标签不同而 hash 不符 → 退出 4 重新确认，不会把删除发到另一租户的同一 robotId；'
+  + '确认与 --yes 重跑之间，只要 appKey（凭证身份）或档位标签（--profile / QIYU_PROFILE / 配置 defaultProfile）'
+  + '任一变了就 hash 不符 → 退出 4 重新确认，不会把删除发到另一租户的同一 robotId；'
+  + '在环境凭证与文件凭证之间切换来源时只有 appKey 或标签因此不同才失配'
+  + '（同一 appKey + 同一标签 = 同一租户 → 确认继续有效，不会误拒合法确认）；'
   + '只换 QIYU_APP_SECRET 不换 appKey 视为同一应用（身份不变，不触发重新确认）。'
 
 export async function kbDelete(argv: string[], usageText: string): Promise<number> {
@@ -1164,7 +1168,8 @@ export async function kbDelete(argv: string[], usageText: string): Promise<numbe
         + '—— 目标内容在确认后被修改过，或 hash 属于别的目标/档位/凭证身份（换了 appKey）。'
         + '未发出任何写请求，需要重新确认',
       hint: '把新的 error.preview / error.snapshot / error.snapshot_hash 交给人类重新确认；不要自动改用新 hash 重试。'
-        + '若本轮换了凭证或档位，先回到与预览同一套凭证再跑——否则人类批准的对象与要删的对象已经不是同一个',
+        + '若本轮换了 appKey 或档位标签（换 --profile/改 defaultProfile），先回到与预览同一套凭证和档位再跑'
+        + '——否则人类批准的对象与要删的对象已经不是同一个',
       confirmRequired: true, target: spec.id,
       preview: body, snapshot: snapshots, snapshotHash,
       ...(profileInput !== undefined ? { profile: profileInput } : {}),

@@ -122,7 +122,8 @@ const mibText = (bytes: number): string => `${(bytes / 1024 / 1024).toFixed(1)} 
 /** 超限错误：点名阶段、上限与已收字节，并给出可执行的恢复动作（缩小窗口，不是重跑同一窗）。 */
 function zipTooLarge(stage: string, limitBytes: number, gotBytes: number): Error {
   return new Error(`导出包${stage}超过上限（上限 ${mibText(limitBytes)}，${stage}约 ${mibText(gotBytes)}）` +
-    '——已中止，本窗未落库。请用 `qiyu sync run sessions.export --since <起> --until <止>` ' +
+    '——已中止，本窗业务数据未落库（水位不推进，缺口照常记入）。'
+    + '请用 `qiyu sync run sessions.export --since <起> --until <止>` ' +
     '缩小单次窗口分批同步（同窗重跑只会拿到同样大的包）')
 }
 
@@ -146,7 +147,12 @@ export async function downloadZip(url: string, maxBytes = MAX_ZIP_DOWNLOAD_BYTES
     throw new Error(`导出包下载失败：HTTP ${res.status}（链接可能已失效——重新同步即可）`)
   }
   const declared = Number(res.headers.get('content-length'))
-  if (Number.isFinite(declared) && declared > maxBytes) throw zipTooLarge('声明大小', maxBytes, declared)
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    // 声明超限：不读 body，但要取消它释放连接（undici 要求 consume 或 cancel 才能可靠释放连接；
+    // 取消失败不掩盖超限错误）—— CodeRabbit recheck15 minor
+    try { await res.body?.cancel() } catch { /* 已确定要抛超限错误 */ }
+    throw zipTooLarge('声明大小', maxBytes, declared)
+  }
   if (res.body === null) {
     const buf = new Uint8Array(await res.arrayBuffer())
     if (buf.byteLength > maxBytes) throw zipTooLarge('实收大小', maxBytes, buf.byteLength)
