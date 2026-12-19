@@ -286,8 +286,8 @@ export function resolveFieldNotes(loc?: { db?: string; profile?: string }): Reco
     'target.groups[].id': '组 id',
     'target.groups[].name': '组名（完整 `/` 路径）',
     'target.name': '组名（完整 `/` 路径）',
-    'target.member_count': '组成员数（= members.length）。⚠️ 允许为 0：'
-      + '要么该组确实无成员，要么成员表未同步（见 meta.warnings）。'
+    'target.member_count': '组成员数（能联表到 staff 记录的成员数；members 未被截断时 = members.length）。'
+      + '⚠️ 允许为 0：要么该组确实无成员，要么成员表未同步（见 meta.warnings）。'
       + '⚠️ 成员超过读取上限时它**仍然是准确总数**（另跑 COUNT 得出），而 members 只列前若干行',
     'target.members': '组成员列表（staff_group_members × staff 的联表）。'
       + '⚠️ 成员超过读取上限时这是**残缺列表**（见 target.members_truncated）',
