@@ -555,7 +555,8 @@ export const MIGRATIONS: Migration[] = [
         throw new Error(
           '迁移 v10（重建 sync_gaps）无法继续：当前 schema 里既没有 sync_gaps 也没有 sync_gaps_v10'
           + '—— 重建迁移要拿旧表拷数据，这张表可能已被手工删过（或库不完整）。先备份该库，'
-          + '再人工补齐这张表；确认其中的同步数据不需要了，才可以删库重建（会丢光该库的同步数据）')
+          + '再人工补齐这张表（从备份里恢复旧表最省事）；要重建就指向另一个 --db 路径'
+          + '（或另一个 schema），不要删掉现在这个库 —— 同一个库里可能还有别的 schema 的业务表')
       }
       if (tmp.kind === 'table') await exec('DROP TABLE "sync_gaps_v10"')
       // ⚠️ C2-mysql：新建临时表走 exec.ddl（类型映射按后端），不再内联裸 VARCHAR DDL。
