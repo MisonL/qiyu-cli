@@ -384,9 +384,12 @@ describe('zip 解压（密码 = appKey 前 12 字符）', () => {
     const capped = await unzipPasswordZip(zip, APP_KEY, 4 * 1024).then(
       () => '意外解出', (e: unknown) => e)
     expect(String(capped), '有上限：先撞上限、在坏流报错之前就停手').toMatch(/解压结果超过上限/)
-    const uncapped = await unzipPasswordZip(zip, APP_KEY).then(
+    const uncapped = unzipPasswordZip(zip, APP_KEY)
+    // 自检必须**先断言拒绝**：若将来实现把坏流当正常结束，否定断言会让夹具失效假绿。
+    await expect(uncapped, '无上限：坏归档必须被拒绝（不许静默吐出部分内容）').rejects.toThrow()
+    const uncappedErr = await uncapped.then(
       () => '意外解出', (e: unknown) => e)
-    expect(String(uncapped), '无上限：坏归档必须报流结构错（自检夹具不是合法包）').not.toMatch(/解压结果超过上限/)
+    expect(String(uncappedErr), '无上限：拒绝的成因必须是流错/CRC，而不是上限护栏').not.toMatch(/解压结果超过上限/)
   })
 
   it('护栏在 inflate 过程中封顶，不是全解出来以后再判（CodeRabbit recheck17 major）', async () => {
