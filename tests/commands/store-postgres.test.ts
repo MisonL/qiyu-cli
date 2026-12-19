@@ -5,6 +5,13 @@
 //   1. `store init --backend postgres` 仍走文件前置检查，`mkdirSync(dirname(URI))` 会在
 //      当前工作目录建出 `postgres:/<user>:<password>@host:port/` 目录（目录名含明文密码）；
 //   2. `store status` / `stats fields` 的缺表 message 直接拼了原始连接串。
+//
+// ⚠️ **环境要求**：集成批需要能**建扩展**的 PG 角色（`CREATE EXTENSION postgres_fdw`
+//   —— 外部表夹具用；PG 的非可信扩展要超级用户或相应权限）。这不是本文件新增的要求：
+//   `tests/store/postgres-store.test.ts` 的外部表迁移用例早就要求同一能力（CodeRabbit
+//   recheck27 的提问：文档里唯一的 `QIYU_TEST_PG_URL` 是 CI 的 `postgres` 超级用户，
+//   CI service 是 `postgres:16-alpine`（含 contrib）—— 都满足；本机容器同理）。
+//   这里**不**按「建扩展失败就跳过」处理：跳过会把真回归藏起来（Codex 的测试质量判据）。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { it as captureIt, captureSinks } from '../helpers/capture.js'
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
