@@ -242,6 +242,32 @@ describe('parseJsonl（Review Focus 4 钉死）', () => {
   })
 })
 
+/** 定位中央目录第一个条目的「解压后大小」字段（CD 偏移 24）与其本地头对应字段（偏移 22）。
+ * 与实现的定位路径一致：EOCD（从尾往前找签名）→ CD 起始偏移（EOCD 偏移 16）。 */
+function uncompressedSizeOffsets(zip: Uint8Array): { cd: number; local: number } {
+  const u32 = (o: number): number => (zip[o] | (zip[o + 1] << 8) | (zip[o + 2] << 16) | (zip[o + 3] << 24)) >>> 0
+  let eocd = -1
+  for (let i = zip.length - 22; i >= 0; i--) { if (u32(i) === 0x06054b50) { eocd = i; break } }
+  if (eocd < 0) throw new Error('夹具坏了：找不到 EOCD')
+  const cdStart = u32(eocd + 16)
+  if (u32(cdStart) !== 0x02014b50) throw new Error('夹具坏了：CD 记录签名不符')
+  return { cd: cdStart + 24, local: u32(cdStart + 42) + 22 }
+}
+
+/** 造假夹具：把归档自报的「解压后大小」改成 declaredBytes（其余字节一个不动）。
+ * 用于验证护栏看的是实际解出的字节，而不是写入方自报的元数据。 */
+function underreportUncompressedSize(zip: Uint8Array, declaredBytes: number): Uint8Array {
+  const out = zip.slice()
+  const at = uncompressedSizeOffsets(zip)
+  for (const o of [at.cd, at.local]) {
+    for (let k = 0; k < 4; k++) out[o + k] = (declaredBytes >>> (8 * k)) & 0xFF
+  }
+  return out
+}
+
+const readU32 = (z: Uint8Array, o: number): number =>
+  (z[o] | (z[o + 1] << 8) | (z[o + 2] << 16) | (z[o + 3] << 24)) >>> 0
+
 describe('zip 解压（密码 = appKey 前 12 字符）', () => {
   it('合成加密 zip → 解出 session.txt → parse（12 字符密码往返）', async () => {
     const zip = makeEncryptedZip([{ name: 'session.txt', content: `${JSON.stringify(SESSION_ROW)}\n${TAIL_LINE}\n` }], APP_KEY.slice(0, 12))
@@ -322,6 +348,39 @@ describe('zip 解压（密码 = appKey 前 12 字符）', () => {
     // 对照：同一包在上限充足时正常解出（护栏只拦超限，不误伤正常包）
     const text = await unzipPasswordZip(zip, APP_KEY, 2 * 1024 * 1024)
     expect(text.length).toBe(1024 * 1024)
+  })
+
+  it('上限按实际解出的字节判定，不信归档自报的大小（低报 size 元数据的 zip；CodeRabbit recheck17 major）', async () => {
+    // CodeRabbit 问：会不会拿 zip 元数据里声明的「解压后大小」当判据 —— 那样写入方把
+    // usize 谎报成 10 字节就能绕过护栏。实现只累加 inflate 实际吐出的字节，CD/本地头的
+    // 大小字段完全不读（centralDirectoryEntry 只取 crc/csize/localOffset）。
+    const big = 'A'.repeat(1024 * 1024)
+    const zip = makeEncryptedZip([{ name: 'session.txt', content: big }], APP_KEY.slice(0, 12))
+    const patched = underreportUncompressedSize(zip, 10)
+    // 自检：补丁必须真的落在两个大小字段上（落偏了本用例就退化成「普通超限」的空测试）
+    const at = uncompressedSizeOffsets(patched)
+    expect(readU32(patched, at.cd)).toBe(10)
+    expect(readU32(patched, at.local)).toBe(10)
+    // 对照：谎报大小的归档本身完好 —— 上限充足时照常解出全量（失败只可能来自护栏）
+    expect((await unzipPasswordZip(patched, APP_KEY, 2 * 1024 * 1024)).length).toBe(1024 * 1024)
+    // 上限 4 KiB ≪ 实际解出 1 MiB → 仍须显式失败（信自报大小就会放行）
+    await expect(unzipPasswordZip(patched, APP_KEY, 4 * 1024)).rejects.toThrow(/解压结果超过上限/)
+  })
+
+  it('护栏在 inflate 过程中封顶，不是全解出来以后再判（CodeRabbit recheck17 major）', async () => {
+    // 判据挪到读循环之后（先分配完整输出再比较）时这一步会解出整包 16 MiB —— 那正是
+    // zip 炸弹顶爆内存的形态。唯一的外部可观测点是错误里报出的「已解出」字节数：
+    // 必须远小于全量。阈值取全量的 1/4（4 MiB）—— zlib 的输出块远小于此，
+    // 断言不依赖具体分块大小；而「先全解出再判」的实现报出的是 16.0 MiB，必红。
+    const big = 'A'.repeat(16 * 1024 * 1024)
+    const zip = makeEncryptedZip([{ name: 'session.txt', content: big }], APP_KEY.slice(0, 12))
+    const err = await unzipPasswordZip(zip, APP_KEY, 4 * 1024).then(
+      () => '意外解出（未超限？）', (e: unknown) => String(e))
+    expect(err).toMatch(/解压结果超过上限/)
+    const m = /已解出\s+([\d.]+)\s*MiB/.exec(err)
+    expect(m, `错误里应有「已解出 N MiB」的计量：${err}`).not.toBeNull()
+    const reportedMiB = Number(m?.[1])
+    expect(reportedMiB, `已解出量应贴近 4 KiB 上限而非全量 16 MiB：${err}`).toBeLessThan(4)
   })
 })
 
