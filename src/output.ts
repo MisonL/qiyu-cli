@@ -152,8 +152,29 @@ export function setPretty(on: boolean): void {
   prettyOutput = on
 }
 
+/**
+ * C1 控制字符（U+007F–U+009F）在 JSON 文本里的等值转义 —— 全 CLI stdout 的唯一防线。
+ *
+ * `JSON.stringify` 只转义 U+0000–U+001F，**不**转义 U+007F–U+009F（C1）：其中
+ * U+009B（CSI）、U+009D（OSC）是 8 位终端控制序列引导符，原样落到 stdout 就是终端
+ * 注入面。`fail()` 的文本字段（message/hint/code/target/snapshot…）在 `fail()` 内已
+ * 经 `sanitizeMessage` 换成 `·`；但 `ok()` 的 `data` 是**外部数据**（库内值/服务端
+ * 载荷），就地替换 `·` 会改写数据的值（连 `api call` 透传都受损）—— Codex recheck22 P2
+ * 实测：`resolve` 成功输出把库里的 `u\u009b31m` 原样带出 stdout（`c2 9b 33 31 6d`），
+ * 而同一数据走歧义错误路径却已被净化成 `·31m`，同一命令两种行为。
+ * 修法：在**唯一的 JSON 输出口**把 C1 转义成 `\uXXXX`（等值编码 —— JSON 解析器读回
+ * 同一字符串，stdout 字节里不再有原始 C1 控制字节）。这样「不**改** `ok()` 全局行为
+ * （不重写 data 的值，kb 写族文档承诺的 `·` 占位契约只留在 meta.snapshot）」与
+ * 「所有命令（成功+错误）统一闭合注入面」两者同时成立，不必逐命令复制净化。
+ */
+const C1_CONTROL = /[\u007f-\u009f]/g
+function escapeC1(json: string): string {
+  // 替换值用回调（不是字符串）：`$` 序列不会被 String.replace 当替换语法吃掉。
+  return json.replace(C1_CONTROL, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
+}
+
 function write(obj: unknown): void {
-  process.stdout.write(JSON.stringify(obj, null, prettyOutput ? 2 : undefined) + '\n')
+  process.stdout.write(escapeC1(JSON.stringify(obj, null, prettyOutput ? 2 : undefined)) + '\n')
 }
 
 /**
@@ -578,9 +599,12 @@ function sanitizeDeep(value: unknown): unknown {
 
 /**
  * 成功输出里对服务端内容做与 `fail()` 同口径净化的出口（kb 写族 `meta.snapshot` 用，
- * spec §4.4/§8）：`JSON.stringify` 不转义 U+007F–U+009F（C1），`ok()` 不调 `sanitizeDeep`
- * —— 不净化的话服务端内容里的 C1 控制字符会原样进 stdout。照搬 `sanitizeDeep`
- * （键+值递归、换行/制表符保留）而不是修改 `ok()` 的全局行为。
+ * spec §4.4/§8）：`ok()` 不调 `sanitizeDeep`，kb 写族的成功 `meta.snapshot` 在传给
+ * `ok()` 前按 `fail()` 同口径把控制字符换成 `·`（图例承诺「占位符」；快照文件保留原值）。
+ * 照搬 `sanitizeDeep`（键+值递归、换行/制表符保留）而不是修改 `ok()` 的全局行为。
+ * ⚠️ 2026-12-19 校准（Codex recheck22 P2）：C1 原始字节进 stdout 的注入面现在在
+ * **write() 出口**统一闭合（等值转义成 `\uXXXX`，见 `escapeC1`）——本函数不再是防注入的
+ * 唯一防线，而是「`·` 占位」这一有损呈现契约的实现（kb 图例与之绑定）。
  */
 export function sanitizeDeepForOutput(value: unknown): unknown {
   return sanitizeDeep(value)
@@ -686,7 +710,10 @@ export function fail(error: ErrorInput): number {
   // `c2 9b 33 31 6d`（CSI 31m，终端里能改色/清屏），而同一路径在 `db describe` 的
   // hint 里是 `·31m`（被净化过）—— **同一输入两种行为**，与本项目反复修的
   // 「同一份规则复制到多处」同族。JSON.stringify **不会**转义 `\u007F-\u009F`
-  // （`\u009b` 原样输出），所以这层净化是终端注入的唯一防线。
+  // （`\u009b` 原样输出），所以这层净化是「把不受信文本换成 `·` 占位」这一呈现契约的
+  // 实现点。2026-12-19 校准（Codex recheck22 P2）：stdout 里出现原始 C1 字节的注入面
+  // 另由 `write()` 的 `escapeC1` 统一闭合（等值转义，不改写值）——这一层仍然必要：
+  // 错误文本承诺的是占位符，不是 `\u009b`。
   //
   // ⚠️ 净化**幂等**：上面三个出口已净化的消息再过一遍 `sanitizeMessage` 不变，
   // 所以这里加一层不会让它们变成双重占位。

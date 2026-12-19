@@ -305,3 +305,36 @@ describe('resolve —— 用法与存储边界', () => {
     }
   })
 })
+
+describe('resolve —— 成功输出的终端注入面（Codex recheck22 P2）', () => {
+  it('库内用户名带 C1 → stdout 无原始 C1 字节，且值原样可读回', async () => {
+    // 实测复现（Codex）：库里 username = 'u\u009b31m' 时，resolve 成功输出把原始字节
+    // c2 9b 33 31 6d 写进 stdout（U+009B = CSI，终端可改色/清屏）；而同一数据走歧义
+    // 错误路径却被 fail() 净化成 ·31m —— 同一命令两种行为。
+    // 修法在唯一 JSON 出口等值转义（不改写数据值），故解析回来的字符串必须仍是原值。
+    await seed()
+    const evil = 'u\u009b31m'
+    const s = await fresh()
+    try {
+      await s.upsert('staff', [staffRow({ id: '7001', username: evil, realname: '赵\u009d六',
+        nickname: null, role: '0', status: '1', groupInfo: null })])
+    } finally { await s.close() }
+
+    expect(await resolveCommand(['--name', evil, ...DB()])).toBe(0)
+    expect(out, 'stdout 里出现了原始 C1 控制字节').not.toMatch(/[\u0080-\u009F]/)
+    const t = data().target as Record<string, unknown>
+    expect(t.username, '值必须原样（等值转义，不改写数据）').toBe(evil)
+    expect(t.realname).toBe('赵\u009d六')
+    // 回显的入参同样是外部字节
+    expect((data().query as Record<string, unknown>).name).toBe(evil)
+  })
+
+  it('0 命中时的 warning（含回显的入参）也不带原始 C1 字节', async () => {
+    await seed()
+    const evil = '不存在\u009b31m'
+    expect(await resolveCommand(['--name', evil, ...DB()])).toBe(0)
+    expect(out, 'stdout 里出现了原始 C1 控制字节').not.toMatch(/[\u0080-\u009F]/)
+    expect(meta().not_found).toBe(true)
+    expect(String(meta().warning)).toContain('精确')
+  })
+})

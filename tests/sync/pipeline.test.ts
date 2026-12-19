@@ -243,6 +243,43 @@ describe('parseJsonl（Review Focus 4 钉死）', () => {
     expect(msg).not.toContain('1.2.3.4')
     expect(msg).not.toContain(pii)
   })
+
+  it('Codex recheck22 P2：标记后追加 JSON 行 → 形态漂移显式失败（不回显行原文）', () => {
+    // 旧实现：标记后照常收行、fixture 取最后一个 → 「末尾再放一个覆盖请求窗口的标记」
+    // 即可让声明窗口之外的行进入落库。现在标记必须是最后一个非空行。
+    const pii = JSON.stringify({ id: 2, userPhone: '13900002222' })
+    const text = `${JSON.stringify({ id: 1 })}\n${TAIL_LINE}\n${pii}\n`
+    let msg = ''
+    try {
+      parseJsonl(text)
+    } catch (e) { msg = (e as Error).message }
+    expect(msg).toMatch(/第 2 行是尾部标记行/)
+    expect(msg).toMatch(/其后第 3 行仍有内容/)
+    expect(msg).toMatch(/形态漂移/)
+    // PII 红线：错误消息不带行原文，只带行号与长度
+    expect(msg).not.toContain('13900002222')
+    expect(msg).not.toContain(pii)
+    expect(msg).toMatch(new RegExp(`该行长度 ${pii.length} 字节`))
+    // 对照：同一内容去掉标记后的 JSON 行是合法输入（证明红是标记位置造成的）
+    expect(parseJsonl(`${JSON.stringify({ id: 1 })}\n${pii}`).rows).toHaveLength(2)
+  })
+
+  it('Codex recheck22 P2：重复标记行 → 显式失败（不静默采用最后一个）', () => {
+    // 旧实现 fixture 被后一个标记覆盖：包内结构异常信号静默丢失。
+    const second = 'startTime=100,endTime=200'
+    let msg = ''
+    try {
+      parseJsonl(`${JSON.stringify({ id: 1 })}\n${TAIL_LINE}\n${second}\n`)
+    } catch (e) { msg = (e as Error).message }
+    expect(msg).toMatch(/第 2 行与第 3 行都是尾部标记行/)
+    expect(msg).toMatch(/形态漂移/)
+    // 标记行本身无 PII（两个整数时间戳），不要求「不回显」；但必须点出「只应有一行」
+    expect(msg).toMatch(/只应有一行/)
+    // 反向：单个标记 + 末尾空行仍是合法输入（真实导出形态）
+    const ok = parseJsonl(`${JSON.stringify({ id: 1 })}\n${TAIL_LINE}\n\n`)
+    expect(ok.fixture).toBe(TAIL_LINE)
+    expect(ok.rows).toEqual([{ id: 1 }])
+  })
 })
 
 /** 定位中央目录第一个条目的「解压后大小」字段（CD 偏移 24）与其本地头对应字段（偏移 22）。

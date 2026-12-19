@@ -245,6 +245,39 @@ describe('失败输出', () => {
     expect(cleaned).toEqual({ a: 'x·y', '坏·键': [{ b: '·31m' }], n: 3, nul: null, bool: false })
   })
 
+  it('write() 出口把 C1 等值转义成 \\uXXXX：成功信封的外部数据不再带原始 C1 字节（Codex recheck22 P2）', () => {
+    // 实测缺陷：ok() 不净化 data；JSON.stringify 不转义 U+007F–U+009F →
+    // resolve 成功输出把库里的 u\u009b31m 原样带出（c2 9b 33 31 6d），而同一数据的
+    // 歧义错误路径已被 fail() 净化成 ·31m — 同一命令两种行为。
+    // 修法不是就地改写 data 的值（那会改写查询结果/透传载荷），而是在唯一 JSON 出口等值转义。
+    setSkillWarning(undefined)
+    const evil = 'u\u009b31m'
+    const nested = { target: { username: evil, realname: '张\u0085三', groups: [{ name: '组\u009dA' }] } }
+    ok(nested)
+    // 断言**输出字节**里没有原始 C1（只看解析后的对象不够——JSON 里本来就是转义形式）
+    expect(out, 'stdout 里出现了原始 C1 控制字节').not.toMatch(/[\u0080-\u009F]/)
+    expect(out).toContain('\\u009b31m')
+    // 等值编码：解析回同一字符串（不是 · 替换，不改写数据的值）
+    expect(JSON.parse(out).data).toEqual(nested)
+    // --pretty 同样走 write() 出口（缩进 JSON 里的值也必须是转义形态）
+    out = ''
+    setPretty(true)
+    try { ok(nested) } finally { setPretty(false) }
+    expect(out).toMatch(/\n {2}"ok": true/)
+    expect(out, 'pretty stdout 里出现了原始 C1 控制字节').not.toMatch(/[\u0080-\u009F]/)
+    expect(JSON.parse(out).data).toEqual(nested)
+  })
+
+  it('C1 转义不误伤合法内容：字面 \\u009b 文本、引号反斜杠、CJK、代理对原样往返', () => {
+    setSkillWarning(undefined)
+    const literal = { a: '\\u009b', b: '"\\\n\t', c: '中文·符号', d: '😀👍' }
+    ok(literal)
+    expect(JSON.parse(out).data).toEqual(literal)
+    // 字面量「反斜杠 + u009b」在 JSON 里序列化为 \\u009b，不得被二次转义成别的东西
+    expect(out).toContain('\\\\u009b')
+    expect(out).not.toMatch(/[\u0080-\u009F]/)
+  })
+
   it('未设 confirmRequired 时，四个确认字段一个都不出现', () => {
     // 反向：普通业务错误里冒出 confirm_required 会让 Agent 去等一个不存在的确认。
     // ⚠️ `target` 也算确认字段 —— 它是"被拦下的接口 id"，只在 needs_confirmation 语义下

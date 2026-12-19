@@ -302,6 +302,12 @@ export function parseExportFixture(line: string): { start: number; end: number }
  * 末尾非 JSON 尾部标记行（`startTime=...,endTime=...`）跳过并置 tailSkipped=true、
  * 原文带出为 fixture（C-8：该信号此前被调用方 `void` 丢弃，任务层无从核对导出窗口）。
  * 非 JSON 且非尾行 → 显式失败（响应形态漂移必须可见，不能静默丢行）。
+ *
+ * ⚠️ 尾标记必须是**唯一且最后一个非空行**（严格状态机，Codex recheck22 P2）：此前
+ * 实现对每一行都试 `parseExportFixture`，遇到标记就覆盖 fixture 并继续收行 ——
+ * 输入 `{"id":1}\n<标记1>\n{"id":2}\n<覆盖请求窗口的标记2>` 会返回两行、fixture 取
+ * 标记 2，任务层只核对最后一个标记 → 标记之后的行绕过了窗口声明校验照常落库。
+ * 现在：看到标记后再出现任何非空行（JSON 或第二个标记）立即抛形态漂移错误。
  * ⚠️ F 中-1：错误消息**只带行号与长度，不带原文** —— session.txt 的每一行都是 PII
  *（电话/邮箱/地址/IP/CRM 备注），而错误消息会进 stdout、日志与 Agent 上下文；
  * 把行内容截 80 字符贴出去等于把 PII 抄了一份出去（仓库存放区域不可控）。
@@ -311,14 +317,29 @@ export function parseJsonl(text: string): { rows: Record<string, unknown>[]; tai
   const rows: Record<string, unknown>[] = []
   let tailSkipped = false
   let fixture: string | undefined
+  let fixtureLine = -1
   const lines = text.split('\n')
   for (let i = 0; i < lines.length; i++) {
     const s = lines[i].trim()
     if (s === '') continue
     if (parseExportFixture(s) !== null) {
+      if (tailSkipped) {
+        // 第二个标记行：导出窗口声明只允许一行（标记行只含两个整数时间戳、无 PII，行号可点名）
+        throw new Error(`session.txt 第 ${fixtureLine + 1} 行与第 ${i + 1} 行都是尾部标记行` +
+          '（导出窗口声明只应有一行、且是最后一个非空行）—— 响应形态漂移，本窗数据不落库')
+      }
       tailSkipped = true
       fixture = s
+      fixtureLine = i
       continue
+    }
+    if (tailSkipped) {
+      // 标记之后不能再有任何非空行：标记 = 导出自己声明的窗口边界，其后追加的 JSON 行
+      // 不在声明窗口内。不回显原文（PII 红线）：行号 + 字节长度足以定位。
+      throw new Error(`session.txt 第 ${fixtureLine + 1} 行是尾部标记行（导出窗口声明），` +
+        `但其后第 ${i + 1} 行仍有内容（该行长度 ${s.length} 字节）—— 标记行必须是最后一个非空行：` +
+        '响应形态漂移，标记之后的行不在导出声明的窗口内，本窗数据不落库。' +
+        '原始行内容不回显（含用户 PII），请直接查看导出文件对应行')
     }
     try {
       rows.push(JSON.parse(s) as Record<string, unknown>)
