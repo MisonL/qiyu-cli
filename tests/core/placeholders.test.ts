@@ -70,15 +70,23 @@ describe('生成式 SQL 的 LIKE 模式位（源码漂移守卫）', () => {
       const p = join(d, n)
       return statSync(p).isDirectory() ? walk(p) : p.endsWith('.ts') ? [p] : []
     })
-  /** 去掉注释成分、保留同行可执行代码：整行注释（`//`、块注释续行 `*`、未闭合的 `/*` 开头）
-   *  整行丢弃；行内 `/* … *\/` 与行尾 `// …` 只去掉注释文本本身。
-   *  ⚠️ 不能按行首前缀整行丢弃（CodeRabbit recheck27 delta 复审 minor）：`/* q *\/ const s =
-   *  '… LIKE ?'` 这类行会连代码一起删，裸占位符从守卫下逃逸。 */
+  /** 只丢**整行**注释，不碰同行代码（CodeRabbit recheck27 delta 复审两 minors 的收敛解）：
+   *  · 整行 `//` 与块注释续行 `*` → 丢弃；
+   *  · 行首 `/* … *\/` 且整行都是注释 → 丢弃；行首 `/* … *\/` 后还有代码 → 只去掉开头那段注释；
+   *  · 其它行**整行保留**。
+   *  ⚠️ 不做行尾 `//` 文本剥离：字符串里的 `https://…` 会让剥离把同一行的 `LIKE ?` 一起截掉
+   *  （复审实测漏判）；行内 `/* … *\/` 也不剥 —— 宁可对「注释里提到裸形态」的假阳性上报，
+   *  也不接受漏判（本仓库源码里的 LIKE 说明都在整行注释里）。 */
   const stripComments = (text: string): string =>
     text.split('\n').flatMap((line) => {
-      if (/^\s*\/\//.test(line) || /^\s*\*/.test(line)) return []
-      if (/^\s*\/\*/.test(line) && !line.includes('*/')) return []
-      return [line.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/, '')]
+      if (/^\s*(\/\/|\*)/.test(line)) return []
+      if (/^\s*\/\*/.test(line)) {
+        const close = line.indexOf('*/')
+        if (close === -1) return []
+        const rest = line.slice(close + 2)
+        return /[^ \t]/.test(rest) ? [rest] : []
+      }
+      return [line]
     }).join('\n')
   // 只认「LIKE + 空白 + 裸 ?」：`LIKE (?)` 的 `(` 挡住匹配，不需要负向断言；
   // 带负向断言反而放过 `WHERE ("name" LIKE ?)` 这种括号包住**谓词**的裸形态（同轮复审 minor）。
@@ -104,5 +112,8 @@ describe('生成式 SQL 的 LIKE 模式位（源码漂移守卫）', () => {
     expect(stripComments(' * 旧写法 LIKE ? ESCAPE').includes('LIKE ? ESCAPE')).toBe(false)
     // 但注释之后的同行可执行代码必须保留（整行按前缀删会漏掉这一形态）
     expect(BARE_LIKE_PLACEHOLDER.test(stripComments("/* q */ const s = 'SELECT 1 WHERE a LIKE ?'"))).toBe(true)
+    // 字符串里的 `//`（如 URL）不得让同一行被截断：`LIKE ?` 必须仍可见
+    expect(BARE_LIKE_PLACEHOLDER.test(stripComments(
+      `const sql = "SELECT * FROM t WHERE url = 'https://example.com' AND name LIKE ?"`))).toBe(true)
   })
 })
