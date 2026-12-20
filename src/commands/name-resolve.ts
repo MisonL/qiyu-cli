@@ -211,9 +211,14 @@ export async function resolveGroups(session: SandboxSession, name: string): Prom
     // SQL 侧只是**超集预筛**：SQLite/MySQL 的 LIKE 默认大小写不敏感，精确判据仍是下面
     // JS 的 `endsWith('/' + leaf)`（区分大小写）。转义符用 `!`（四个后端都支持
     // `ESCAPE '!'`；不用反斜杠，免得撞 MySQL 的字符串转义）。
+    // ⚠️ 模式位写成 `(?)` 而不是裸 `?`：PG 的 `?` → `$n` 翻译器（core/placeholders.ts）
+    // 会把「左邻与右邻都是操作数形态」的 `?` 当作 JSONB 运算符保留 —— `LIKE ? ESCAPE`
+    // 正好两边都是字母，裸写会让字面 `?` 进 SQL（真 PG 上实测 `type "escape" does not
+    // exist`）。加括号后 `?` 右邻是 `)`，翻译器无需任何关键字例外；`ESCAPE` 作用于
+    // 括号内的模式表达式，语义不变（PG/MySQL 真容器实测）。
     const all = await readCandidates<GroupRef>(
       session,
-      `SELECT "id", "name" FROM "staff_groups" WHERE "name" LIKE ? ESCAPE '!' ORDER BY "id"`,
+      `SELECT "id", "name" FROM "staff_groups" WHERE "name" LIKE (?) ESCAPE '!' ORDER BY "id"`,
       [leafSuffixLikePattern(leaf)],
     )
     incomplete ||= all.truncated

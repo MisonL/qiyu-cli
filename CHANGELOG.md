@@ -57,13 +57,13 @@
   `WHERE "name" LIKE ? ESCAPE '!'`。`core/placeholders.ts` 的「中缀操作数之间视为 JSONB 运算符」
   启发式在这里同时看到左邻 `LIKE` 的 E 与右邻 `ESCAPE` 的 E —— 占位符被原样留成字面 `?`，PG 收到
   后报 `type "escape" does not exist`，`resolve --name`（组名分支）与读路径 parity 整组失败。
-  现在按**左邻上下文**判定：`?` 的前一个词是 `LIKE`/`ILIKE` 时是模式位、必按占位符翻译（后接
-  `ESCAPE`、`AND` 等都不影响）；其余「操作数 ? 操作数」仍按 JSONB 运算符保留（`payload ? 'k'`
-  的原契约不变）。判据刻意不认「后一个词是 ESCAPE」——`ESCAPE` 是合法未加引号列名、`escape$key`
-  这类含 `$` 的标识符也以 escape 开头，按后词破例会把 `payload ? escape` 改写成参数。回归：
-  `placeholders.test.ts` 新增五条（`LIKE ? ESCAPE`、小写 `escape`、`LIKE ? AND` 家族、`payload ?
-  escape`、`payload ? escape$key`）+ 真 PG 上 `resolve --name` 恢复退出 0（`resolve-postgres.test.ts`
-  与 parity 此前就是该缺陷的端到端红例，合并批实测红、修复后 86/86 全绿）。
+  修法不是给翻译器加关键字例外（那样要按 LIKE 上下文判、还得处理限定名/行注释/非 ASCII 标识符
+  一族边界 —— 三轮复审各补一条都能再找出下一角），而是让**生成式 SQL 自己消歧**：模式位写成
+  `LIKE (?) ESCAPE '!'`，`?` 右邻是 `)`，翻译器按原契约（中缀操作数形态才视为 JSONB 运算符）
+  直接翻译，`core/placeholders.ts` 回到无例外的单一规则；`ESCAPE` 作用于括号内的模式表达式，
+  语义不变（PG/MySQL 真容器实测）。回归：真 PG 上 `resolve --name` 恢复退出 0
+  （`resolve-postgres.test.ts` 与 parity 此前就是该缺陷的端到端红例，合并批实测红、修复后
+  86/86 全绿）；DuckDB/SQLite/MySQL 的叶子匹配沿用既有回归。
 - **`store status` / `store init` 与 `db tables` 对同一个库给出互相矛盾的答案，四后端对象口径不一致**
   （2026-12-20 全项目复评 recheck27：Codex 独立评审 F1/F2/F3/F6/F7/F8 + Orca P2-2 + 《独立审查#1》P2-3）：
   写路径 `store.tables()`（PG 按 `table_type='BASE TABLE'` 过滤、DuckDB 不过滤）与命令层
