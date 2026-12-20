@@ -29,8 +29,9 @@ import { redactConnString } from '../core/db-uri.js'
 import { homedir } from 'node:os'
 import { mkdirSync, writeFileSync, rmSync, chmodSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { statGuard, schemaVersionMissing, nonBaseObjects, nonBaseTypeLabel, sameObjectName } from './store-precheck.js'
-import { queryObjectKinds, querySchemaVersionColumns } from '../store/catalog.js'
+import { statGuard, schemaVersionMissing, nonBaseObjects, nonBaseTypeLabel, sameNameUnder } from './store-precheck.js'
+import { queryObjectKinds, querySchemaVersionColumns, exactNamesOfStore } from '../store/catalog.js'
+import { objectKinds, findSchemaVersionKind } from '../store/object-kinds.js'
 import { SYNC_TASKS, taskById, UNSUPPORTED_DATASETS } from '../sync/registry.js'
 import { listGaps, listWatermarks, readWatermark } from '../sync/state.js'
 import type { SyncTask } from '../sync/types.js'
@@ -296,13 +297,19 @@ async function openRo(
     store = await openStore(config, 'ro')
   } catch (e) { return { code: thrownToExit(e, profileFlag, backendFlag) } }
   try {
-    const names = await store.tables()
+    // ⚠️ 与 `store status` / `db tables` 同一份对象清单（Codex recheck27 F1）：`store.tables()`
+    // 在 PG/MySQL/SQLite 上是按类型过滤的写路径清单，view 占名会被判成「缺表」。
+    const kindRows = await queryObjectKinds(store, config.backend)
+    const exact = await exactNamesOfStore(store, config.backend)
+    const names = kindRows.map((r) => String(r.table_name))
     // ⚠️ 表名不是身份证明（2026-11-07 审查实测）：他人工具的 schema_version 可能没有
     // version 列 —— 只认表名会让后续查询落 internal，把「不是本 CLI 的库」说成损坏。
-    const versionColumns = names.some((n) => sameObjectName('schema_version', n))
-      ? await querySchemaVersionColumns(store, config.backend)
+    // 精确拼写优先 + 按实际对象名查列（Codex recheck27 F2/F3）。
+    const svKind = findSchemaVersionKind(objectKinds(kindRows), exact)
+    const versionColumns = svKind !== undefined
+      ? await querySchemaVersionColumns(store, config.backend, svKind.name)
       : undefined
-    const missing = schemaVersionMissing(config.path, names, versionColumns, backendFlag)
+    const missing = schemaVersionMissing(config.path, names, versionColumns, backendFlag, exact)
     if (missing !== null) {
       await store.close()
       // 成因分形在共享实现里（有表无 schema_version = 他人库 → 换路径；
@@ -685,7 +692,8 @@ async function syncVerify(argv: string[]): Promise<number> {
     // ⚠️ 按大小写不敏感比对（Codex PR#76 实测）：一条 `"TICKETS"` view 会被 `"tickets"`
     // 解析到并被执行，所以这里不能 `Set.has()` 精确比名字。
     const nonBases = nonBaseObjects(await queryObjectKinds(store, resolved.config.backend))
-    const nonBaseOf = (t: SyncTask) => nonBases.find((o) => sameObjectName(t.table, o.name))
+    const verifyExact = await exactNamesOfStore(store, resolved.config.backend)
+    const nonBaseOf = (t: SyncTask) => nonBases.find((o) => sameNameUnder(verifyExact, t.table, o.name))
     const isNonBaseTask = (t: SyncTask): boolean => nonBaseOf(t) !== undefined
     // 凭证缺失只在**确实要发上游请求**时才致命：所有选中的快照任务本地都不是基表时，
     // 本命令根本用不上凭证 —— 如实报 drift（not_base_table）比报 auth_missing 更有用。

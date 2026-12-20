@@ -22,7 +22,7 @@ import {
   storeInitCommand,
   storeLocationFromFlags, storeLocationOf,
 } from '../output.js'
-import { catalogObjectKinds, nonBaseObjectOf, nonBaseTypeLabel, sameObjectName } from './store-precheck.js'
+import { catalogExactNames, catalogObjectKinds, nonBaseObjectOf, nonBaseTypeLabel, sameNameUnder } from './store-precheck.js'
 import type { BackendName } from '../store/types.js'
 import type { StoreLocation } from '../output.js'
 import { displayStorePath } from '../core/db-uri.js'
@@ -473,8 +473,9 @@ async function statsFields(argv: string[]): Promise<number> {
     // 一条底表已删的同名 view 会一路走到 `observeSql`，报「列 payload 不存在」，把 view 定义
     // 里的对象说成漂移（实测）。
     const kinds = await catalogObjectKinds(session)
-    const exists = kinds.some((r) => sameObjectName(String(r.table_name), table))
-    const nonBase = nonBaseObjectOf(kinds, table)
+    const exact = await catalogExactNames(session)
+    const exists = kinds.some((r) => sameNameUnder(exact, String(r.table_name), table))
+    const nonBase = nonBaseObjectOf(kinds, table, exact)
     if (nonBase !== undefined) {
       return fail({
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,

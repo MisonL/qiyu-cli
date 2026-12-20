@@ -8,7 +8,7 @@
 // （information_schema vs sqlite_master/pragma），但「什么算他人库」是同一个业务判据，
 // 且文案必须逐字一致 —— 复制两份就是下一次「同一坏库两个后端两种结论」的种子。
 // 两个后端各自把目录数据映射成 `StoreIdentity`，判定与文案只在这里发生。
-import { isBaseTable, sameObjectName, type ObjectKind } from './object-kinds.js'
+import { isBaseTable, sameObjectName, findSchemaVersionKind, type ObjectKind } from './object-kinds.js'
 
 /** 后端无关的库身份快照（两个后端各自从自己的目录表取）。 */
 export interface StoreIdentity {
@@ -28,10 +28,14 @@ export interface StoreIdentity {
 export const NOT_CLI_CREATED_HINT = '目标数据库不是本 CLI 创建的，请换 --db 路径'
 
 export function foreignStoreMessage(
-  id: StoreIdentity, path: string, latest: number,
+  id: StoreIdentity, path: string, latest: number, quotedExact = false,
 ): string | null {
   const names = id.kinds.map((k) => k.name)
-  const svKind = id.kinds.find((k) => sameObjectName(k.name, 'schema_version'))
+  // ⚠️ 精确拼写优先（Codex recheck27 独立评审 F2）：旧写法是无序 `find(sameObjectName(...))`，
+  // 库里同时有 `schema_version`（CLI 的基表）和 `SCHEMA_VERSION`（同名变体）时可能选中
+  // 变体 —— 把合法库判成「他人库」或在 init/status 之间给出两个版本号。
+  // quotedExact：PG / MySQL(lctn=0) 的带引号标识符按精确拼写比较，变体名不算 schema_version。
+  const svKind = findSchemaVersionKind(id.kinds, quotedExact)
   if (names.length > 0 && svKind === undefined) {
     return `目标数据库不是本 CLI 创建的（含表 ${names.join(', ')}）：${path}`
   }

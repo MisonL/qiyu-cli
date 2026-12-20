@@ -41,9 +41,9 @@ export function nonBaseObjects(rows: ReadonlyArray<Record<string, unknown>>): Ob
  * 调用方据此区分「同名对象不是基表」（有类型可点名）与「缺表」（没有）。
  */
 export function nonBaseObjectOf(
-  rows: ReadonlyArray<Record<string, unknown>>, declared: string,
+  rows: ReadonlyArray<Record<string, unknown>>, declared: string, exact = false,
 ): ObjectKind | undefined {
-  return nonBaseObjects(rows).find((o) => sameObjectName(o.name, declared))
+  return nonBaseObjects(rows).find((o) => sameNameUnder(exact, o.name, declared))
 }
 
 /**
@@ -62,6 +62,45 @@ export function nonBaseObjectOf(
  */
 export function sameObjectName(a: string, b: string): boolean {
   return foldAscii(a) === foldAscii(b)
+}
+
+/**
+ * 「声明名 ↔ 元数据对象名」的同一性口径，**按后端**（Codex recheck27 独立评审 F2/F6）：
+ *   · exact=true —— PG 与 MySQL(lower_case_table_names=0)：带引号标识符按**精确拼写**比较。
+ *     大小写变体是**另一个对象**（CLI 自己的带引号 DDL 命不中它），按 `===` 比。
+ *   · exact=false —— DuckDB / SQLite / MySQL(lctn≠0)：标识符大小写不敏感 → `sameObjectName`
+ *     （ASCII 折叠；`"TICKETS"` view 会被 `"tickets"` 解析到，必须认成同一个对象）。
+ * ⚠️ 此前命令层无条件走 `sameObjectName`：PG 上一条 `SCHEMA_VERSION` view 会让真正的
+ * `schema_version` 基表被当成「同名非基表」跳过、`store init` 把合法库判成他人库
+ * （无序 `find` + 折叠匹配，见 `findSchemaVersionKind`）。
+ */
+export function sameNameUnder(exact: boolean, a: string, b: string): boolean {
+  return exact ? a === b : sameObjectName(a, b)
+}
+
+/**
+ * 在对象清单里定位本 CLI 的 `schema_version` 对象 —— **精确拼写优先**（与 `tablePresenceOf`
+ * 同一条规则）。
+ *
+ * ⚠️ 为什么不能 `kinds.find((k) => sameObjectName(k.name, 'schema_version'))`（旧写法，
+ * Codex recheck27 F2）：`information_schema.tables` 的返回顺序由服务端决定（PG 跟创建
+ * 顺序，MySQL 按 `utf8mb3_bin` 排序把大写变体排前面）—— 库里同时有 `schema_version`
+ * （CLI 的基表）和 `SCHEMA_VERSION`（同名变体 view）时，旧写法可能选中后者，把内容完好的
+ * 合法库判成「他人库」（`store init` 拒绝、`store status` 报 0），且结论随创建顺序翻转。
+ *
+ * · 精确名在场 → 就是它（精确后端上两者是不同对象，取精确的那个）。
+ * · 精确名缺席：exact=true（PG / MySQL lctn=0）→ `undefined`（变体名不是 CLI 的
+ *   schema_version：CLI 的未加引号语句命不中它，按「没有 schema_version」处理）；
+ *   其余（DuckDB / SQLite / MySQL lctn≠0）→ 按 `sameObjectName` 找变体（服务端解析就是
+ *   不区分大小写，变体名就是同一个对象）。
+ */
+export function findSchemaVersionKind(
+  kinds: ReadonlyArray<ObjectKind>, exact: boolean,
+): ObjectKind | undefined {
+  const exactKind = kinds.find((k) => k.name === 'schema_version')
+  if (exactKind !== undefined) return exactKind
+  if (exact) return undefined
+  return kinds.find((k) => sameObjectName(k.name, 'schema_version'))
 }
 
 /**

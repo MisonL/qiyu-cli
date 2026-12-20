@@ -1070,7 +1070,7 @@ describe('名字解析：共享实现（零命中/重名/数字分支/id 形态�
 
   it('数字分支函数级：-1/-99/+1/0/溢出 全部零开库拒绝（- 号端到端被解析器先拦）', async () => {
     let opened = false
-    const ctx = { session: undefined, ensureOpened: async () => { opened = true; return undefined } }
+    const ctx = { session: undefined, ensureOpened: async () => { opened = true; return undefined }, credOpts: () => ({}) }
     for (const bad of ['-1', '-99', '+1', '0', '9007199254740993']) {
       const r = await resolveRef(ctx, bad, 'staff', '--staff')
       expect('exit' in r, bad).toBe(true)

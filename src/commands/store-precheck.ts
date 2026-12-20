@@ -23,9 +23,9 @@ import { lstatSync, statSync } from 'node:fs'
 import { fail, storeInitCommand } from '../output.js'
 import type { ErrorInput } from '../output.js'
 import { TABLES } from '../store/schema.js'
-import { mapSqliteKindRows, readColumnsSql, readObjectsSql, readSvColumnsSql, readTableNamesSql } from '../store/catalog.js'
+import { mapSqliteKindRows, readColumnsSql, readObjectsSql, readTableNamesSql, svColumnsQueryOf } from '../store/catalog.js'
 import type { BackendName } from '../store/types.js'
-import { sameObjectName, nonBaseObjects, nonBaseObjectOf } from '../store/object-kinds.js'
+import { sameObjectName, sameNameUnder, nonBaseObjects, nonBaseObjectOf } from '../store/object-kinds.js'
 import type { ObjectKind } from '../store/object-kinds.js'
 import { missingTableCauses } from '../query/errors.js'
 import { MAX_ROW_LIMIT } from '../query/sandbox.js'
@@ -169,14 +169,14 @@ export function statGuard(path: string, backendFlag?: string): number | null {
  * 漂移状态（`db tables` 的实现与 README 都这么写）。成因：判据只问了「库里有几张表」，
  * 没问「这几张是不是本 CLI 的」。
  */
-export function undeclaredTables(names: readonly string[]): string[] {
-  // ⚠️ 声明 vs 实际按大小写不敏感比（Codex PR#76 第四轮实测）：DuckDB 里 `"SCHEMA_VERSION"`
-  // 与 `schema_version` 是同一个对象，精确比较会把它同时报成「声明有而库中无」与
-  // 「库中有而声明无」，并给出「重建库」建议。
+export function undeclaredTables(names: readonly string[], exact = false): string[] {
+  // ⚠️ 声明 vs 实际按 `sameNameUnder` 比（Codex PR#76：DuckDB 里 `"SCHEMA_VERSION"` 与
+  // `schema_version` 是同一个对象，精确比较会把它同时报成两个方向；Codex recheck27 F6：
+  // PG / MySQL(lctn=0) 上变体名是**另一个对象**，exact=true 时只有精确拼写才算声明表）。
   const declared = new Set(TABLES.map((t) => t.name))
   // 排序：`information_schema` 不保证顺序，`db tables` 此前自己 `.sort()`、`store`
   // 不排序 —— 同一库两次输出 warnings 顺序不同。统一在唯一实现点排序。
-  return names.filter((n) => ![...declared].some((d) => sameObjectName(d, n))).sort()
+  return names.filter((n) => ![...declared].some((d) => sameNameUnder(exact, d, n))).sort()
 }
 
 /**
@@ -189,8 +189,8 @@ export function undeclaredTables(names: readonly string[]): string[] {
  * 缺表时恰恰不一致，而 Agent 拿到的却是干净的成功）。只说一半漂移是比不说更容易被
  * 当成没事的形态：Agent 见 warnings 为空就以为「声明与实况已对齐」。
  */
-export function declaredMissingTables(names: readonly string[]): string[] {
-  return TABLES.map((t) => t.name).filter((n) => !names.some((a) => sameObjectName(n, a)))
+export function declaredMissingTables(names: readonly string[], exact = false): string[] {
+  return TABLES.map((t) => t.name).filter((n) => !names.some((a) => sameNameUnder(exact, n, a)))
 }
 
 /**
@@ -308,9 +308,27 @@ export function catalogColumnFailures(rows: ReadonlyArray<Record<string, unknown
   return rows.filter((r) => typeof r.error === 'string').map((r) => String(r.table_name)).sort()
 }
 
-/** `schema_version` 的列名（两个后端同形）。 */
-export async function catalogSchemaVersionColumns(session: CatalogSession): Promise<string[]> {
-  return (await catalogRows(session, readSvColumnsSql(session.backend))).map((r) => String(r.column_name))
+/** `schema_version` 的列名（按**实际对象名**精确匹配；`svName` 由 `findSchemaVersionKind` 解析）。 */
+export async function catalogSchemaVersionColumns(
+  session: CatalogSession, svName = 'schema_version',
+): Promise<string[]> {
+  const q = svColumnsQueryOf(session.backend, svName)
+  return (await catalogRows(session, q.sql, q.params)).map((r) => String(r.column_name))
+}
+
+/**
+ * 本后端「声明名 ↔ 元数据对象名」是否按**精确拼写**比较（会话侧；口径与
+ * `store/catalog.ts` 的 `exactNamesOfStore` 同源，见 `object-kinds.ts` 的 `sameNameUnder`）。
+ */
+export async function catalogExactNames(session: CatalogSession): Promise<boolean> {
+  if (session.backend === 'postgres') return true
+  if (session.backend !== 'mysql') return false
+  const rows = await catalogRows(session, 'SELECT @@lower_case_table_names AS v')
+  const n = Number(rows[0]?.['v'])
+  if (n !== 0 && n !== 1 && n !== 2) {
+    throw new Error(`无法读取 MySQL 的 lower_case_table_names（得到 ${String(rows[0]?.['v'])}）—— 无法判定表名大小写口径`)
+  }
+  return n === 0
 }
 
 /**
@@ -333,7 +351,7 @@ export async function catalogSchemaVersionColumns(session: CatalogSession): Prom
  */
 
 /** 名字比对的大小写规则唯一实现点在 `store/object-kinds.ts`，此处经上面的 import 再导出。 */
-export { sameObjectName }
+export { sameObjectName, sameNameUnder }
 
 /** 非基表对象的清单与单名查询 —— 判据在 `store/object-kinds.ts`，此处只做再导出。 */
 export { nonBaseObjects, nonBaseObjectOf }
@@ -366,15 +384,15 @@ export function nonBaseTablesWarning(nonBase: ReadonlyArray<ObjectKind>): string
  * 两半都为空 → `undefined`（`meta.warnings` 是条件键）。
  */
 export function storeTablesWarnings(
-  names: readonly string[], path: string, profileFlag?: string, backendFlag?: string,
+  names: readonly string[], path: string, profileFlag?: string, backendFlag?: string, exact = false,
 ): string[] | undefined {
   const warnings: string[] = []
-  const missing = declaredMissingTables(names)
+  const missing = declaredMissingTables(names, exact)
   if (missing.length > 0) {
     warnings.push(`声明有而库中无：${missing.join('、')}。这些表不出现在 tables 中。`
       + missingTableCauses(path, profileFlag, backendFlag))
   }
-  warnings.push(...(undeclaredTablesWarning(undeclaredTables(names)) ?? []))
+  warnings.push(...(undeclaredTablesWarning(undeclaredTables(names, exact)) ?? []))
   return warnings.length > 0 ? warnings : undefined
 }
 
@@ -403,11 +421,12 @@ export function storeTablesWarnings(
  */
 export function schemaVersionMissing(
   path: string, names: readonly string[], versionColumns?: readonly string[],
-  backendFlag?: string,
+  backendFlag?: string, exact = false,
 ): ErrorInput | null {
-  // ⚠️ 存在性同样大小写不敏感（Codex PR#76，与上面列名那条同一理由）：库里的
-  // `"SCHEMA_VERSION"` 表会被后续按小写名的查询解析到，按精确比较会把它当成「缺表」。
-  if (names.some((n) => sameObjectName('schema_version', n))) {
+  // ⚠️ 存在性同样走 `sameNameUnder`（Codex PR#76：DuckDB 的 `"SCHEMA_VERSION"` 表会被后续
+  // 按小写名的查询解析到；Codex recheck27 F6：PG / MySQL(lctn=0) 的变体名不是 CLI 的
+  // schema_version —— CLI 的未加引号语句命不中它，按「没有 schema_version」判）。
+  if (names.some((n) => sameNameUnder(exact, 'schema_version', n))) {
     // ⚠️ 列名比较必须与 DuckDB 的解析规则一致（Codex 2026-11-09 第十三轮 P2，真机实测）：
     // `CREATE TABLE schema_version ("VERSION" INTEGER, …)` 反射出 `VERSION`/`Version`，
     // 而 `SELECT MAX(version)` 照样解析成功 —— 旧的小写精确比较会把**可用的库**判成他人库、

@@ -26,6 +26,7 @@ import {
   pgSaysMissingName, isPgSyntaxError, isPgMissingFunction,
 } from './native-error.js'
 import { stderrDiagnostic } from '../core/stderr-notice.js'
+import { isSqlUri } from '../core/db-uri.js'
 
 /**
  * OOM 的可操作 hint（2026-11-05：两处出口共用一份，避免同一成因两种说法）。
@@ -230,10 +231,19 @@ function matchMissingName(msg: string, patterns: readonly RegExp[]): RegExpExecA
  * 渲染走 `storeInitCommand(path)` / `syncRunCommand(path)`（output.ts 的唯一实现）。
  */
 export function missingTableCauses(path: string, profileFlag?: string, backendFlag?: string): string {
-  return '若为建库未完成（迁移未跑完），运行 ' + storeInitCommand(path, undefined, backendFlag)
+  const head = '若为建库未完成（迁移未跑完），运行 ' + storeInitCommand(path, undefined, backendFlag)
     + ' 可补建缺失的迁移；'
-    + '若迁移已完成而表被删或损坏，store init 不会重建该表，重新同步也只会写入失败（缺表）'
-    + '——需重建库：先备份库文件，再删除并重新 ' + storeInitCommand(path, undefined, backendFlag) + '、'
+    + '若迁移已完成而表被删或损坏，store init 不会重建该表，重新同步也只会写入失败（缺表）——'
+  // ⚠️ 「删库重建」只对**文件型**库成立（Codex recheck27 Orca P2-2）：postgres / mysql 的库
+  // 由服务端持有，没有「库文件」可备份/删除（旧文案教用户删一个不存在的东西，且 PG 的库
+  // 还可能装着别的 schema 的业务表 —— 照做会误伤）。服务器型后端给「换新的库/连接串」。
+  if (isSqlUri(path)) {
+    return head + '需换一个库：在服务端新建一个空库（或把连接串的 search_path 指到另一个 schema），'
+      + '再把 --db 换成新库的连接串跑 ' + storeInitCommand('<新连接串>', undefined, backendFlag) + ' 建库、'
+      + syncRunCommand('<新连接串>', profileFlag, backendFlag) + ' 重新拉取'
+      + '（把 <新连接串> 整段替换成新连接串，不要指回原库）'
+  }
+  return head + '需重建库：先备份库文件，再删除并重新 ' + storeInitCommand(path, undefined, backendFlag) + '、'
     + syncRunCommand(path, profileFlag, backendFlag)
     + '（未声明表与超出 API 回补窗口的本地历史无法靠重建恢复，删除前先确认）'
 }

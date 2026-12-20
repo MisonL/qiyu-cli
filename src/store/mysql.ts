@@ -20,8 +20,9 @@
 // 事务回调内的 tx 投影不受队列约束（AsyncLocalStorage 令牌），迟到续体与并发链一律拒绝。
 
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { MIGRATIONS, tableByName, type MigrationExec, type TableDef } from './schema.js'
-import { objectKinds, isBaseTable, sameObjectName, tablePresenceOf, type ObjectKind, type TablePresence } from './object-kinds.js'
+import { MIGRATIONS, tableByName, declaredNameUnder, type MigrationExec, type TableDef } from './schema.js'
+import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, type ObjectKind, type TablePresence } from './object-kinds.js'
+import { MYSQL_OBJECT_KINDS_SQL, MYSQL_SV_COLUMNS_SQL } from './catalog.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
 import { planUpsert, assertUpsertRows, type UpsertPlan } from './upsert.js'
 import { isModuleNotFound } from './retry.js'
@@ -208,12 +209,12 @@ const UNLOCK_SQL = "SELECT RELEASE_LOCK(CONCAT('qiyu:', DATABASE())) AS freed"
 
 // ⚠️ information_schema 的列名在 MySQL 上是**大写**（TABLE_NAME 等），必须显式
 // `AS 小写别名` —— 上层按 `row.table_name`/`row.column_name` 取值（与 PG/SQLite 同口径）。
-const OBJECT_KINDS_SQL =
-  'SELECT TABLE_NAME AS table_name, TABLE_TYPE AS table_type FROM information_schema.tables '
-  + "WHERE table_schema = DATABASE() AND table_type IN ('BASE TABLE', 'VIEW')"
-const SV_COLUMNS_SQL =
-  'SELECT COLUMN_NAME AS column_name FROM information_schema.columns '
-  + "WHERE table_schema = DATABASE() AND table_name = 'schema_version' ORDER BY ordinal_position"
+// ⚠️ 对象清单用**共享常量**（catalog.ts 的 MYSQL_OBJECT_KINDS_SQL，唯一实现点；Codex
+// recheck27 F8）：此前本文件有一份私有副本，改动只会改一半。
+const OBJECT_KINDS_SQL = MYSQL_OBJECT_KINDS_SQL
+// ⚠️ 同为共享常量（catalog.ts 的 MYSQL_SV_COLUMNS_SQL，Codex recheck27 F3/F8）：
+// 表名按**实际对象名**精确匹配（MySQL 的 information_schema 比较是二进制大小写敏感的）。
+const SV_COLUMNS_SQL = MYSQL_SV_COLUMNS_SQL
 const SV_STAT_SQL = 'SELECT COUNT(*) AS n, MAX(version) AS v FROM schema_version'
 const COLUMN_EXISTS_SQL =
   'SELECT COLUMN_NAME AS column_name FROM information_schema.columns '
@@ -403,13 +404,14 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
     return Number(r.rows[0]?.['n'] ?? 0)
   }
 
+  // ⚠️ 契约（Codex recheck27 F1/F7）：**全部对象**（共享清单 BASE TABLE + VIEW），与读路径
+  // 同口径；此前只列 BASE TABLE。名字归位按 MySQL 口径（lctn=0 精确拼写，不折）。
   const doTables = async (): Promise<string[]> => {
-    const rows = await doQuery(
-      'SELECT TABLE_NAME AS table_name FROM information_schema.tables WHERE table_schema = DATABASE() '
-      + "AND table_type = 'BASE TABLE'", [])
+    const rows = await doQuery(OBJECT_KINDS_SQL, [])
+    const exact = await quotedExactTableNames()
     return rows.rows
       .map((x) => String(x['table_name']))
-      .map((n) => tableByName(n)?.name ?? n)
+      .map((n) => declaredNameUnder(exact, n))
       .sort()
   }
 
@@ -541,16 +543,17 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
   // —— 他人库指纹（与另三后端同判据，foreign.ts 唯一实现点）——
   const readKinds = async (): Promise<ObjectKind[]> =>
     objectKinds((await doQuery(OBJECT_KINDS_SQL, [])).rows)
-  const readSvColumns = async (): Promise<string[]> =>
-    (await doQuery(SV_COLUMNS_SQL, [])).rows.map((r) => String(r['column_name']))
+  const readSvColumns = async (svName: string): Promise<string[]> =>
+    (await doQuery(SV_COLUMNS_SQL, [svName])).rows.map((r) => String(r['column_name']))
   const readSchemaVersion = async (): Promise<{ count: number; value: string | number | null }> => {
     const r = (await doQuery(SV_STAT_SQL, [])).rows[0]
     return { count: Number(r?.['n'] ?? 0), value: (r?.['v'] ?? null) as string | number | null }
   }
   const readIdentity = async (kinds: ObjectKind[]): Promise<StoreIdentity> => {
-    const svKind = kinds.find((k) => sameObjectName(k.name, 'schema_version'))
+    // 精确拼写优先；lctn=0 下变体名是另一个对象（Codex recheck27 F2/F6）。
+    const svKind = findSchemaVersionKind(kinds, await quotedExactTableNames())
     if (svKind === undefined || !isBaseTable(svKind)) return { kinds }
-    const svColumns = await readSvColumns()
+    const svColumns = await readSvColumns(svKind.name)
     if (!svColumns.some((c) => sameObjectName(c, 'version'))) return { kinds, svColumns }
     const sv = await readSchemaVersion()
     return { kinds, svColumns, svRowCount: sv.count, svMaxVersion: sv.value ?? undefined }
@@ -558,7 +561,7 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
   const foreignStore = async (): Promise<string | null> => {
     const kinds = await readKinds()
     const latest = MIGRATIONS.reduce((m, x) => Math.max(m, x.version), 0)
-    return foreignStoreMessage(await readIdentity(kinds), displayPath, latest)
+    return foreignStoreMessage(await readIdentity(kinds), displayPath, latest, await quotedExactTableNames())
   }
 
   // 表名大小写口径：服务端 `lower_case_table_names`（spec M7：Linux 默认 0）。
@@ -618,14 +621,14 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
           ;(err as { hint?: string }).hint = NOT_CLI_CREATED_HINT
           throw err
         }
-        const hasSv = (await readKinds()).some((k) => sameObjectName(k.name, 'schema_version'))
+        const hasSv = findSchemaVersionKind(await readKinds(), await quotedExactTableNames()) !== undefined
         if (!hasSv) return 0
         const sv = await readSchemaVersion()
         return Number(sv.value ?? 0)
       })
       for (const m of MIGRATIONS.filter((x) => x.version > v).sort((a, b) => a.version - b.version)) {
         await store.transaction(async () => {
-          const hasSv = (await readKinds()).some((k) => sameObjectName(k.name, 'schema_version'))
+          const hasSv = findSchemaVersionKind(await readKinds(), await quotedExactTableNames()) !== undefined
           if (hasSv) {
             const cur = await readSchemaVersion()
             const curV = Number(cur.value ?? 0)

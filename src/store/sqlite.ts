@@ -37,8 +37,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { realpathSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { MIGRATIONS, ddlFor, tableByName, type MigrationExec, type TableDef } from './schema.js'
-import { objectKinds, isBaseTable, sameObjectName, tablePresenceOf, type ObjectKind, type TablePresence } from './object-kinds.js'
+import { MIGRATIONS, ddlFor, tableByName, declaredNameUnder, type MigrationExec, type TableDef } from './schema.js'
+import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, type ObjectKind, type TablePresence } from './object-kinds.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
 import { SQLITE_OBJECT_KINDS_SQL, SQLITE_SV_COLUMNS_SQL, mapSqliteKindRows } from './catalog.js'
 import { planUpsert, upsertSql, upsertParams, assertUpsertRows } from './upsert.js'
@@ -446,13 +446,16 @@ export async function createSqliteStore(
     return Number(r.rows[0]?.['n'] ?? 0)
   }
 
+  // ⚠️ 契约（Codex recheck27 F1/F7）：**全部对象**（table/view/virtual/shadow，含 FTS5 虚表）——
+  // 与读路径同一份 `SQLITE_OBJECT_KINDS_SQL`（pragma_table_list，已排除 sqlite_* 内建表）。
+  // 此前用 sqlite_master type='table'：把 FTS5 虚表/影子表报成 type='table'（读路径标成
+  // virtual/shadow）→ 同一对象在写路径是「表」、读路径是「非基表」。由调用方按
+  // `nonBaseObjects` 判基表。
   const doTables = (): string[] => {
-    const rows = doQuery("SELECT name FROM sqlite_master WHERE type = 'table'", []).rows
+    const rows = mapSqliteKindRows(doQuery(SQLITE_OBJECT_KINDS_SQL, []).rows)
     return rows
-      .map((x) => String(x['name']))
-      // SQLite 内建的 `sqlite_*`（如 ANALYZE 产生的 sqlite_stat1）不是用户表。
-      .filter((n) => !n.startsWith('sqlite_'))
-      .map((n) => tableByName(n)?.name ?? n)
+      .map((x) => String(x['table_name']))
+      .map((n) => declaredNameUnder(false, n))
       .sort()
   }
 
@@ -556,16 +559,16 @@ export async function createSqliteStore(
   // —— 他人库指纹（D7）：与 duckdb.ts 的 detectForeignStore 五类一一对应 ——
   const sqliteObjectKinds = (): ObjectKind[] =>
     objectKinds(mapSqliteKindRows(doQuery(SQLITE_OBJECT_KINDS_SQL, []).rows))
-  const schemaVersionColumns = (): string[] =>
-    doQuery(SQLITE_SV_COLUMNS_SQL, []).rows.map((r) => String(r['column_name']))
+  const schemaVersionColumns = (svName = 'schema_version'): string[] =>
+    doQuery(SQLITE_SV_COLUMNS_SQL, [svName]).rows.map((r) => String(r['column_name']))
   const readSchemaVersion = () => schemaVersionOf(doQuery(SCHEMA_VERSION_STAT_SQL, []).rows[0])
 
   // 他人库判据与文案在 `store/foreign.ts`（唯一实现点，与 DuckDB 后端共用）；
   // 本文件只负责把 SQLite 的目录数据映射成 StoreIdentity。
   const readIdentity = (kinds: ObjectKind[]): StoreIdentity => {
-    const svKind = kinds.find((k) => sameObjectName(k.name, 'schema_version'))
+    const svKind = findSchemaVersionKind(kinds, false)
     if (svKind === undefined || !isBaseTable(svKind)) return { kinds }
-    const svColumns = schemaVersionColumns()
+    const svColumns = schemaVersionColumns(svKind.name)
     if (!svColumns.some((c) => sameObjectName(c, 'version'))) return { kinds, svColumns }
     const sv = readSchemaVersion()
     return { kinds, svColumns, svRowCount: sv.count, svMaxVersion: sv.value ?? undefined, svVersionType: sv.storageType }
@@ -614,7 +617,7 @@ export async function createSqliteStore(
           ;(err as { hint?: string }).hint = NOT_CLI_CREATED_HINT
           throw err
         }
-        const hasSv = sqliteObjectKinds().some((k) => sameObjectName(k.name, 'schema_version'))
+        const hasSv = findSchemaVersionKind(sqliteObjectKinds(), false) !== undefined
         if (!hasSv) return 0
         const sv = readSchemaVersion()
         // 版本列不是整数（外来库混入文本）：manifest 指纹已在 foreignStore 判过，这里防御。
@@ -630,7 +633,7 @@ export async function createSqliteStore(
           // ⚠️ 持锁后再复核当前版本（Codex 评审 major）：两个进程都先读到 v9 时，
           // 后拿到写锁的那个不能把已提交的 v10 再跑一遍（重复插版本号会失败）。
           // 全新库还没有 schema_version（v1 迁移才建它）——先看表在不在再读版本。
-          const hasSv = sqliteObjectKinds().some((k) => sameObjectName(k.name, 'schema_version'))
+          const hasSv = findSchemaVersionKind(sqliteObjectKinds(), false) !== undefined
           if (hasSv) {
             const cur = readSchemaVersion()
             const curV = cur.storageType === 'integer' || cur.storageType === 'null' ? Number(cur.value ?? 0) : Number.NaN

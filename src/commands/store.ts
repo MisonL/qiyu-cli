@@ -4,7 +4,7 @@ import { lstatSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { resolveStoreConfig, currentStoreEnv } from '../store/config.js'
 import { openStore } from '../store/index.js'
-import { queryObjectKinds, querySchemaVersionColumns } from '../store/catalog.js'
+import { queryObjectKinds, querySchemaVersionColumns, exactNamesOfStore } from '../store/catalog.js'
 import {
   ok, fail, usageFail, failFromTagged, sanitizeControlChars, setPretty,
   storeInitCommand, syncRunCommand, describeArgs,
@@ -13,9 +13,10 @@ import { classifyOpenFailure, openFailureHint } from '../store/retry.js'
 import { DB_PATH_HELP, parseStoreFlags } from './store-flags.js'
 import {
   statGuard, schemaVersionMissing, nonRegularFileHint, undeclaredTables,
-  storeTablesWarnings, nonBaseObjects, nonBaseTablesWarning, sameObjectName,
+  storeTablesWarnings, nonBaseObjects, nonBaseTablesWarning, sameNameUnder,
 } from './store-precheck.js'
-import { TABLES, tableByName } from '../store/schema.js'
+import { objectKinds, isBaseTable, findSchemaVersionKind } from '../store/object-kinds.js'
+import { TABLES, declaredNameUnder } from '../store/schema.js'
 import { storeFieldNotes } from './store-notes.js'
 import { GLOBAL_FLAGS, helpArgsError, prettyAfterSubcommand, prettyPositionalProblem, REJECTED_FLAGS, STORE_FLAGS } from './spec-types.js'
 import type { CommandSpec } from './spec-types.js'
@@ -285,32 +286,33 @@ export async function storeCommand(argv: string[]): Promise<number> {
     } catch (e) { return thrownToExit(e, profileFlag, backendFlag) }
     try {
       await store.init()
-      // ⚠️ 与 `store status` 同口径（2026-11-01）：`store.tables()` 给的是**全库**清单
-      // （含未声明表），两个命令若一个全给、一个只给声明表，README 承诺的
-      // 「两边数量应当一致」就成了假话。未声明的表名进 warnings，不静默丢弃。
-      const all = await store.tables()
+      // ⚠️ 同一份对象清单给出 names 与 nonBase（Codex recheck27 独立评审 F1 / Orca P2-2 /
+      // 《独立审查#1》P2-3）：此前 `all = await store.tables()`（写路径清单：PG/MySQL/SQLite
+      // 按类型过滤、DuckDB 不过滤）与 `nonBase = nonBaseObjects(queryObjectKinds(...))`
+      // 是**两份口径不同**的名单 —— 一条与声明表同名的 view 会被同时报成「声明有而库中无」
+      // 与「库中有同名对象但不是基表」（同一份输出互相矛盾，前一条还附「删库重建」建议），
+      // 且 PG/MySQL/SQLite 的结论与 DuckDB、与 `db tables` 都不同。现在两半出自同一次
+      // `queryObjectKinds`（与 `db tables` 同口径：含 view 等非基表对象）。
+      // 名字归位按后端口径（`declaredNameUnder`：DuckDB/SQLite 折大小写，PG/MySQL(lctn=0)
+      // 只认精确拼写 —— Codex recheck27 F6）。
+      const kindRows = await queryObjectKinds(store, config.backend)
+      const exact = await exactNamesOfStore(store, config.backend)
+      // 排序：对象清单 SQL 不保证顺序（此前 `store.tables()` 内部 `.sort()`），输出必须稳定。
+      const all = kindRows.map((r) => String(r.table_name)).map((n) => declaredNameUnder(exact, n)).sort()
       const sv = await store.query('SELECT COALESCE(MAX(version),0) AS v FROM schema_version')
       const declaredNames = TABLES.map((t) => t.name)
-      // ⚠️ 同名对象不是基表（view 等）就不算「我们的表」（2026-11-14，PR #74 合并后自查）：
-      // `store.tables()` 来自 `information_schema`、把 view 也算作表，init 曾把一条 view
-      // 列进自己的 tables 清单（实测），而 `store status` / `db tables` 已是「只数基表 +
-      // 非基表进 warnings」。三处清单同口径，README 的「两边数量应当一致」才成立。
-      // 同样按声明名归位（DuckDB 标识符大小写不敏感：`"TAGS"` view 就是 `tags` 这个名字），
-      // 归位后仍按同一个规则比对（`sameObjectName`）—— 两侧都走同一条判据，不一个用
-      // 归位后的精确串、一个用折叠比较（口径分叉迟早漂移）。
-      const nonBase = nonBaseObjects(await queryObjectKinds(store, config.backend))
-        .map((o) => ({ ...o, name: tableByName(o.name)?.name ?? o.name }))
+      const nonBase = nonBaseObjects(kindRows)
       const svOut = schemaVersionNumber(sv.rows[0]?.v)
       const warnings = [
-        ...(storeTablesWarnings(all, config.path, profileFlag, backendFlag) ?? []),
+        ...(storeTablesWarnings(all, config.path, profileFlag, backendFlag, exact) ?? []),
         ...(nonBaseTablesWarning(nonBase) ?? []),
         ...(svOut.warning !== undefined ? [svOut.warning] : []),
       ]
       return ok({ path: redactConnString(config.path), backend: config.backend, config_path: configPath,
         config_exists: configExists,
         schema_version: svOut.value,
-        tables: all.filter((n) => declaredNames.some((d) => sameObjectName(d, n))
-          && !nonBase.some((o) => sameObjectName(n, o.name))) },
+        tables: all.filter((n) => declaredNames.some((d) => sameNameUnder(exact, d, n))
+          && !nonBase.some((o) => sameNameUnder(exact, n, o.name))) },
       warnings.length === 0
         ? { field_notes: storeFieldNotes() }
         : { field_notes: storeFieldNotes(), warnings })
@@ -331,14 +333,28 @@ export async function storeCommand(argv: string[]): Promise<number> {
   let store
   try { store = await openStore(config, 'ro') } catch (e) { return thrownToExit(e, profileFlag, backendFlag) }
   try {
-    const names = await store.tables()
+    // ⚠️ 一条命令只读**一份**对象清单（Codex recheck27 独立评审 F1 / Orca P2-2）：
+    // 此前 `names = await store.tables()`（写路径：PG/MySQL/SQLite 按类型过滤）与
+    // `nonBase = nonBaseObjects(queryObjectKinds(...))`（读路径：不过滤）口径不同 ——
+    // 一条与声明表同名的 view 被同时报成「声明有而库中无」+「同名对象不是基表」
+    // （互相矛盾），PG/MySQL/SQLite 还漏报「库中有而声明无」，与 `db tables` 结论不同。
+    // 现在两半出自同一次 `queryObjectKinds`（与 `db tables` 同口径）。
+    const kindRows = await queryObjectKinds(store, config.backend)
+    const exact = await exactNamesOfStore(store, config.backend)
+    const names = kindRows.map((r) => String(r.table_name)).map((n) => declaredNameUnder(exact, n)).sort()
+    const nonBase = nonBaseObjects(kindRows)
+    // ⚠️ 精确拼写优先（Codex recheck27 F2）：库里同时有 `schema_version` 与 `SCHEMA_VERSION`
+    // 时旧写法（无序 find + 折叠匹配）可能选中变体，把 schema_version 报成 0 或拒绝合法库。
+    const svKind = findSchemaVersionKind(objectKinds(kindRows), exact)
     // ⚠️ 成因分形（他人库不引导向 init）在共享实现里，口径与 db/sync 逐字一致。
     // ⚠️ 表名不是身份证明（2026-11-07 审查实测）：他人工具的 schema_version 无 version 列时，
     // 旧判据放行，下面的 MAX(version) 抛 Binder Error 落 internal「备份重建」—— 假归因。
-    const versionColumns = names.some((n) => sameObjectName('schema_version', n))
-      ? await querySchemaVersionColumns(store, config.backend)
+    // 列名按**实际对象名**查（Codex recheck27 F3）：PG/MySQL 的 information_schema 比较
+    // 大小写敏感，固定字面量会把列清单查成空、把成因说成「缺 version 列」。
+    const versionColumns = svKind !== undefined
+      ? await querySchemaVersionColumns(store, config.backend, svKind.name)
       : undefined
-    const missing = schemaVersionMissing(config.path, names, versionColumns, backendFlag)
+    const missing = schemaVersionMissing(config.path, names, versionColumns, backendFlag, exact)
     if (missing !== null) return fail(missing)
     const tables: Array<{ name: string; rows: number }> = []
     // ⚠️ 只能对**声明表**（`TABLES`）做 COUNT（2026-11-01 实测修）：`store.count()` 内部
@@ -346,18 +362,17 @@ export async function storeCommand(argv: string[]): Promise<number> {
     // （`未知表：xxx`，退出码 2）—— 于是 `store status` 在**库恰好有漂移时整条命令失败**，
     // 连 `schema_version` 都拿不到，而 `db tables` 对同一状态只是把它列进 warnings
     //（README 与 `db tables` 都明确把「库中有而声明无」当作**要警告、不失败**的漂移）。
-    // `names` 来自全库 `information_schema`（含未声明表），因此必须按声明集过滤后再 COUNT；
-    // 未声明的表名进 warnings（不得静默 —— 与 `db tables` 同口径，README 承诺要报警）。
-    const undeclared = new Set(undeclaredTables(names))
-    // ⚠️ 只数**基表**（2026-11-14，历史审查 PR#4 复核）：`information_schema` 把 view 也算作
-    // 表，同名 view 会让 COUNT 执行它的本体（实测 `read_csv_auto` 的 view → IO Error →
-    // status 整条退出 1，而「库有漂移只警告」是本命令的承诺）。view/macro 与未声明表一样
-    // 进 warnings、不进 tables。
-    // ⚠️ 比对大小写不敏感（Codex PR#76 实测）：一条 `"TICKETS"` view 会被 `"tickets"` 解析
-    // 到并被执行，而元数据里的名字保留原样 —— `Set.has()` 精确比会漏掉它。
-    const nonBase = nonBaseObjects(await queryObjectKinds(store, config.backend))
+    // `names` 来自全库对象清单（含未声明对象），因此必须按声明集过滤后再 COUNT；
+    // 未声明的名字进 warnings（不得静默 —— 与 `db tables` 同口径，README 承诺要报警）。
+    const undeclared = new Set(undeclaredTables(names, exact))
+    // ⚠️ 只数**基表**（2026-11-14，历史审查 PR#4 复核）：对象清单把 view 也算作对象，
+    // 同名 view 会让 COUNT 执行它的本体（实测 `read_csv_auto` 的 view → IO Error →
+    // status 整条退出 1，而「库有漂移只警告」是本命令的承诺）。view/macro 与未声明对象
+    // 一样进 warnings、不进 tables。
+    // ⚠️ 比对走 `sameNameUnder`（按后端口径）：DuckDB 上一条 `"TICKETS"` view 会被
+    // `"tickets"` 解析到并被执行（大小写不敏感）；PG/MySQL(lctn=0) 上变体名是另一个对象。
     for (const n of names) {
-      if (undeclared.has(n) || nonBase.some((x) => sameObjectName(n, x.name))) continue
+      if (undeclared.has(n) || nonBase.some((x) => sameNameUnder(exact, n, x.name))) continue
       // ⚠️ 基表的 COUNT 失败**不**降级成警告（Codex PR#74 第三轮 P1）：view 已在上面按类型
       // 排除，所以走到这里的都是基表，数不出来就是真错（磁盘 I/O、库损坏、并发删表）——
       // 按 spec §8.2「DuckDB 执行期错误 → internal / 退出码 1」如实失败。
@@ -367,7 +382,7 @@ export async function storeCommand(argv: string[]): Promise<number> {
     // ⚠️ `schema_version` 自己是 view 时**不许求值**（CodeRabbit PR#74）：列检查（version 列存在）
     // 会放行，这条 MAX(version) 仍会把 view 本体执行一遍 —— 一个 `CAST('x' AS INTEGER)` 就能
     // 让整条 status 退出 1，把「库有漂移只警告」的承诺打穿。按缺失读，交给 warnings 点名。
-    const sv = nonBase.some((x) => sameObjectName('schema_version', x.name))
+    const sv = svKind === undefined || !isBaseTable(svKind)
       ? { rows: [{ v: 0 }] }
       : await store.query('SELECT COALESCE(MAX(version),0) AS v FROM schema_version')
     // ⚠️ 两半漂移都进 warnings，**唯一渲染点**在 `storeTablesWarnings`（2026-11-02 实测修）：
@@ -375,7 +390,7 @@ export async function storeCommand(argv: string[]): Promise<number> {
     // 同一库上 `db tables` 会警告、`store status` 报 ok 且干净，README 又教 Agent
     // 「数量不等时先读 warnings」，于是 Agent 读到空 warnings 反而确认了「没事」。
     const svOut = schemaVersionNumber(sv.rows[0]?.v)
-    const warnings = storeTablesWarnings(names, config.path, profileFlag, backendFlag)
+    const warnings = storeTablesWarnings(names, config.path, profileFlag, backendFlag, exact)
     const allWarnings = [
       ...(warnings ?? []),
       ...(nonBaseTablesWarning(nonBase) ?? []),

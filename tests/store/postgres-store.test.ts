@@ -455,3 +455,29 @@ describePg('PostgreSQL Store 写路径', () => {
       })
   })
 })
+describePg('PostgreSQL 对象清单补物化视图（Codex recheck27 独立评审 F4）', () => {
+  it('同名物化视图占声明表位：迁移建表不得被 CREATE TABLE IF NOT EXISTS 静默跳过', async () => {
+    const { cfg } = await setup()
+    const s = await open(cfg)
+    await s.init()
+    await s.close()
+    const admin = await pgClient(cfg.path)
+    // 回到 v5（v6 要建 tickets），把 tickets 换成同名物化视图
+    await admin.query('DELETE FROM "schema_version" WHERE "version" > 5')
+    await admin.query('DROP TABLE "tickets"')
+    await admin.query('CREATE MATERIALIZED VIEW "tickets" AS SELECT 1 AS id')
+    await admin.end()
+    const s2 = await open(cfg)
+    await expect(s2.init()).rejects.toThrow(/迁移无法建表 tickets/)
+    // tickets 还是物化视图（没有被换成空表冒充）；版本没有推进到 6
+    const chk = await pgClient(cfg.path)
+    const t = (await chk.query(
+      "SELECT c.relkind::text AS k FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+      + "WHERE n.nspname = current_schema() AND c.relname = 'tickets'",
+    )).rows
+    expect(t[0]).toEqual({ k: 'm' })
+    const v = (await chk.query('SELECT MAX(version) AS v FROM "schema_version"')).rows
+    expect(Number((v[0] as unknown as Record<string, unknown>)['v'])).toBe(5)
+    await chk.end()
+  })
+})

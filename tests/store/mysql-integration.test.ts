@@ -452,6 +452,41 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
     }
   })
 
+  it('读沙箱：重名列的 JOIN 不再被派生表包装弄坏（Codex recheck27 F5）', async () => {
+    const url = await fresh()
+    expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })
+    const c = await admin(url)
+    await c.query('CREATE TABLE j1 (id INT, v VARCHAR(8))')
+    await c.query('CREATE TABLE j2 (id INT, w VARCHAR(8))')
+    await c.query("INSERT INTO j1 VALUES (1,'a')")
+    await c.query("INSERT INTO j2 VALUES (1,'b')")
+    await c.end()
+    const s = await openMysqlSandbox({ backend: 'mysql', path: url, readOnlyRetryMs: 30000, batchSize: 1000 })
+    try {
+      // 这条 SQL 在 MySQL 服务端本身合法（顶层 SELECT 允许重名列）；此前被
+      // `SELECT * FROM (…) AS qiyu_sub LIMIT n+1` 的派生表包装打成 ER_DUP_FIELDNAME(1060)
+      // → 落 internal。现在被包装弄坏时退回不包装执行。
+      const r = await s.run('SELECT * FROM j1 JOIN j2 ON j1.id = j2.id')
+      expect(r.rows.length).toBe(1)
+      expect(r.columns).toEqual(['id', 'v', 'id:1', 'w'])
+      // 用户自己写的派生表重名列仍是 SQL 写法错误 → usage（不是 internal）
+      await expect(s.run('SELECT * FROM (SELECT 1 AS a, 2 AS a) x')).rejects.toMatchObject({ kind: 'usage' })
+    } finally { await s.close() }
+  })
+
+  it('schema_version 基表 + SCHEMA_VERSION view 并存：MySQL 的 utf8mb3_bin 排序下仍以精确表为准（Codex recheck27 F2/F6）', async () => {
+    const url = await fresh()
+    expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })
+    const c = await admin(url)
+    await c.query('CREATE VIEW `SCHEMA_VERSION` AS SELECT 1 AS version')
+    await c.end()
+    const st = await cmd(() => storeCommand(['status', '--backend', 'mysql', '--db', url]))
+    expect(st.ok, `status 不得被同名变体 view 判成非 CLI 库：${out.slice(0, 300)}`).toBe(true)
+    expect((st.data as Record<string, unknown>)['schema_version']).toBe(10)
+    const re = await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))
+    expect(re.ok, '同名变体 view 不得把一个合法库拒成他人库').toBe(true)
+  })
+
   it('读沙箱词法纯函数（本文件也跑一遍，不依赖容器）', () => {
     expect(() => analyzeStatement('SELECT 1')).not.toThrow()
     expect(() => analyzeStatement('SELECT 1; SELECT 2')).toThrow()

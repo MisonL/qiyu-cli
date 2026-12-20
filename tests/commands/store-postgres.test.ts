@@ -183,3 +183,92 @@ describePg('db tables（postgres）：同名外部表（foreign table）进类�
     expect(text, '不得报成「声明有而库中无」').not.toContain('声明有而库中无')
   })
 })
+
+describePg('store 对象清单与 db tables 同口径（Codex recheck27 独立评审 F1/F2/F3/F4）', () => {
+  // F1：`store status` / `store init` 此前用写路径 `store.tables()`（PG 按 table_type 过滤，
+  // view 被当「不存在」）与读路径 `queryObjectKinds`（不过滤）两份清单 —— 一条与声明表同名的
+  // view 会被同时报成「声明有而库中无」+「同名对象不是基表」（互相矛盾），且漏报未声明 view。
+  captureIt('同名 view 占声明表：store status 与 db tables 同结论，不再同时说「库中无」与「不是基表」', async () => {
+    const url = await newDb()
+    expect(await storeCommand(['init', '--backend', 'postgres', '--db', url])).toBe(0)
+    await adminQuery(url, 'DROP TABLE "tags"')
+    await adminQuery(url, 'CREATE VIEW "tags" AS SELECT 1 AS id')
+
+    out = ''
+    expect(await storeCommand(['status', '--backend', 'postgres', '--db', url])).toBe(0)
+    const st = JSON.parse(out) as {
+      data: { tables: Array<{ name: string }> }
+      meta: { warnings?: string[] }
+    }
+    const stText = (st.meta.warnings ?? []).join('\n')
+    expect(stText, '必须点名「不是基表」并带类型').toContain('不是基表')
+    expect(stText).toContain('类型 VIEW')
+    expect(stText, '同一对象不得同时被说成「库中无」').not.toContain('声明有而库中无')
+    expect(st.data.tables.map((t) => t.name), 'view 不得进 tables').not.toContain('tags')
+
+    out = ''
+    expect(await dbCommand(['tables', '--backend', 'postgres', '--db', url])).toBe(0)
+    const dt = JSON.parse(out) as { meta: { warnings?: string[] } }
+    const dtText = (dt.meta.warnings ?? []).join('\n')
+    expect(dtText).toContain('类型 VIEW')
+    expect(dtText, 'db tables 也不再报「库中无」').not.toContain('声明有而库中无')
+  })
+
+  captureIt('未声明的 view：store status 报「库中有而声明无」（与 db tables 一致，不再漏报）', async () => {
+    const url = await newDb()
+    expect(await storeCommand(['init', '--backend', 'postgres', '--db', url])).toBe(0)
+    await adminQuery(url, 'CREATE VIEW "my_view" AS SELECT 1 AS x')
+    out = ''
+    expect(await storeCommand(['status', '--backend', 'postgres', '--db', url])).toBe(0)
+    const stText = ((JSON.parse(out) as { meta: { warnings?: string[] } }).meta.warnings ?? []).join('\n')
+    expect(stText).toContain('库中有而声明无')
+    expect(stText).toContain('my_view')
+  })
+
+  // F2：无序 find + 大小写折叠匹配会选中同名变体 —— 库里同时有 `schema_version`（CLI 的基表）
+  // 与 `SCHEMA_VERSION`（view 变体）时，store status 曾报 schema_version=0，store init 可能
+  // 直接把合法库拒成「他人库」（PG 按创建顺序、MySQL 按 utf8mb3_bin 排序）。
+  captureIt('schema_version 基表 + SCHEMA_VERSION view 并存：init/status 都取精确拼写那一张（=10）', async () => {
+    const url = await newDb()
+    expect(await storeCommand(['init', '--backend', 'postgres', '--db', url])).toBe(0)
+    await adminQuery(url, 'CREATE VIEW "SCHEMA_VERSION" AS SELECT 1 AS version')
+
+    out = ''
+    expect(await storeCommand(['status', '--backend', 'postgres', '--db', url])).toBe(0)
+    expect((JSON.parse(out) as { data: { schema_version: number } }).data.schema_version,
+      'status 不得被同名变体 view 带成 0').toBe(10)
+
+    out = ''
+    expect(await storeCommand(['init', '--backend', 'postgres', '--db', url]),
+      '变体 view 不得让合法库被拒').toBe(0)
+    expect((JSON.parse(out) as { data: { schema_version: number } }).data.schema_version).toBe(10)
+  })
+
+  // F3：PG 的 information_schema 列比较是二进制大小写敏感 —— 固定字面量
+  // table_name='schema_version' 会把大小写变体表的列清单查成空，把成因说成「缺 version 列」。
+  captureIt('只有大小写变体 SCHEMA_VERSION（无精确 schema_version）：按「不是本 CLI 的库」判，不给错误的「缺 version 列」', async () => {
+    const url = await newDb()
+    await adminQuery(url, 'CREATE TABLE "SCHEMA_VERSION" ("version" INTEGER)')
+    await adminQuery(url, 'CREATE TABLE alien (a int)')
+    out = ''
+    const code = await storeCommand(['status', '--backend', 'postgres', '--db', url])
+    expect(code, '不是可用的 CLI 库 → 失败').toBe(1)
+    const e = JSON.parse(out).error as { message: string; hint?: string }
+    expect(e.message, '不得把成因说成「缺 version 列」（列清单其实是空的）').not.toContain('version 列')
+    expect(e.message).toContain('数据库结构不完整')
+    expect(e.hint).toMatch(/换 --db|换一个 --db|不是本 CLI/)
+  })
+
+  // F4：PG 的物化视图不在 information_schema.tables 里 —— 目录层完全看不见它，
+  // `store init` 会「成功」（CREATE TABLE IF NOT EXISTS 被跳过），但声明表永远建不出来。
+  captureIt('物化视图占声明表名：store init 不再静默成功', async () => {
+    const url = await newDb()
+    await adminQuery(url, 'CREATE MATERIALIZED VIEW tags AS SELECT 1 AS x')
+    out = ''
+    const code = await storeCommand(['init', '--backend', 'postgres', '--db', url])
+    expect(code, '同名物化视图占位时 init 不得报 ok').not.toBe(0)
+    const e = JSON.parse(out).error as { message: string }
+    expect(e.message).toContain('tags')
+    expect(e.message, '物化视图占名必须被看见（类型 MATERIALIZED VIEW）').toMatch(/不是本 CLI 创建|MATERIALIZED VIEW/)
+  })
+})

@@ -20,33 +20,45 @@ export const MYSQL_OBJECT_KINDS_SQL =
   'SELECT TABLE_NAME AS table_name, TABLE_TYPE AS table_type FROM information_schema.tables '
   + "WHERE table_schema = DATABASE() AND table_type IN ('BASE TABLE', 'VIEW')"
 
-/** MySQL：schema_version 的列名（当前库；表名匹配交给解析器的大小写不敏感规则）。 */
+/** MySQL：schema_version 的列名（当前库；表名按**实际对象名**精确匹配 ——
+ *  information_schema 的 TABLE_NAME 比较是二进制大小写敏感（utf8mb3_bin，实测））。 */
 export const MYSQL_SV_COLUMNS_SQL =
   'SELECT COLUMN_NAME AS column_name FROM information_schema.columns '
-  + "WHERE table_schema = DATABASE() AND table_name = 'schema_version' ORDER BY ordinal_position"
+  + 'WHERE table_schema = DATABASE() AND table_name = ? ORDER BY ordinal_position'
 
 /**
  * PostgreSQL：当前 schema 的对象清单（`current_schema()` 跟随连接的 search_path）。
  *
  * ⚠️ **不按 `table_type` 过滤**（Codex recheck26 P2）：PG 的 `information_schema.tables`
- * 里除 'BASE TABLE'/'VIEW' 还有 'FOREIGN'（外部表）与 'LOCAL TEMPORARY'。按类型过滤会
- * 把外部表**整个丢掉** —— 判据层（`object-kinds.ts` 的 `isBaseTable`）再也看不到它，
+ * 里除 'BASE TABLE'/'VIEW' 还有 'FOREIGN'（外部表）；`LOCAL TEMPORARY` 住在 `pg_temp_N`
+ * 里，`table_schema = current_schema()` 过滤后看不到它（Orca recheck27 P2-2 实测订正）。
+ * 按类型过滤会把外部表**整个丢掉** —— 判据层（`object-kinds.ts` 的 `isBaseTable`）再也看不到它，
  * 于是「同名对象是外部表」被报成「声明有而库中无」，提示还引导重建库（漏掉真正可诊断的
- * 对象类型）。保留原始类型、由判据分层：只有 'BASE TABLE' 算基表，其余（view / 外部表）
- * 一律进 `nonBaseObjects` 的「同名对象但不是基表」诊断。
+ * 对象类型）。保留原始类型、由判据分层：只有 'BASE TABLE' 算基表，其余（view / 外部表 /
+ * 物化视图）一律进 `nonBaseObjects` 的「同名对象但不是基表」诊断。
  */
 export const PG_OBJECT_KINDS_SQL =
-  "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = current_schema()"
+  "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = current_schema() "
+  // ⚠️ 物化视图不在 information_schema.tables 里（relkind='m'，只在 pg_matviews）——
+  // 不 UNION 进对象清单的话，一条同名物化视图对命令层**完全不可见**：`store init`
+  // 会静默成功（CREATE TABLE IF NOT EXISTS 被 PG 跳过），而声明表永远建不出来
+  // （Codex recheck27 独立评审 F4，PG 16 实测）。类型取 'MATERIALIZED VIEW'（非 BASE TABLE
+  // → 判据层归 nonBase，诊断里会点名）。
+  + 'UNION ALL '
+  + "SELECT matviewname AS table_name, 'MATERIALIZED VIEW' AS table_type "
+  + 'FROM pg_matviews WHERE schemaname = current_schema()'
 
-/** PostgreSQL：schema_version 的列名（当前 schema）。 */
+/** PostgreSQL：schema_version 的列名（当前 schema；表名按**实际对象名**精确匹配 ——
+ *  PG 的 information_schema 比较大小写敏感：`table_name = 'schema_version'` 命不中 `SCHEMA_VERSION`，
+ *  旧常量还可能给出「缺少 version 列，实际列：（空）」这条**成因错误**的诊断，Codex recheck27 F3）。 */
 export const PG_SV_COLUMNS_SQL =
-  "SELECT column_name FROM information_schema.columns "
-  + "WHERE table_schema = current_schema() AND table_name = 'schema_version' ORDER BY ordinal_position"
+  'SELECT column_name FROM information_schema.columns '
+  + 'WHERE table_schema = current_schema() AND table_name = ? ORDER BY ordinal_position'
 
 /** DuckDB：schema_version 的列名（表名匹配交给解析器的大小写不敏感规则）。 */
 export const DUCKDB_SV_COLUMNS_SQL =
-  "SELECT column_name FROM information_schema.columns WHERE table_schema='main' "
-  + "AND lower(table_name)='schema_version'"
+  'SELECT column_name FROM information_schema.columns WHERE table_schema=\'main\' '
+  + 'AND lower(table_name)=lower(?)'
 
 /**
  * SQLite：全库对象（`sqlite_*` 内建表在调用方过滤）。
@@ -60,8 +72,8 @@ export const SQLITE_OBJECT_KINDS_SQL =
   + "WHERE schema = 'main' AND type IN ('table', 'view', 'virtual', 'shadow') "
   + "AND name NOT LIKE 'sqlite_%'"
 
-/** SQLite：schema_version 的列名。表名是信任常量（本 CLI 的声明表）。 */
-export const SQLITE_SV_COLUMNS_SQL = "SELECT name AS column_name FROM pragma_table_info('schema_version')"
+/** SQLite：schema_version 的列名（表名走参数绑定；SQLite 标识符大小写不敏感）。 */
+export const SQLITE_SV_COLUMNS_SQL = 'SELECT name AS column_name FROM pragma_table_info(?)'
 
 /**
  * SQLite 的对象行 → `information_schema` 词汇（`BASE TABLE` / `VIEW`），
@@ -154,11 +166,18 @@ export function readColumnsSql(
   }
 }
 
-/** `schema_version` 的列名（两个后端同形：`{column_name}` 行）。 */
-export function readSvColumnsSql(backend: BackendName): string {
-  if (backend === 'postgres') return PG_SV_COLUMNS_SQL
-  if (backend === 'mysql') return MYSQL_SV_COLUMNS_SQL
-  return backend === 'sqlite' ? SQLITE_SV_COLUMNS_SQL : DUCKDB_SV_COLUMNS_SQL
+/** `schema_version` 的列名查询（`{column_name}` 行，参数绑定实际对象名）。
+ *  ⚠️ 表名按**实际对象名**匹配（Codex recheck27 F3）：PG/MySQL 的 information_schema 比较是
+ *  二进制大小写敏感 —— 固定字面量 `'schema_version'` 在表名是大小写变体（`SCHEMA_VERSION`）时
+ *  命中 0 行，诊断会报「schema_version 表缺少 version 列，实际列：（空）」—— 成因是错的。
+ *  调用方先用 `findSchemaVersionKind` 解析出实际对象名再传给这里。 */
+export function svColumnsQueryOf(
+  backend: BackendName, svName = 'schema_version',
+): { sql: string; params: unknown[] } {
+  const sql = backend === 'postgres' ? PG_SV_COLUMNS_SQL
+    : backend === 'mysql' ? MYSQL_SV_COLUMNS_SQL
+      : backend === 'sqlite' ? SQLITE_SV_COLUMNS_SQL : DUCKDB_SV_COLUMNS_SQL
+  return { sql, params: [svName] }
 }
 
 /** 全库对象（`{table_name, table_type}` 行；两个后端同形）。 */
@@ -173,12 +192,26 @@ export async function queryObjectKinds(
   return (await store.query(DUCKDB_OBJECT_KINDS_SQL)).rows
 }
 
-/** schema_version 的列名（原样，大小写交给 `sameObjectName` 比对）。 */
+/** schema_version 的列名（原样，大小写交给 `sameNameUnder` 比对）。 */
 export async function querySchemaVersionColumns(
-  store: Store, backend: BackendName,
+  store: Store, backend: BackendName, svName = 'schema_version',
 ): Promise<string[]> {
-  const sql = backend === 'postgres' ? PG_SV_COLUMNS_SQL
-    : backend === 'mysql' ? MYSQL_SV_COLUMNS_SQL
-      : backend === 'sqlite' ? SQLITE_SV_COLUMNS_SQL : DUCKDB_SV_COLUMNS_SQL
-  return (await store.query(sql)).rows.map((r) => String(r['column_name']))
+  const q = svColumnsQueryOf(backend, svName)
+  return (await store.query(q.sql, q.params)).rows.map((r) => String(r['column_name']))
+}
+
+/**
+ * 本后端「声明名 ↔ 元数据对象名」是否按**精确拼写**比较（口径见 `object-kinds.ts` 的
+ * `sameNameUnder`）：postgres 恒 true；duckdb / sqlite 恒 false；mysql 读
+ * `@@lower_case_table_names`（0 精确；1/2 不敏感 —— 与 `store/mysql.ts` 的迁移口径同源）。
+ */
+export async function exactNamesOfStore(store: Store, backend: BackendName): Promise<boolean> {
+  if (backend === 'postgres') return true
+  if (backend !== 'mysql') return false
+  const raw = (await store.query('SELECT @@lower_case_table_names AS v')).rows[0]?.['v']
+  const n = Number(raw)
+  if (n !== 0 && n !== 1 && n !== 2) {
+    throw new Error(`无法读取 MySQL 的 lower_case_table_names（得到 ${String(raw)}）—— 无法判定表名大小写口径`)
+  }
+  return n === 0
 }

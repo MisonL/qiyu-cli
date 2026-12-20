@@ -26,9 +26,11 @@ import type { SandboxSession } from '../query/sandbox.js'
 import { buildDirtyCountQuery, buildRangeQuery } from '../query/table-query.js'
 import {
   statGuard, schemaVersionMissing, storeTablesWarnings,
-  nonBaseObjectOf, nonBaseObjects, nonBaseTypeLabel, nonBaseTablesWarning, sameObjectName,
-  catalogColumnFailures, catalogObjectKinds, catalogObjectNames, catalogColumns, catalogSchemaVersionColumns,
+  nonBaseObjectOf, nonBaseObjects, nonBaseTypeLabel, nonBaseTablesWarning, sameNameUnder,
+  catalogColumnFailures, catalogObjectKinds, catalogColumns, catalogSchemaVersionColumns,
+  catalogExactNames,
 } from './store-precheck.js'
+import { objectKinds, findSchemaVersionKind } from '../store/object-kinds.js'
 import { suggestNames, thrownToQueryExit, missingTableCauses } from '../query/errors.js'
 import { TABLES, tableByName } from '../store/schema.js'
 import type { ColumnDef, TableDef } from '../store/schema.js'
@@ -250,13 +252,19 @@ export async function openGuardedSession(  flags: StoreFlags,
     // ⚠️ 经 `catalogRows`（不是裸 `metaHint.run`）：目录超过沙箱缺省 1000 行时，那只是
     // **截断页**；被挤掉的对象仍存在，据此判定「缺表 / 他人库」就是假归因。该 SQL 无
     // `ORDER BY`，谁在首页不是契约。
-    const names = await catalogObjectNames(metaHint)
+    const kinds = await catalogObjectKinds(metaHint)
+    // 名字同一性口径按后端（object-kinds.ts 的 sameNameUnder：PG / MySQL(lctn=0) 精确拼写）。
+    const exact = await catalogExactNames(metaHint)
+    const names = kinds.map((r) => String(r.table_name))
     // ⚠️ 表名不是身份证明（2026-11-07 审查实测）：别的工具也会建叫 schema_version 的表。
     // 只有该表在场时才补查列名 —— 零表/无该表时 `schemaVersionMissing` 不需要它。
-    const versionColumns = names.some((n) => sameObjectName('schema_version', n))
-      ? (await catalogSchemaVersionColumns(metaHint))
+    // 对象用 `findSchemaVersionKind` 解析（精确拼写优先，Codex recheck27 F2）；列名按
+    // **实际对象名**查（F3：PG/MySQL 的 information_schema 比较大小写敏感）。
+    const svKind = findSchemaVersionKind(objectKinds(kinds), exact)
+    const versionColumns = svKind !== undefined
+      ? (await catalogSchemaVersionColumns(metaHint, svKind.name))
       : undefined
-    const missing = schemaVersionMissing(config.path, names, versionColumns, backendFlag)
+    const missing = schemaVersionMissing(config.path, names, versionColumns, backendFlag, exact)
     if (missing !== null) {
       await session.close()
       return { exit: fail(missing) }
@@ -290,8 +298,9 @@ export async function tableUsableProblem(
   // 判据与文案从 query.ts 原样收编（口径与 `stats fields` 一致，同一条 message 形态）。
   const loc = storeLocationOf(opened.dbPath, opened.profileFlag, opened.backendFlag)
   const kinds = await catalogObjectKinds(session)
-  const exists = kinds.some((r) => sameObjectName(String(r.table_name), tableDef.name))
-  const nonBase = nonBaseObjectOf(kinds, tableDef.name)
+  const exact = await catalogExactNames(session)
+  const exists = kinds.some((r) => sameNameUnder(exact, String(r.table_name), tableDef.name))
+  const nonBase = nonBaseObjectOf(kinds, tableDef.name, exact)
   if (exists && nonBase === undefined) return null
   return fail({
     code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
@@ -340,19 +349,21 @@ async function dbTables(argv: string[]): Promise<number> {
     // `read_csv_auto` 类 view 同样整条失败）。这与 `store status` 的口径必须一致：
     // 只数基表，非基表进 warnings（`nonBaseTablesWarning` 是唯一渲染点）。
     const actual = await catalogObjectKinds(session)
+    const exact = await catalogExactNames(session)
     const actualNames = actual.map((r) => String(r.table_name))
     const nonBase = nonBaseObjects(actual)
-    // 声明名 → 库内实际名（DuckDB 标识符大小写不敏感，Codex PR#76：`"SCHEMA_VERSION"` 就是
-    // `schema_version` 本身）。下面 COUNT 用声明的名字（解析器照样能解析到），只在映射处用。
+    // 声明名 → 库内实际名（按后端口径 `sameNameUnder`：DuckDB/SQLite 折 ASCII 大小写，
+    // PG/MySQL(lctn=0) 只认精确拼写 —— Codex recheck27 F6）。下面 COUNT 用声明的名字
+    // （解析器照样能解析到），只在映射处用。
     const actualNameOf = (declared: string): string | undefined =>
-      actualNames.find((n) => sameObjectName(n, declared))
-    const actualSet = new Set(actualNames.filter((n) => !nonBase.some((x) => sameObjectName(n, x.name))))
+      actualNames.find((n) => sameNameUnder(exact, n, declared))
+    const actualSet = new Set(actualNames.filter((n) => !nonBase.some((x) => sameNameUnder(exact, n, x.name))))
     // ⚠️ 两半漂移的 warning 走 `storeTablesWarnings`（**唯一渲染点**，2026-11-02 收敛）：
     // 此前本命令自己拼「声明有而库中无」+ `missingTableCauses`，而 `store status`/`init`
     // 只拼「库中有而声明无」—— 同一库两种漂移，两条命令各报一半，缺表那半在 store 上
     // 静默。这里与 store 现在共用同一个渲染器，`declaredMissing` 也不再单独算。
     const warnings = [
-      ...(storeTablesWarnings(actualNames, opened.dbPath, opened.profileFlag, opened.backendFlag) ?? []),
+      ...(storeTablesWarnings(actualNames, opened.dbPath, opened.profileFlag, opened.backendFlag, exact) ?? []),
       ...(nonBaseTablesWarning(nonBase) ?? []),
     ]
 
@@ -505,8 +516,9 @@ async function dbDescribe(argv: string[]): Promise<number> {
     // `daily_overview` view 会让 `COUNT(*)` 执行 view → Catalog Error → 整条命令退出 2，
     // 报文还把 view 定义里的底表名说成「表不存在」。
     const kinds = await catalogObjectKinds(session)
-    const present = kinds.some((r) => sameObjectName(String(r.table_name), table.name))
-    const nonBase = nonBaseObjectOf(kinds, table.name)
+    const exact = await catalogExactNames(session)
+    const present = kinds.some((r) => sameNameUnder(exact, String(r.table_name), table.name))
+    const nonBase = nonBaseObjectOf(kinds, table.name, exact)
     if (nonBase !== undefined) {
       warnings.push(`表 ${table.name} 在库中不是基表（${nonBaseTypeLabel(nonBase)}），本命令未执行它：以下为声明元数据`
         + '（row_count/time_range 无法得知，置 null）。用 `'

@@ -14,11 +14,11 @@
 // tx 投影不受队列约束（AsyncLocalStorage 令牌），迟到续体与并发链一律拒绝。
 
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { MIGRATIONS, ddlFor, tableByName, type MigrationExec, type TableDef } from './schema.js'
-import { objectKinds, isBaseTable, sameObjectName, tablePresenceOf, type ObjectKind, type TablePresence } from './object-kinds.js'
+import { MIGRATIONS, ddlFor, tableByName, declaredNameUnder, type MigrationExec, type TableDef } from './schema.js'
+import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, type ObjectKind, type TablePresence } from './object-kinds.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
 import { pinPostgresSearchPath } from '../core/pg-session.js'
-import { PG_OBJECT_KINDS_SQL } from './catalog.js'
+import { PG_OBJECT_KINDS_SQL, PG_SV_COLUMNS_SQL } from './catalog.js'
 import { planUpsert, upsertSql, upsertParams, assertUpsertRows } from './upsert.js'
 import { isModuleNotFound } from './retry.js'
 import { translatePlaceholders } from '../core/placeholders.js'
@@ -147,15 +147,16 @@ const ADVISORY_LOCK_KEY = 1904251765 // `'qiyu'` 的 ASCII；第二键 = hashtex
 const LOCK_SQL = `SELECT pg_try_advisory_lock(${ADVISORY_LOCK_KEY}, hashtext(current_database())) AS got`
 const UNLOCK_SQL = `SELECT pg_advisory_unlock(${ADVISORY_LOCK_KEY}, hashtext(current_database())) AS freed`
 
-// ⚠️ 对象清单用**共享常量**（catalog.ts 的 PG_OBJECT_KINDS_SQL，唯一实现点）：此前本文件
-// 有一份私有副本（按 table_type 过滤 'BASE TABLE'/'VIEW'），命令层目录查询用的是另一份
-// —— 外部表（'FOREIGN'）只在其中一份可见，两条通道对同一个库给出不同诊断
-// （Codex recheck26 P2）。共享后：判据层（object-kinds.ts 的 isBaseTable）统一分类，
-// 只有 'BASE TABLE' 算基表，其余（view / 外部表）一律进「同名对象但不是基表」的诊断。
+// ⚠️ 对象清单用**共享常量**（catalog.ts 的 PG_OBJECT_KINDS_SQL，唯一实现点）：此前有
+// **两份**且口径不同（Codex recheck26 P2）—— 命令层目录查询用的那一份按 table_type 过滤
+// （外部表不可见），本文件这份不按类型过滤；两条通道对同一个库给出不同诊断。共享后：
+// 判据层（object-kinds.ts 的 isBaseTable）统一分类，只有 'BASE TABLE' 算基表，
+// 其余（view / 外部表）一律进「同名对象但不是基表」的诊断。
+// （Codex recheck27 独立评审 P3-2：上一版注释把「哪一侧曾按类型过滤」写反了，已订正。）
 const OBJECT_KINDS_SQL = PG_OBJECT_KINDS_SQL
-const SV_COLUMNS_SQL =
-  "SELECT column_name FROM information_schema.columns "
-  + "WHERE table_schema = current_schema() AND table_name = 'schema_version' ORDER BY ordinal_position"
+// ⚠️ 同为共享常量（catalog.ts 的 PG_SV_COLUMNS_SQL，Codex recheck27 F3/F8）：
+// 表名按**实际对象名**精确匹配（PG 的 information_schema 比较是大小写敏感的）。
+const SV_COLUMNS_SQL = PG_SV_COLUMNS_SQL
 const SV_STAT_SQL = 'SELECT COUNT(*) AS n, MAX(version) AS v FROM schema_version'
 
 export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, deps: PgDeps = {}): Promise<Store> {
@@ -321,13 +322,15 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
     return Number(r.rows[0]?.['n'] ?? 0)
   }
 
+  // ⚠️ 契约（Codex recheck27 F1/F7）：**全库对象**（含 view/外部表），与读路径
+  // `queryObjectKinds` 同一份共享清单（PG_OBJECT_KINDS_SQL）—— 此前只列 BASE TABLE，
+  // 与读路径口径分叉，「同名 view」会被同时报成缺表与不是基表。由调用方按
+  // `nonBaseObjects` 判基表。名字归位按 PG 口径（精确拼写：变体名是另一个对象，不折）。
   const doTables = async (): Promise<string[]> => {
-    const rows = await doQuery(
-      "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() "
-      + "AND table_type = 'BASE TABLE'", [])
+    const rows = await doQuery(OBJECT_KINDS_SQL, [])
     return rows.rows
       .map((x) => String(x['table_name']))
-      .map((n) => tableByName(n)?.name ?? n)
+      .map((n) => declaredNameUnder(true, n))
       .sort()
   }
 
@@ -472,16 +475,17 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
   // —— 他人库指纹（与 duckdb/sqlite 同判据，foreign.ts 唯一实现点）——
   const readKinds = async (): Promise<ObjectKind[]> =>
     objectKinds((await doQuery(OBJECT_KINDS_SQL, [])).rows)
-  const readSvColumns = async (): Promise<string[]> =>
-    (await doQuery(SV_COLUMNS_SQL, [])).rows.map((r) => String(r['column_name']))
+  const readSvColumns = async (svName: string): Promise<string[]> =>
+    (await doQuery(SV_COLUMNS_SQL, [svName])).rows.map((r) => String(r['column_name']))
   const readSchemaVersion = async (): Promise<{ count: number; value: string | number | null }> => {
     const r = (await doQuery(SV_STAT_SQL, [])).rows[0]
     return { count: Number(r?.['n'] ?? 0), value: (r?.['v'] ?? null) as string | number | null }
   }
   const readIdentity = async (kinds: ObjectKind[]): Promise<StoreIdentity> => {
-    const svKind = kinds.find((k) => sameObjectName(k.name, 'schema_version'))
+    // 精确拼写优先（Codex recheck27 F2）：PG 的带引号标识符按精确拼写比较，大小写变体是另一个对象。
+    const svKind = findSchemaVersionKind(kinds, true)
     if (svKind === undefined || !isBaseTable(svKind)) return { kinds }
-    const svColumns = await readSvColumns()
+    const svColumns = await readSvColumns(svKind.name)
     if (!svColumns.some((c) => sameObjectName(c, 'version'))) return { kinds, svColumns }
     const sv = await readSchemaVersion()
     return { kinds, svColumns, svRowCount: sv.count, svMaxVersion: sv.value ?? undefined }
@@ -489,13 +493,26 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
   const foreignStore = async (): Promise<string | null> => {
     const kinds = await readKinds()
     const latest = MIGRATIONS.reduce((m, x) => Math.max(m, x.version), 0)
-    return foreignStoreMessage(await readIdentity(kinds), displayPath, latest)
+    return foreignStoreMessage(await readIdentity(kinds), displayPath, latest, true)
   }
 
   const migrationExec = (): MigrationExec => Object.assign(
     async (sql: string) => { await doExec(sql) },
     {
-      ddl: async (t: TableDef) => { await doExec(ddlFor(t)) },
+      ddl: async (t: TableDef) => {
+        // ⚠️ 「同名非基表对象占位」时 `CREATE TABLE IF NOT EXISTS` 会**静默跳过**
+        // （PostgreSQL 只发一条 NOTICE relation already exists, skipping —— 物化视图也
+        // 一样；Codex recheck27 F4 实测 init 报 ok 但声明表从没建出来）。迁移在 DDL 前
+        // 先问一次对象形态（与 v10 自恢复的 tablePresence 同一判据），不是基表就停手点名。
+        const p = tablePresenceOf(await readKinds(), t.name, true)
+        if (p.kind === 'other') {
+          throw new Error(
+            `迁移无法建表 ${t.name}：库里存在同名但不是基表的对象 ${p.name}（类型 ${p.type ?? '未知'}）`
+            + '—— CREATE TABLE IF NOT EXISTS 会跳过它，声明表不会被建出来。请先人工处理该对象'
+            + '（改名或删除），或换一个 --db 路径重建')
+        }
+        await doExec(ddlFor(t))
+      },
       addColumnIfMissing: async (table: string, column: string, type: 'VARCHAR' | 'INTEGER') => {
         // PostgreSQL 原生支持 IF NOT EXISTS（与 DuckDB 同款）。
         await doExec(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${type}`)
@@ -503,9 +520,11 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
       // 迁移自恢复用（Codex recheck23 P2-3 / recheck24 P2）：走仓内**同一套**对象身份口径
       // （object-kinds.ts 的 tablePresenceOf）—— 只认基表（同名 view 不算「表」），
       // 名字只折叠 ASCII A–Z（不用 SQL 的 lower()：那是 Unicode 折叠）。
-      // ⚠️ PG 的 information_schema.tables 里 table_type 可能是 'BASE TABLE'/'VIEW'/
-      // 'FOREIGN TABLE'/'LOCAL TEMPORARY'…；目录查询已按 'BASE TABLE'/'VIEW' 取，
-      // isBaseTable 再把 view 判成「不是基表」，迁移据此停手并点名。
+      // ⚠️ PG 的 information_schema.tables 的 table_type 取值是 'BASE TABLE' / 'VIEW' /
+      // 'FOREIGN'（'LOCAL TEMPORARY' 在 pg_temp 里，current_schema() 过滤后不可见）；
+      // 目录查询不按类型过滤，isBaseTable 只认 'BASE TABLE'，其余一律判成「不是基表」，
+      // 迁移据此停手并点名（Codex recheck27 P3-3：旧注释取值写成 'FOREIGN TABLE' 且称
+      // 目录查询按类型取，两处都已过时）。
       // ⚠️ PG 的带引号标识符按**精确拼写**比较（`"sync_gaps"` 命不中 `SYNC_GAPS`）→
       // quotedExactMatch=true：大小写变体既不是迁移要动的对象，也不能报「不存在」
       // 让迁移继续跑到拷贝才炸 —— 报成冲突才能点名成因。
@@ -526,14 +545,14 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
           ;(err as { hint?: string }).hint = NOT_CLI_CREATED_HINT
           throw err
         }
-        const hasSv = (await readKinds()).some((k) => sameObjectName(k.name, 'schema_version'))
+        const hasSv = findSchemaVersionKind(await readKinds(), true) !== undefined
         if (!hasSv) return 0
         const sv = await readSchemaVersion()
         return Number(sv.value ?? 0)
       })
       for (const m of MIGRATIONS.filter((x) => x.version > v).sort((a, b) => a.version - b.version)) {
         await store.transaction(async () => {
-          const hasSv = (await readKinds()).some((k) => sameObjectName(k.name, 'schema_version'))
+          const hasSv = findSchemaVersionKind(await readKinds(), true) !== undefined
           if (hasSv) {
             const cur = await readSchemaVersion()
             const curV = Number(cur.value ?? 0)

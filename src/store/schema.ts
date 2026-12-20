@@ -373,6 +373,18 @@ export function tableByName(name: string): TableDef | undefined {
   return TABLES.find((t) => fold(t.name) === key)
 }
 
+/**
+ * 元数据里的对象名 → 声明名 的归位（口径同 `object-kinds.ts` 的 `sameNameUnder`）：
+ *   · exact=false（DuckDB / SQLite / MySQL lctn≠0）—— 大小写不敏感，`"TICKETS"` 就是
+ *     `tickets` 这个对象，归位成声明名（`store status` 的 tables 清单与 count 都按声明名）；
+ *   · exact=true（PG / MySQL lctn=0）—— 只有**精确拼写**等于声明名才归位：`SCHEMA_VERSION`
+ *     是另一个对象，原样保留（否则它会和 `schema_version` 被折成同一个名字）。
+ */
+export function declaredNameUnder(exact: boolean, name: string): string {
+  if (exact) return TABLES.find((t) => t.name === name)?.name ?? name
+  return tableByName(name)?.name ?? name
+}
+
 /** v1 基线批次（C1 交付的四张）；v3/v5 起的数据表批次不进 v1 建表循环。 */
 export const V1_TABLES = ['schema_version', 'sync_state', 'sync_gaps', 'tags']
 
@@ -556,7 +568,9 @@ export const MIGRATIONS: Migration[] = [
           '迁移 v10（重建 sync_gaps）无法继续：当前 schema 里既没有 sync_gaps 也没有 sync_gaps_v10'
           + '—— 重建迁移要拿旧表拷数据，这张表可能已被手工删过（或库不完整）。先备份该库，'
           + '再人工补齐这张表（从备份里恢复旧表最省事）；要重建就指向另一个 --db 路径'
-          + '（或另一个 schema），不要删掉现在这个库 —— 同一个库里可能还有别的 schema 的业务表')
+          + '（postgres 可把连接串的 search_path 指向另一个 schema —— 本 CLI 没有独立的 '
+          + '--schema 开关，Codex recheck27 P3-7），不要删掉现在这个库 —— 同一个库里可能还有'
+          + '别的 schema 的业务表')
       }
       if (tmp.kind === 'table') await exec('DROP TABLE "sync_gaps_v10"')
       // ⚠️ C2-mysql：新建临时表走 exec.ddl（类型映射按后端），不再内联裸 VARCHAR DDL。

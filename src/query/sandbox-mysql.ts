@@ -424,7 +424,23 @@ export async function openMysqlSandbox(cfg: StoreConfig, deps: MysqlSandboxDeps 
           rows = r[0] as unknown[][]
           fields = r[1] as MysqlField[] | undefined
         } catch (e) {
-          throw mapExecError(e, shown, timeoutMs, timeoutHint)
+          // ⚠️ MySQL 的派生表**不允许重名列**（ER_DUP_FIELDNAME 1060），而顶层 SELECT 允许
+          // —— `SELECT * FROM a JOIN b ON …`（两边都有同名列，最常见的写法）在包装下必然
+          // 失败，服务端裸跑同一条 SQL 却是成功的（Codex recheck27 F5，实测）。被包装
+          // 弄坏时退回**不包装**执行（客户端按 limit 切片；`rows.length > limit` 判截断不变）。
+          // 不包装时结果不再被服务端 LIMIT 收口 —— 只在这一条重试路径上；用户 SQL 自身
+          // 的重名列错误（如他把重名列查询又套进自己的派生表）照常抛出并按用法错归因。
+          if (!isExplain && (e as { code?: unknown })?.code === 'ER_DUP_FIELDNAME') {
+            try {
+              const r = await c.query(params.length > 0 ? { sql: body, values: params } : { sql: body })
+              rows = r[0] as unknown[][]
+              fields = r[1] as MysqlField[] | undefined
+            } catch (e2) {
+              throw mapExecError(e2, shown, timeoutMs, timeoutHint)
+            }
+          } else {
+            throw mapExecError(e, shown, timeoutMs, timeoutHint)
+          }
         }
         const cols = fields?.map((f) => f.name) ?? []
         if (cols.includes('__proto__')) {
@@ -517,7 +533,10 @@ function mapExecError(e: unknown, shown: string, timeoutMs: number, timeoutHint:
     })
   }
   if (code === 'ER_NO_SUCH_TABLE' || code === 'ER_BAD_FIELD_ERROR'
-    || code === 'ER_PARSE_ERROR' || code === 'ER_SP_DOES_NOT_EXIST') {
+    || code === 'ER_PARSE_ERROR' || code === 'ER_SP_DOES_NOT_EXIST'
+    // 重名列（1060）：包装层的重名列已由 run 的不包装重试兜住；仍走到这里的是用户
+    // 自己的派生表重名 —— 是 SQL 写法问题（usage），不是 CLI 内部故障（Codex recheck27 F5）。
+    || code === 'ER_DUP_FIELDNAME') {
     // 交给 errors.ts 细化：表/列候选、语法错措辞（cause 原文）。
     return sandboxError('usage', `查询执行失败（底层：${msg}）`, { code: 'query_error', cause: e })
   }

@@ -12,8 +12,9 @@
 // D-T11 追加：src/sync/tasks/knowledge.ts 常量 SELECT 1 处
 //（knowledge.categories 的驱动序 SELECT DISTINCT robot_id），不在上述 9 处内。
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { MIGRATIONS, TABLES, ddlFor, tableByName, type TableDef } from './schema.js'
-import { objectKinds, isBaseTable, sameObjectName, tablePresenceOf, type ObjectKind, type TablePresence } from './object-kinds.js'
+import { MIGRATIONS, TABLES, ddlFor, tableByName, declaredNameUnder, type TableDef } from './schema.js'
+import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, type ObjectKind, type TablePresence } from './object-kinds.js'
+import { DUCKDB_OBJECT_KINDS_SQL } from './catalog.js'
 import { planUpsert, upsertSql, upsertParams } from './upsert.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
 import { retryWithBackoff, isLockError, isModuleNotFound, lockHolderInfo } from './retry.js'
@@ -1402,7 +1403,7 @@ export async function createDuckDbStore(cfg: StoreConfig, mode: StoreMode, deps:
     // view 也算作表，对 view 执行 MAX(version) 会让 init 报 Conversion Error（internal）——
     // 本 CLI 从不把 schema_version 建成 view，`store/foreign.ts` 按 kinds 先判类型，
     // 是 view 就不求值。
-    const svKind = kinds.find((k) => sameObjectName(k.name, 'schema_version'))
+    const svKind = findSchemaVersionKind(kinds, false)
     if (svKind === undefined || !isBaseTable(svKind)) return { kinds }
     const r = await store.execSql(
       "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'main'")
@@ -1432,13 +1433,14 @@ export async function createDuckDbStore(cfg: StoreConfig, mode: StoreMode, deps:
       if (mode === 'ro') throw usage('只读模式下不能初始化（需 rw 模式）')
       // 他人库防线（spec §6.1）：判据与文案的唯一实现在 `store/foreign.ts`
       // （① 有表但无 schema_version；②–⑤ 由 readIdentity + foreignStoreMessage 判）。
-      const existing = await store.execSql(`SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'main'`)
+      // ⚠️ 对象清单用共享常量（catalog.ts 的 DUCKDB_OBJECT_KINDS_SQL，唯一实现点；Codex recheck27 F8）。
+      const existing = await store.execSql(DUCKDB_OBJECT_KINDS_SQL)
       const kinds = objectKinds((existing as { getRowObjectsJson: () => Record<string, unknown>[] })
         .getRowObjectsJson())
       const latest = MIGRATIONS.reduce((m, x) => Math.max(m, x.version), 0)
       // ⚠️ 存在性与类型都按大小写不敏感判（Codex PR#76）：DuckDB 标识符大小写不敏感，
       // 一条 `"SCHEMA_VERSION"` view 会被下面的 `MAX(version)` 按小写名执行。
-      const svKind = kinds.find((k) => sameObjectName(k.name, 'schema_version'))
+      const svKind = findSchemaVersionKind(kinds, false)
       if (kinds.length > 0 && svKind === undefined) {
         // ⚠️ 他人库 → store_not_initialized、退出码 1（spec §8.2 成因 6）——不是 usage。
         const err = new Error(foreignStoreMessage({ kinds }, cfg.path, latest)
@@ -1485,8 +1487,7 @@ export async function createDuckDbStore(cfg: StoreConfig, mode: StoreMode, deps:
               // quotedExactMatch=false：DuckDB 的带引号标识符也大小写不敏感（实测见
               // object-kinds.ts 的 sameObjectName）—— 变体名就是同一张表/同一个 view。
               tablePresence: async (table: string): Promise<TablePresence> => {
-                const r = await store.execSql(
-                  "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'main'")
+                const r = await store.execSql(DUCKDB_OBJECT_KINDS_SQL)
                 const kinds = objectKinds((r as { getRowObjectsJson: () => Record<string, unknown>[] })
                   .getRowObjectsJson())
                 return tablePresenceOf(kinds, table, false)
@@ -1504,9 +1505,9 @@ export async function createDuckDbStore(cfg: StoreConfig, mode: StoreMode, deps:
       // sync）拿这些名字去 `assertTable`（按声明名查）并比对声明集 —— 原样返回大写名会让
       // `store status` 在 `count('SCHEMA_VERSION')` 上抛 usage（实测退出码 2），
       // 并把它同时报成「声明有而库中无」与「库中有而声明无」。未声明的对象原样返回。
-      const r = await store.execSql(`SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'`)
+      const r = await store.execSql(DUCKDB_OBJECT_KINDS_SQL)
       return (r as { getRowObjectsJson: () => Record<string, unknown>[] }).getRowObjectsJson()
-        .map((x) => tableByName(String(x.table_name))?.name ?? String(x.table_name)).sort()
+        .map((x) => declaredNameUnder(false, String(String(x.table_name)))).sort()
     },
     async count(table: string): Promise<number> {
       assertTable(table)
