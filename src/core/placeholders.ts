@@ -6,6 +6,8 @@
 //   · 行注释 `-- …` 与**可嵌套**的块注释 `/* … */`（PostgreSQL 允许嵌套）
 //   · 美元引用 `$$…$$` / `$tag$…$tag$`
 // 里的 `?` 一律不翻译；JSONB 运算符 `?`、`?|`、`?&` 也保留（`?` 处于中缀操作数之间）。
+// ⚠️ 例外见 CLAUSE_KEYWORDS_AFTER_PLACEHOLDER：占位符后紧跟子句关键字（`LIKE ? ESCAPE`）
+// 时字符类别与中缀运算符无法区分，按占位符翻译。
 //
 // 适用范围：可信代码生成的 SQL（upsertSql、方言层、沙箱生成式查询）。用户 `--sql`
 // 仍按既有规则拒绝占位符（参数个数不匹配），不经过本函数的输出。
@@ -16,6 +18,27 @@
 
 const OPERAND_END = /[A-Za-z0-9_\])"']/
 const OPERAND_START = /[A-Za-z0-9_\[("']/
+
+/**
+ * 生成式 SQL 里占位符后面可能紧跟的**子句关键字**（封闭集合；目前只有 LIKE 的 ESCAPE）。
+ *
+ * ⚠️ 为什么需要（recheck27 CodeRabbit delta 实测）：`WHERE "name" LIKE ? ESCAPE '!'` 的
+ * `?` 左邻是 `LIKE` 的 `E`（操作数形态）、右邻是 `ESCAPE` 的 `E`（也是操作数形态）——
+ * 仅凭字符类别与 JSONB 的 `?` 运算符（`payload ? 'k'`）无法区分，格式化器会把这个
+ * **占位符**保留成字面 `?`，PG 收到后按语法错拒绝（实测 `type "escape" does not exist`，
+ * 整条 resolve 失败）。属于真实生成式 SQL 的关键字邻接才放进这个集合；不在集合里的
+ * 操作数-操作数形态仍按 JSONB 运算符保留。新增生成式 SQL 若在占位符后接了别的关键字，
+ * 把它加进来（漏加会以服务端报错暴露，不是静默错数据）。
+ */
+const CLAUSE_KEYWORDS_AFTER_PLACEHOLDER = new Set(['ESCAPE'])
+
+/** `at` 之后的第一个词（跳过空白）是否为上面的子句关键字。 */
+function clauseKeywordAt(sql: string, at: number): boolean {
+  let k = at + 1
+  while (k < sql.length && /\s/.test(sql[k]!)) k++
+  const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(sql.slice(k))
+  return m !== null && CLAUSE_KEYWORDS_AFTER_PLACEHOLDER.has(m[0].toUpperCase())
+}
 
 /** 把 `?` 依次替换为 `$1..$n`；跳过字符串/标识符/注释/美元引用与 JSONB `?` 运算符。 */
 export function translatePlaceholders(sql: string): string {
@@ -105,7 +128,8 @@ export function translatePlaceholders(sql: string): string {
     if (ch === '?') {
       const nxt = sql[i + 1]
       if (nxt === '|' || nxt === '&') { out += ch; i++; continue }
-      if (OPERAND_END.test(prevNonSpace(i)) && OPERAND_START.test(nextNonSpace(i))) {
+      if (OPERAND_END.test(prevNonSpace(i)) && OPERAND_START.test(nextNonSpace(i))
+          && !clauseKeywordAt(sql, i)) {
         out += ch; i++; continue
       }
       n++

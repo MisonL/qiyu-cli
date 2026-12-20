@@ -26,7 +26,7 @@ import {
   pgSaysMissingName, isPgSyntaxError, isPgMissingFunction,
 } from './native-error.js'
 import { stderrDiagnostic } from '../core/stderr-notice.js'
-import { isSqlUri } from '../core/db-uri.js'
+import { isPostgresUri, isSqlUri } from '../core/db-uri.js'
 
 /**
  * OOM 的可操作 hint（2026-11-05：两处出口共用一份，避免同一成因两种说法）。
@@ -238,7 +238,11 @@ export function missingTableCauses(path: string, profileFlag?: string, backendFl
   // 由服务端持有，没有「库文件」可备份/删除（旧文案教用户删一个不存在的东西，且 PG 的库
   // 还可能装着别的 schema 的业务表 —— 照做会误伤）。服务器型后端给「换新的库/连接串」。
   if (isSqlUri(path)) {
-    return head + '需换一个库：在服务端新建一个空库（或把连接串的 search_path 指到另一个 schema），'
+    // search_path 替代方案只对 PostgreSQL 成立（它的 schema = 连接串里的 search_path）；
+    // MySQL 没有这层可选范围（库名就是连接串 path），给 MySQL 用户的 hint 不得提它
+    // （CodeRabbit recheck27 delta minor）。
+    const alt = isPostgresUri(path) ? '（或把连接串的 search_path 指到另一个 schema）' : ''
+    return head + '需换一个库：在服务端新建一个空库' + alt + '，'
       + '再把 --db 换成新库的连接串跑 ' + storeInitCommand('<新连接串>', undefined, backendFlag) + ' 建库、'
       + syncRunCommand('<新连接串>', profileFlag, backendFlag) + ' 重新拉取'
       + '（把 <新连接串> 整段替换成新连接串，不要指回原库）'

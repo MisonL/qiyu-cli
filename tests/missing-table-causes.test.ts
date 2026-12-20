@@ -134,6 +134,29 @@ describe('缺表成因的行为口径（真 DuckDB）', () => {
   })
 })
 
+describe('服务器型后端的缺表对策（纯函数口径）', () => {
+  const PG = 'postgres://u:secret@127.0.0.1:5432/db'
+  const MY = 'mysql://u:secret@127.0.0.1:3306/db'
+
+  it('postgres：换库与 search_path 两种替代都给，且不回显连接串', () => {
+    const text = missingTableCauses(PG)
+    expect(text).toContain('需换一个库')
+    expect(text).toContain('在服务端新建一个空库（或把连接串的 search_path 指到另一个 schema），再把')
+    expect(text).toContain('（把 <新连接串> 整段替换成新连接串，不要指回原库）')
+    expect(text).not.toContain('需重建库')
+    expect(text).not.toContain('secret')
+  })
+
+  it('mysql：只给「换库」，不得提 search_path（MySQL 没有这层可选范围；CodeRabbit recheck27 复审 minor）', () => {
+    const text = missingTableCauses(MY)
+    expect(text).toContain('需换一个库')
+    expect(text).toContain('在服务端新建一个空库，再把')
+    expect(text).not.toContain('search_path')
+    expect(text).not.toContain('需重建库')
+    expect(text).not.toContain('secret')
+  })
+})
+
 describe('缺表成因的漂移守卫（源码文本）', () => {
   const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
   const SRC = join(ROOT, 'src')

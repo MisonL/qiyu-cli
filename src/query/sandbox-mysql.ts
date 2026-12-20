@@ -34,10 +34,26 @@ export const MAX_RESULT_BYTES = 32 * 1024 * 1024
 const DEFAULT_LIMIT = 1000
 
 interface MysqlField { name: string }
+/** 底层（非 promise）连接的查询命令：`stream()` 给对象模式行流（mysql2 3.x 内部形态）。 */
+interface MysqlCoreQuery {
+  stream(): MysqlRowStream
+}
+/** 行流（object-mode Readable）：可 `for await` 消费；`fields` 事件带列描述。 */
+interface MysqlRowStream extends AsyncIterable<unknown> {
+  destroy(): void
+  on(event: 'fields', fn: (fields: MysqlField[]) => void): void
+}
+interface MysqlCoreConnection {
+  query(opts: { sql: string; values?: unknown[] }): MysqlCoreQuery
+}
 interface MysqlConnection {
   query(opts: { sql: string; values?: unknown[] }): Promise<[unknown, unknown]>
   end(): Promise<void>
   on?(event: string, fn: (e: unknown) => void): void
+  /** `PromiseConnection.connection`（底层连接）—— 有界行流读取的唯一入口。 */
+  connection?: MysqlCoreConnection
+  /** 同步关断底层连接（close 的别名）：截断读取后让后续命令立即失败而不是排在队列里。 */
+  destroy?(): void
 }
 interface MysqlModule {
   createConnection(opts: Record<string, unknown>): Promise<MysqlConnection>
@@ -304,6 +320,43 @@ function mysqlSandboxParams(values: readonly unknown[]): unknown[] {
   return values.map((v) => v === undefined ? null : typeof v === 'bigint' ? v.toString() : v)
 }
 
+/**
+ * 不包装执行的**有界**读取（重名列 JOIN 的退路口，见 run() 里的注释）。
+ *
+ * 为什么不直接用 promise 的 `c.query(body)`：那会把**整个结果集**缓冲进客户端
+ * （`rowsAsArray` 的整块行数组），而这条路径没有被服务端 `LIMIT` 收口 —— 一条重名列的
+ * 大 JOIN 就能把进程内存打爆（CodeRabbit recheck27 delta major）。这里改走底层连接的
+ * 对象模式行流：凑满 `limit + 1` 行就停，行数与内存都与包装路径同一上限（`truncated`
+ * 判据不变）；确认截断后立刻关断连接 —— 剩余传输不再挡在本次 ROLLBACK 前面（下一
+ * 条查询会自动重连）。
+ */
+async function runUnwrappedBounded(
+  c: MysqlConnection, body: string, params: unknown[], limit: number,
+): Promise<{ rows: unknown[][]; fields: MysqlField[] | undefined }> {
+  const core = c.connection
+  if (core === undefined) {
+    // mysql2 3.x 的 promise Connection 一定暴露 `connection`；拿不到说明驱动形态变了 ——
+    // 按错误报出，不退回无界缓冲（那正是本条要修的问题）。
+    throw new Error('mysql2 驱动未暴露底层连接，无法有界读取重名列结果（请确认 mysql2 版本 ≥ 3）')
+  }
+  const q = core.query(params.length > 0 ? { sql: body, values: params } : { sql: body })
+  const stream = q.stream()
+  const rows: unknown[][] = []
+  let fields: MysqlField[] | undefined
+  // `fields` 事件先于首行到达；列描述与包装路径同源（同一个 parser）。
+  stream.on('fields', (f) => { fields = f })
+  try {
+    for await (const row of stream) {
+      rows.push(row as unknown[])
+      if (rows.length > limit) break
+    }
+  } finally {
+    stream.destroy()
+  }
+  if (rows.length > limit) c.destroy?.()
+  return { rows, fields }
+}
+
 export async function openMysqlSandbox(cfg: StoreConfig, deps: MysqlSandboxDeps = {}): Promise<SandboxSession> {
   let mod: MysqlModule
   try {
@@ -427,14 +480,15 @@ export async function openMysqlSandbox(cfg: StoreConfig, deps: MysqlSandboxDeps 
           // ⚠️ MySQL 的派生表**不允许重名列**（ER_DUP_FIELDNAME 1060），而顶层 SELECT 允许
           // —— `SELECT * FROM a JOIN b ON …`（两边都有同名列，最常见的写法）在包装下必然
           // 失败，服务端裸跑同一条 SQL 却是成功的（Codex recheck27 F5，实测）。被包装
-          // 弄坏时退回**不包装**执行（客户端按 limit 切片；`rows.length > limit` 判截断不变）。
-          // 不包装时结果不再被服务端 LIMIT 收口 —— 只在这一条重试路径上；用户 SQL 自身
-          // 的重名列错误（如他把重名列查询又套进自己的派生表）照常抛出并按用法错归因。
+          // 弄坏时退回**不包装**执行，但读取**有界**：结果不再被服务端 LIMIT 收口，
+          // 所以走行流只取 `limit + 1` 行（与包装路径同一上限，CodeRabbit recheck27
+          // delta major —— 此前的整块缓冲会被一条重名列的大 JOIN 打爆内存）。用户 SQL
+          // 自身的重名列错误（如他把重名列查询又套进自己的派生表）照常抛出并按用法错归因。
           if (!isExplain && (e as { code?: unknown })?.code === 'ER_DUP_FIELDNAME') {
             try {
-              const r = await c.query(params.length > 0 ? { sql: body, values: params } : { sql: body })
-              rows = r[0] as unknown[][]
-              fields = r[1] as MysqlField[] | undefined
+              const r = await runUnwrappedBounded(c, body, params, limit)
+              rows = r.rows
+              fields = r.fields
             } catch (e2) {
               throw mapExecError(e2, shown, timeoutMs, timeoutHint)
             }

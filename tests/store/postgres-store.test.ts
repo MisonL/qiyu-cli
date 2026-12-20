@@ -5,9 +5,14 @@
 // 每个用例在独立**数据库**中跑（写者咨询锁按数据库名加锁，schema 级隔离在分片并行时
 // 仍会互相 store_locked），结束后 DROP DATABASE WITH (FORCE)。同一数据库同时只能有
 // 一个 rw Store —— 这正是被验证的契约，所以每个用例在 afterEach 必须 close。
-import { describe, it, expect, afterEach } from 'vitest'
+import { describe, it, expect, afterEach, vi } from 'vitest'
 import { createPostgresStore } from '../../src/store/postgres.js'
 import type { Store, StoreConfig, WriteTx } from '../../src/store/types.js'
+
+// 每条用例建独立数据库 + `store init`（25 表迁移）+ 若干净库若干次 ACL 探测；外部负载下
+// 单条可超默认 5s（recheck27 合并批实测 10 条 5s 超时，单文件跑同批 20/20 全过）。与同批
+// 其它真容器用例同口径显式放宽；afterEach 的逐个 DROP 同样按 hookTimeout 放宽。
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 })
 
 const PG_URL = process.env['QIYU_TEST_PG_URL']
 const describePg = PG_URL === undefined ? describe.skip : describe

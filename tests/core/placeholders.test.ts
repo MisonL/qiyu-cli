@@ -42,6 +42,20 @@ describe('translatePlaceholders', () => {
       "SELECT payload ?& array['a'] FROM t WHERE id = $1")
   })
 
+  it('占位符后紧跟子句关键字（LIKE ? ESCAPE）按占位符翻译（recheck27 CodeRabbit delta 实测缺陷）', () => {
+    // 缺陷形态：`?` 左邻是 `LIKE` 的 E、右邻是 `ESCAPE` 的 E —— 两个「操作数形态」把
+    // 它误判成 JSONB 运算符，字面 `?` 进了 PG 的 SQL 文本（实测 type "escape" does not exist，
+    // 组名的叶子匹配整条失败）。
+    expect(translatePlaceholders(
+      `SELECT "id", "name" FROM "staff_groups" WHERE "name" LIKE ? ESCAPE '!' ORDER BY "id"`))
+      .toBe(`SELECT "id", "name" FROM "staff_groups" WHERE "name" LIKE $1 ESCAPE '!' ORDER BY "id"`)
+    // 关键字大小写不敏感（生成式 SQL 也可能小写）
+    expect(translatePlaceholders("SELECT 1 WHERE a LIKE ? escape '!'")).toBe(
+      'SELECT 1 WHERE a LIKE $1 escape \'!\'')
+    // 封闭集合之外的「操作数 ? 操作数」仍按 JSONB 运算符保留（上面的 payload ? 'k' 同款）
+    expect(translatePlaceholders("SELECT a ? b FROM t")).toBe('SELECT a ? b FROM t')
+  })
+
   it('关键字之后的占位符仍按占位符处理（WHERE ? = 1）', () => {
     expect(translatePlaceholders('SELECT 1 WHERE ? = 1')).toBe('SELECT 1 WHERE $1 = 1')
   })

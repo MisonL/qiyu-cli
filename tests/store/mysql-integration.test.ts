@@ -5,7 +5,9 @@ import { describe, expect, it, beforeAll, afterAll, vi } from 'vitest'
 // 每条用例都要建库 + `store init`（25 表 DDL）+ 数次 CLI 子进程。2026-12-05 本机实测
 // （Docker Desktop VM、外部负载下）：init 15s、status 5.4s —— vitest 默认 5s 会把合法
 // 集成用例按负载误报成超时。真容器用例一律给足预算，CI 上只会更快。
-vi.setConfig({ testTimeout: 120_000 })
+// afterAll 按库逐个 DROP（现在 18 条用例各建独立库），默认 10s 的 hookTimeout 在负载
+// 高的机器上同样会被顶穿（recheck27 实测 Hook timed out in 10000ms，全部用例已通过）。
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 })
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { storeCommand } from '../../src/commands/store.js'
@@ -459,7 +461,7 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
     await c.query('CREATE TABLE j1 (id INT, v VARCHAR(8))')
     await c.query('CREATE TABLE j2 (id INT, w VARCHAR(8))')
     await c.query("INSERT INTO j1 VALUES (1,'a')")
-    await c.query("INSERT INTO j2 VALUES (1,'b')")
+    await c.query("INSERT INTO j2 VALUES (1,'b'),(2,'c'),(3,'d')")
     await c.end()
     const s = await openMysqlSandbox({ backend: 'mysql', path: url, readOnlyRetryMs: 30000, batchSize: 1000 })
     try {
@@ -469,12 +471,33 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
       const r = await s.run('SELECT * FROM j1 JOIN j2 ON j1.id = j2.id')
       expect(r.rows.length).toBe(1)
       expect(r.columns).toEqual(['id', 'v', 'id:1', 'w'])
+      // 不包装路径的读取必须**有界**（CodeRabbit recheck27 delta major）：此前用 promise
+      // 的整块缓冲，结果集大小只受 SQL 自身 LIMIT 约束（这条 SQL 没有），大 JOIN 会打爆
+      // 内存。现在走行流只取 limit+1 行 —— 截断如实上报，行数按 limit 收口。
+      const big = await s.run('SELECT * FROM j1, j2', { limit: 2 })
+      expect(big.columns).toEqual(['id', 'v', 'id:1', 'w'])
+      expect(big.rows.length).toBe(2)
+      expect(big.truncated).toBe(true)
+      // 结果装得下时不截断（同一路径的另一半）
+      const all = await s.run('SELECT * FROM j1, j2', { limit: 10 })
+      expect(all.rows.length).toBe(3)
+      expect(all.truncated).toBe(false)
+      // 截断会关断已超限的连接（让剩余传输不再挡路）：会话必须能自动重连继续用
+      const after = await s.run('SELECT 1 AS x')
+      expect(after.rows).toEqual([{ x: 1 }])
       // 用户自己写的派生表重名列仍是 SQL 写法错误 → usage（不是 internal）
       await expect(s.run('SELECT * FROM (SELECT 1 AS a, 2 AS a) x')).rejects.toMatchObject({ kind: 'usage' })
     } finally { await s.close() }
   })
 
-  it('schema_version 基表 + SCHEMA_VERSION view 并存：MySQL 的 utf8mb3_bin 排序下仍以精确表为准（Codex recheck27 F2/F6）', async () => {
+  it('schema_version 基表 + SCHEMA_VERSION view 并存：MySQL 的 utf8mb3_bin 排序下仍以精确表为准（Codex recheck27 F2/F6）', async (ctx) => {
+    // 只在 lower_case_table_names=0（大小写敏感比较，Linux 默认）的服务器上成立：
+    // lctn=1/2 时服务端按不敏感比较判重名，`SCHEMA_VERSION` view 与既有 `schema_version`
+    // 基表冲突，CREATE VIEW 直接失败 —— 先探明再决定跑不跑（CodeRabbit recheck27 复审）。
+    const probe = await admin()
+    const [lrows] = await probe.query('SELECT @@lower_case_table_names AS v') as [Array<{ v: unknown }>, unknown]
+    await probe.end()
+    if (Number(lrows[0]?.v) !== 0) { ctx.skip(); return }
     const url = await fresh()
     expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })
     const c = await admin(url)

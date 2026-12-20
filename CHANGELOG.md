@@ -33,6 +33,33 @@
 
 ### 修复
 
+- **MySQL 重名列退路的读取没有上限；MySQL 的缺表对策错给了 search_path**（2026-12-20 recheck27
+  CodeRabbit delta 复审）：`SELECT * FROM a JOIN b ON …` 这类重名列查询被派生表包装打成
+  `ER_DUP_FIELDNAME` 后会退回不包装执行，此前走 promise 的**整块缓冲** —— 结果集只受 SQL 自身
+  LIMIT 约束（这条退路没有包装层的服务端 LIMIT），一条大 JOIN 就能把进程内存打爆。现在改走底层
+  连接的对象模式行流，只取 `limit + 1` 行（与包装路径同一上限，`truncated` 判据不变），确认截断
+  时立即关断连接（剩余传输不再挡在本次 ROLLBACK 前面，下一条查询自动重连）。⚠️ 有界性由构造
+  保证，回归测试钉住行为契约（列名、截断、截断后会话可继续用）；「去掉提前 break」的变异在输出上
+  不可区分（客户端输出本来就按 limit 切片），故不把它计作可变异判据。
+  另：`missingTableCauses` 的「换库」对策此前对 postgres / mysql 一起给「或把连接串的 search_path
+  指到另一个 schema」——MySQL 没有这层可选范围（库名就是连接串 path），现在只对 PostgreSQL 给
+  该替代（`isPostgresUri`）。漂移守卫补上 `catalogObjectNames(session)`（前置探测段里裸 session
+  的目录读一律算回归，此前只禁了 `catalogObjectKinds`/`catalogExactNames` 两种形态）。
+  MySQL 集成的「`SCHEMA_VERSION` view 并存」用例加 `lower_case_table_names=0` 前置探测（lctn≠0 的
+  服务器按不敏感比较判重名，`CREATE VIEW` 会先失败，此时跳过）；`ticket filters`（无 `--staff`）
+  与数字 id 的 `list`/`count` 补 `--profile` 回归（这三条路径在**未开库**状态消费 `credOpts`，
+  若该分支丢档会静默回落到 `QIYU_PROFILE` 的租户）。postgres 两处新用例的夹具钩子经复核为
+  文件级、对被拒的 `s2.init()` 同样生效（`open()` 已登记进 `stores`），无需改动。
+- **`LIKE ? ESCAPE '!'` 里的占位符被误判成 JSONB 的 `?` 运算符，PostgreSQL 上的组名叶子匹配整条失败**
+  （2026-12-20 recheck27 复评实测）：recheck27 给 `staff_groups` 叶子后缀加 SQL 下推时用了
+  `WHERE "name" LIKE ? ESCAPE '!'`。`core/placeholders.ts` 的「中缀操作数之间视为 JSONB 运算符」
+  启发式在这里同时看到左邻 `LIKE` 的 E 与右邻 `ESCAPE` 的 E —— 占位符被原样留成字面 `?`，PG 收到
+  后报 `type "escape" does not exist`，`resolve --name`（组名分支）与读路径 parity 整组失败。
+  现在占位符后紧跟子句关键字（封闭集合 `CLAUSE_KEYWORDS_AFTER_PLACEHOLDER`，目前只有 `ESCAPE`，
+  大小写不敏感）按占位符翻译；集合之外的「操作数 ? 操作数」仍按 JSONB 运算符保留（`payload ? 'k'`
+  的原契约不变）。回归：`placeholders.test.ts` 新增三条（含小写 `escape` 与集合外形态的负控）+
+  真 PG 上 `resolve --name` 恢复退出 0（`resolve-postgres.test.ts` 与 parity 此前就是该缺陷的
+  端到端红例，本次合并批里实测红、修复后 86/86 全绿）。
 - **`store status` / `store init` 与 `db tables` 对同一个库给出互相矛盾的答案，四后端对象口径不一致**
   （2026-12-20 全项目复评 recheck27：Codex 独立评审 F1/F2/F3/F6/F7/F8 + Orca P2-2 + 《独立审查#1》P2-3）：
   写路径 `store.tables()`（PG 按 `table_type='BASE TABLE'` 过滤、DuckDB 不过滤）与命令层

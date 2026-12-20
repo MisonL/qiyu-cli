@@ -591,7 +591,7 @@ describe('恢复命令的漂移守卫（源码文本）', () => {
     expect(probeEnd, '探测段结束锚必须在开始锚之后').toBeGreaterThan(probeStart)
     const probeSeg = dbCode.slice(probeStart, probeEnd)
     expect(probeSeg, '前置探测被换回了未注入 hint 的 session')
-      .not.toMatch(/\bcatalogObjectKinds\(session\)|\bcatalogExactNames\(session\)|\bsession\.run\(\s*"SELECT table_name FROM information_schema/)
+      .not.toMatch(/\bcatalogObjectKinds\(session\)|\bcatalogObjectNames\(session\)|\bcatalogExactNames\(session\)|\bsession\.run\(\s*"SELECT table_name FROM information_schema/)
     // 元数据命令必须把渲染器传进去；query 不得传（否则探测给出「改用 qiyu query --sql」）
     expect(dbCode, 'db tables/describe 未把元数据 hint 传给前置探测')
       .toMatch(/openGuardedSession\(flags, 'db', metadataTimeoutHint\)/)

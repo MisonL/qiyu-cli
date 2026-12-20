@@ -982,6 +982,36 @@ describe('ticket filters：视角、状态闭集与空数组', () => {
   })
 })
 
+describe('ticket list/filters/count：--profile 在未开库路径也必须选档（CodeRabbit recheck27 delta）', () => {
+  // credOpts 有两个状态：库已打开（带 loaded/configPath 的同一份修订）与**未开库**
+  // （只给 profile）。前面 search/get/logs 与 list 名字分支已钉住前者；这里钉后者——
+  // `filters` 不带 --staff 时全程零名字解析，数字 id 的 list/count 也走零开库分支，
+  // 三种都直接消费 `ctx.credOpts()`。若该分支丢掉 profile，凭证会静默回落到
+  // QIYU_PROFILE 的 alpha 档（租户发错）。
+  it('filters（无 --staff）/ list / count（数字 id）：QIYU_PROFILE=alpha + --profile beta → 请求都用 beta 档且零开库', async () => {
+    vi.stubEnv('QIYU_APP_KEY', ''); vi.stubEnv('QIYU_APP_SECRET', ''); vi.stubEnv('QIYU_PROFILE', 'alpha')
+    writeCfg({ profiles: {
+      alpha: { credentials: { appKey: 'alpha-key', appSecret: 'a-s' } },
+      beta: { credentials: { appKey: 'beta-key', appSecret: 'b-s' } },
+    } })
+    const db = join(home, 'never.duckdb')
+    const cases = [
+      { argv: ['filters', '--profile', 'beta'], payload: '[]' },
+      { argv: ['list', '--staff', '1001', '--filter-id', '9', '--profile', 'beta', '--db', db],
+        payload: '{"total":0,"tickets":[]}' },
+      { argv: ['count', '--staff', '1001', '--filter-id', '9', '--profile', 'beta', '--db', db], payload: '7' },
+    ]
+    for (const c of cases) {
+      out = ''
+      const spy = stubSearch(c.payload)
+      expect(await ticketReadCommand(c.argv), String(c.argv)).toBe(0)
+      expect(urlOf(spy), String(c.argv)).toContain('appKey=beta-key')
+      expect(existsSync(db), String(c.argv)).toBe(false)
+      expect(openCount.n, String(c.argv)).toBe(0)
+    }
+  })
+})
+
 describe('ticket count：{count} 包层与 messageText 七型守卫', () => {
   it('裸十进制 → {count:N} 包层、无 warning、not_found 缺席', async () => {
     const spy = stubSearch('7')
