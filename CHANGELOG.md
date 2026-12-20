@@ -65,7 +65,8 @@
   （`resolve-postgres.test.ts` 与 parity 此前就是该缺陷的端到端红例，合并批实测红、修复后
   86/86 全绿）；DuckDB/SQLite/MySQL 的叶子匹配沿用既有回归。另加源码漂移守卫：
   `placeholders.test.ts` 扫描 `src/`，禁止再出现裸 `LIKE ?` / `ILIKE ?`（自检覆盖裸形态、
-  括号形态与注释行三种输入；把叶子查询改回裸写实测该守卫变红）。
+  括号包住谓词的形态、括号模式位、整行注释与「注释后同行代码」；把叶子查询改回裸写实测
+  该守卫变红）。
 - **`store status` / `store init` 与 `db tables` 对同一个库给出互相矛盾的答案，四后端对象口径不一致**
   （2026-12-20 全项目复评 recheck27：Codex 独立评审 F1/F2/F3/F6/F7/F8 + Orca P2-2 + 《独立审查#1》P2-3）：
   写路径 `store.tables()`（PG 按 `table_type='BASE TABLE'` 过滤、DuckDB 不过滤）与命令层

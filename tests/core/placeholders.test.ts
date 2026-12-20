@@ -70,25 +70,39 @@ describe('生成式 SQL 的 LIKE 模式位（源码漂移守卫）', () => {
       const p = join(d, n)
       return statSync(p).isDirectory() ? walk(p) : p.endsWith('.ts') ? [p] : []
     })
-  /** 抹掉注释行（与 `missing-table-causes.test.ts` 同一约定），只看字符串/代码本体。 */
-  const stripCommentLines = (text: string): string =>
-    text.split('\n').filter((l) => !/^\s*(\/\/|\/\*|\*)/.test(l)).join('\n')
-  const BARE_LIKE_PLACEHOLDER = /\bI?LIKE\s+\?(?!\s*\))/
+  /** 去掉注释成分、保留同行可执行代码：整行注释（`//`、块注释续行 `*`、未闭合的 `/*` 开头）
+   *  整行丢弃；行内 `/* … *\/` 与行尾 `// …` 只去掉注释文本本身。
+   *  ⚠️ 不能按行首前缀整行丢弃（CodeRabbit recheck27 delta 复审 minor）：`/* q *\/ const s =
+   *  '… LIKE ?'` 这类行会连代码一起删，裸占位符从守卫下逃逸。 */
+  const stripComments = (text: string): string =>
+    text.split('\n').flatMap((line) => {
+      if (/^\s*\/\//.test(line) || /^\s*\*/.test(line)) return []
+      if (/^\s*\/\*/.test(line) && !line.includes('*/')) return []
+      return [line.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/, '')]
+    }).join('\n')
+  // 只认「LIKE + 空白 + 裸 ?」：`LIKE (?)` 的 `(` 挡住匹配，不需要负向断言；
+  // 带负向断言反而放过 `WHERE ("name" LIKE ?)` 这种括号包住**谓词**的裸形态（同轮复审 minor）。
+  const BARE_LIKE_PLACEHOLDER = /\bI?LIKE\s+\?/
 
   it('src 里不得出现裸 `LIKE ?` / `ILIKE ?`（会被 JSONB 运算符判据留下，PG 直接语法错）', () => {
     const offenders: string[] = []
     for (const f of walk(SRC)) {
-      const code = stripCommentLines(readFileSync(f, 'utf8'))
+      const code = stripComments(readFileSync(f, 'utf8'))
       if (BARE_LIKE_PLACEHOLDER.test(code)) offenders.push(relative(SRC, f))
     }
     expect(offenders).toEqual([])
   })
 
-  it('自检：守卫能抓裸形态、放过括号形态与字符串字面量', () => {
+  it('自检：守卫能抓裸形态（含括号包住谓词、注释后同行代码），放过括号模式位', () => {
     expect(BARE_LIKE_PLACEHOLDER.test('... WHERE "name" LIKE ? ESCAPE \'!\'')).toBe(true)
+    // 负向断言会漏掉这一形态（括号包住的是谓词，不是占位符）
+    expect(BARE_LIKE_PLACEHOLDER.test('... WHERE ("name" LIKE ?)')).toBe(true)
     expect(BARE_LIKE_PLACEHOLDER.test('... WHERE "name" LIKE (?) ESCAPE \'!\'')).toBe(false)
     expect(BARE_LIKE_PLACEHOLDER.test('... WHERE "name" ILIKE ?')).toBe(true)
-    // 注释行被抹掉（本仓库自己的解释性注释含裸形态）
-    expect(stripCommentLines("// 旧写法 LIKE ? ESCAPE").includes('LIKE ? ESCAPE')).toBe(false)
+    // 整行注释与块注释续行被丢掉（本仓库自己的解释性注释含裸形态）
+    expect(stripComments('// 旧写法 LIKE ? ESCAPE').includes('LIKE ? ESCAPE')).toBe(false)
+    expect(stripComments(' * 旧写法 LIKE ? ESCAPE').includes('LIKE ? ESCAPE')).toBe(false)
+    // 但注释之后的同行可执行代码必须保留（整行按前缀删会漏掉这一形态）
+    expect(BARE_LIKE_PLACEHOLDER.test(stripComments("/* q */ const s = 'SELECT 1 WHERE a LIKE ?'"))).toBe(true)
   })
 })
