@@ -239,7 +239,12 @@ export async function resolveCommand(argv: string[]): Promise<number> {
     // （或该成员已从 staff 侧消失），与上面 0 成员那两种成因不同，不能混在一起。
     const orphans = members.filter((m) => m.id === null).length
     if (orphans > 0) {
-      warnings.push(`有 ${orphans} 个成员在 staff 表里找不到对应客服记录（id/username 等字段为 null）。`
+      // 截断时只能数到前 MAX_ROW_LIMIT 行 → 这是**下限**，文案必须说清（Codex recheck27
+      // 复审 P2-4）：否则读起来像全量结论，Agent 会低估 staff 任务的水位落后程度。
+      const scope = membersRead.truncated
+        ? `已列出的 ${members.length} 行成员里有 ${orphans} 个在 staff 表里找不到对应客服记录（列表被截断，真实数量 ≥ 该数）`
+        : `有 ${orphans} 个成员在 staff 表里找不到对应客服记录`
+      warnings.push(scope + '（id/username 等字段为 null）。'
         + '成因：staff 任务尚未同步，或该成员已从 staff 侧消失 —— 用 `'
         + syncStatusCommand(loc) + '` 确认 staff 任务的水位')
     }
@@ -297,7 +302,7 @@ export function resolveFieldNotes(loc?: { db?: string; profile?: string }): Reco
     'target.groups[].id': '组 id',
     'target.groups[].name': '组名（完整 `/` 路径）',
     'target.name': '组名（完整 `/` 路径）',
-    'target.member_count': '组成员数（= staff_group_members 里该组的成员行数；members 未被截断时 = members.length）。'
+    'target.member_count': '组成员数（= staff_group_members 里该组的成员行数；members 未被截断时 = members.length —— 等号依赖 staff.id 唯一，LEFT JOIN 不放大行数）。'
       + '⚠️ 允许为 0：要么该组确实无成员，要么 staff_group_members 未同步（见 meta.warnings）。'
       + '⚠️ 成员超过读取上限时它**仍然是准确总数**（另跑 COUNT 得出），而 members 只列前若干行',
     'target.members': '组成员列表（staff_group_members LEFT JOIN staff）。'

@@ -187,6 +187,23 @@ describe('名称解析 —— 叶子匹配下推后：组表规模不再误伤�
     expect((t.members as unknown[]).length).toBe(MAX_ROW_LIMIT)
   })
 
+  it('截断时孤儿数只是下限：warning 必须说「真实数量 ≥ 该数」（Codex recheck27 复审 P2-4）', async () => {
+    await seed()
+    // 把已列出范围内的一名成员改成对不上 staff 的孤儿（排序按 staff_id，'missing-1' 在最前，
+    // 必然落在前 MAX_ROW_LIMIT 行内）。
+    const s = await createDuckDbStore(
+      { backend: 'duckdb', path: dbPath(), readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    try {
+      await s.query(`UPDATE staff_group_members SET staff_id = 'missing-1' WHERE group_id = 'gM' AND staff_id = 's00001'`)
+    } finally { await s.close() }
+    out = ''
+    expect(await resolveCommand(['--name', 'M/big', ...DB()])).toBe(0)
+    const w = ((parsed().meta as Record<string, unknown>).warnings as string[]).join('\n')
+    // 文案不得读成全量结论：列表被截断时只能数到前 N 行，孤儿数的真值是「≥ 该数」。
+    expect(w).toContain(`已列出的 ${MAX_ROW_LIMIT} 行成员里有 1 个`)
+    expect(w).toContain('真实数量 ≥ 该数')
+  })
+
   it('成员没被截断时 members_truncated 为 false（不要把「没截断」也报成截断）', async () => {
     await seed()
     out = ''

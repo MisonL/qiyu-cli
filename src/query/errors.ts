@@ -246,6 +246,9 @@ export function missingTableCauses(path: string, profileFlag?: string, backendFl
       + '再把 --db 换成新库的连接串跑 ' + storeInitCommand('<新连接串>', undefined, backendFlag) + ' 建库、'
       + syncRunCommand('<新连接串>', profileFlag, backendFlag) + ' 重新拉取'
       + '（把 <新连接串> 整段替换成新连接串，不要指回原库）'
+      // 换库与文件型库的「重建」一样会丢本地历史（Codex recheck27 复审 P3-3：此前只有
+      // 文件型分支写了这句，而换新库恰恰是「不删原库」的推荐路径，更容易被当成无所谓）。
+      + '（新库里不会带过去未声明表与超出 API 回补窗口的本地历史 —— 切换前先备份或保留原库）'
   }
   return head + '需重建库：先备份库文件，再删除并重新 ' + storeInitCommand(path, undefined, backendFlag) + '、'
     + syncRunCommand(path, profileFlag, backendFlag)

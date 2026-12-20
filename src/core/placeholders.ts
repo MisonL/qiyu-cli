@@ -5,33 +5,26 @@
 //   · 双引号标识符（"" 转义）
 //   · 行注释 `-- …` 与**可嵌套**的块注释 `/* … */`（PostgreSQL 允许嵌套）
 //   · 美元引用 `$$…$$` / `$tag$…$tag$`
-// 里的 `?` 一律不翻译；JSONB 运算符 `?`、`?|`、`?&` 也保留（`?` 处于中缀操作数之间）。
+// 里的 `?` 一律不翻译。
 //
-// 适用范围：可信代码生成的 SQL（upsertSql、方言层、沙箱生成式查询）。用户 `--sql`
-// 仍按既有规则拒绝占位符（参数个数不匹配），不经过本函数的输出。
+// **词法单元之外的所有 `?` 都是占位符**（含 `?|` / `?&` 这类形态）：本函数的输入只有可信代码
+// 生成的 SQL（upsertSql、方言层、沙箱生成式查询），其中从未使用 PostgreSQL 的 JSONB
+// `?` / `?|` / `?&` 运算符（全仓 grep 可核）；用户 `--sql` 带 `?` 在 layer1-③ 就被拒绝
+// （参数占位符不匹配），走不到这里。
 //
-// ⚠️ 中缀判定是**保守启发式**：`?` 两侧（跳过空白）都是操作数形态时才视为运算符。
-// 生成式 SQL 只用 `col = ?` / `IN (?, ?)` 这类前缀位置，不受影响；`WHERE ? = 1`
-// 这种「占位符在关键字后」也按前缀位置处理（前一字符是字母但后一字符不是操作数）。
+// ⚠️ 历史（Codex recheck27 复审 P2-3）：此前有一个「中缀操作数之间视为 JSONB 运算符」的
+// 启发式。它把 `LIKE ? ESCAPE` 误判成运算符（左邻 `LIKE` 的 E、右邻 `ESCAPE` 的 E 都是
+// 操作数形态），字面 `?` 进了 PG 的 SQL，真 PG 上整条 resolve 报 `type "escape" does not
+// exist`；同形的 `BETWEEN ? AND ?` / `LIMIT ? OFFSET ?` / `ORDER BY ? DESC` 也无判据。
+// 保护的是一个走不到的死面（JSONB 运算符无路可走），代价却是一类真故障 —— 已删除，
+// 回到单一规则。生成式 SQL 若真需要 JSONB 运算符，必须换写法（引号/函数），不能写裸 `?`。
 
-const OPERAND_END = /[A-Za-z0-9_\])"']/
-const OPERAND_START = /[A-Za-z0-9_\[("']/
-
-/** 把 `?` 依次替换为 `$1..$n`；跳过字符串/标识符/注释/美元引用与 JSONB `?` 运算符。 */
+/** 把 `?` 依次替换为 `$1..$n`；只跳过字符串/标识符/注释/美元引用里的 `?`。 */
 export function translatePlaceholders(sql: string): string {
   let out = ''
   let i = 0
   let n = 0
   const len = sql.length
-
-  const prevNonSpace = (at: number): string => {
-    for (let k = at - 1; k >= 0; k--) if (!/\s/.test(sql[k]!)) return sql[k]!
-    return ''
-  }
-  const nextNonSpace = (at: number): string => {
-    for (let k = at + 1; k < len; k++) if (!/\s/.test(sql[k]!)) return sql[k]!
-    return ''
-  }
 
   while (i < len) {
     const ch = sql[i]!
@@ -103,11 +96,6 @@ export function translatePlaceholders(sql: string): string {
       }
     }
     if (ch === '?') {
-      const nxt = sql[i + 1]
-      if (nxt === '|' || nxt === '&') { out += ch; i++; continue }
-      if (OPERAND_END.test(prevNonSpace(i)) && OPERAND_START.test(nextNonSpace(i))) {
-        out += ch; i++; continue
-      }
       n++
       out += `$${n}`
       i++

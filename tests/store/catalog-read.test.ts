@@ -63,7 +63,8 @@ async function kindsOf(backend: BackendName, path: string) {
       kinds: kinds.map((r) => `${String(r.table_name)}:${String(r.table_type)}`).sort(),
       cols: (await catalogColumns(s)).map((r) => `${String(r.table_name)}.${String(r.column_name)}`).sort(),
       sessionCols: (await catalogColumns(s, 'sessions')).map((r) => String(r.column_name)).sort(),
-      sv: await catalogSchemaVersionColumns(s),
+      // svName 现在必填（recheck27 复审 P2-1：默认值指向错误口径）；本用例只验证默认名。
+      sv: await catalogSchemaVersionColumns(s, 'schema_version'),
     }
   } finally { await s.close() }
 }

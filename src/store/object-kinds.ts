@@ -41,7 +41,7 @@ export function nonBaseObjects(rows: ReadonlyArray<Record<string, unknown>>): Ob
  * 调用方据此区分「同名对象不是基表」（有类型可点名）与「缺表」（没有）。
  */
 export function nonBaseObjectOf(
-  rows: ReadonlyArray<Record<string, unknown>>, declared: string, exact = false,
+  rows: ReadonlyArray<Record<string, unknown>>, declared: string, exact: boolean,
 ): ObjectKind | undefined {
   return nonBaseObjects(rows).find((o) => sameNameUnder(exact, o.name, declared))
 }

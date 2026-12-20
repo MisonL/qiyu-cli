@@ -26,6 +26,10 @@ export const MYSQL_SV_COLUMNS_SQL =
   'SELECT COLUMN_NAME AS column_name FROM information_schema.columns '
   + 'WHERE table_schema = DATABASE() AND table_name = ? ORDER BY ordinal_position'
 
+/** MySQL：服务端表名大小写口径（三条执行器共用这一份探测 SQL；取值判据见
+ *  `exactFromLowerCaseTableNames`）。 */
+export const MYSQL_LOWER_CASE_TABLE_NAMES_SQL = 'SELECT @@lower_case_table_names AS v'
+
 /**
  * PostgreSQL：当前 schema 的对象清单（`current_schema()` 跟随连接的 search_path）。
  *
@@ -201,6 +205,23 @@ export async function querySchemaVersionColumns(
 }
 
 /**
+ * `@@lower_case_table_names` 的取值 → 「声明名 ↔ 元数据对象名」是否按**精确拼写**比较。
+ *
+ * **唯一实现点**（Codex recheck27 复审 P2-2）：三处曾经各写一份取值校验与错误文案 ——
+ * 命令层会话（`store-precheck.ts` 的 `catalogExactNames`）、命令层 store
+ * （本文件的 `exactNamesOfStore`）、迁移层（`store/mysql.ts` 的 `quotedExactTableNames`）。
+ * 同一成因两种说法是本仓库反复修的缺陷，取值白名单（0/1/2）与文案只留这里一份。
+ */
+export function exactFromLowerCaseTableNames(raw: unknown): boolean {
+  const n = Number(raw)
+  if (n !== 0 && n !== 1 && n !== 2) {
+    throw new Error(`无法读取 MySQL 的 lower_case_table_names（得到 ${String(raw)}）—— 无法判定表名大小写口径；`
+      + '请在 MySQL 上确认 SELECT @@lower_case_table_names 的取值')
+  }
+  return n === 0
+}
+
+/**
  * 本后端「声明名 ↔ 元数据对象名」是否按**精确拼写**比较（口径见 `object-kinds.ts` 的
  * `sameNameUnder`）：postgres 恒 true；duckdb / sqlite 恒 false；mysql 读
  * `@@lower_case_table_names`（0 精确；1/2 不敏感 —— 与 `store/mysql.ts` 的迁移口径同源）。
@@ -208,10 +229,6 @@ export async function querySchemaVersionColumns(
 export async function exactNamesOfStore(store: Store, backend: BackendName): Promise<boolean> {
   if (backend === 'postgres') return true
   if (backend !== 'mysql') return false
-  const raw = (await store.query('SELECT @@lower_case_table_names AS v')).rows[0]?.['v']
-  const n = Number(raw)
-  if (n !== 0 && n !== 1 && n !== 2) {
-    throw new Error(`无法读取 MySQL 的 lower_case_table_names（得到 ${String(raw)}）—— 无法判定表名大小写口径`)
-  }
-  return n === 0
+  const raw = (await store.query(MYSQL_LOWER_CASE_TABLE_NAMES_SQL)).rows[0]?.['v']
+  return exactFromLowerCaseTableNames(raw)
 }

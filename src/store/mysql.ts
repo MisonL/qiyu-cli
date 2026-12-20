@@ -22,7 +22,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { MIGRATIONS, tableByName, declaredNameUnder, type MigrationExec, type TableDef } from './schema.js'
 import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, type ObjectKind, type TablePresence } from './object-kinds.js'
-import { MYSQL_OBJECT_KINDS_SQL, MYSQL_SV_COLUMNS_SQL } from './catalog.js'
+import { MYSQL_OBJECT_KINDS_SQL, MYSQL_SV_COLUMNS_SQL, exactFromLowerCaseTableNames, MYSQL_LOWER_CASE_TABLE_NAMES_SQL } from './catalog.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
 import { planUpsert, assertUpsertRows, type UpsertPlan } from './upsert.js'
 import { isModuleNotFound } from './retry.js'
@@ -571,14 +571,9 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
   let quotedExactTableNamesCache: boolean | undefined
   const quotedExactTableNames = async (): Promise<boolean> => {
     if (quotedExactTableNamesCache === undefined) {
-      const raw = (await doQuery('SELECT @@lower_case_table_names AS v', [])).rows[0]?.['v']
-      const n = Number(raw)
-      if (n !== 0 && n !== 1 && n !== 2) {
-        throw new Error(
-          `无法读取 MySQL 的 lower_case_table_names（得到 ${String(raw)}）—— `
-          + '迁移无法判定表名的大小写口径；请在 MySQL 上确认 SELECT @@lower_case_table_names 的取值')
-      }
-      quotedExactTableNamesCache = n === 0
+      const raw = (await doQuery(MYSQL_LOWER_CASE_TABLE_NAMES_SQL, [])).rows[0]?.['v']
+      // 取值白名单与错误文案的唯一实现点（recheck27 复审 P2-2：此前三处各写一份）。
+      quotedExactTableNamesCache = exactFromLowerCaseTableNames(raw)
     }
     return quotedExactTableNamesCache
   }

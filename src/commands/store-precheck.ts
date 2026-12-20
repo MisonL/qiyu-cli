@@ -23,7 +23,7 @@ import { lstatSync, statSync } from 'node:fs'
 import { fail, storeInitCommand } from '../output.js'
 import type { ErrorInput } from '../output.js'
 import { TABLES } from '../store/schema.js'
-import { mapSqliteKindRows, readColumnsSql, readObjectsSql, readTableNamesSql, svColumnsQueryOf } from '../store/catalog.js'
+import { mapSqliteKindRows, readColumnsSql, readObjectsSql, readTableNamesSql, svColumnsQueryOf, exactFromLowerCaseTableNames, MYSQL_LOWER_CASE_TABLE_NAMES_SQL } from '../store/catalog.js'
 import type { BackendName } from '../store/types.js'
 import { sameObjectName, sameNameUnder, nonBaseObjects, nonBaseObjectOf } from '../store/object-kinds.js'
 import type { ObjectKind } from '../store/object-kinds.js'
@@ -169,7 +169,7 @@ export function statGuard(path: string, backendFlag?: string): number | null {
  * 漂移状态（`db tables` 的实现与 README 都这么写）。成因：判据只问了「库里有几张表」，
  * 没问「这几张是不是本 CLI 的」。
  */
-export function undeclaredTables(names: readonly string[], exact = false): string[] {
+export function undeclaredTables(names: readonly string[], exact: boolean): string[] {
   // ⚠️ 声明 vs 实际按 `sameNameUnder` 比（Codex PR#76：DuckDB 里 `"SCHEMA_VERSION"` 与
   // `schema_version` 是同一个对象，精确比较会把它同时报成两个方向；Codex recheck27 F6：
   // PG / MySQL(lctn=0) 上变体名是**另一个对象**，exact=true 时只有精确拼写才算声明表）。
@@ -189,7 +189,7 @@ export function undeclaredTables(names: readonly string[], exact = false): strin
  * 缺表时恰恰不一致，而 Agent 拿到的却是干净的成功）。只说一半漂移是比不说更容易被
  * 当成没事的形态：Agent 见 warnings 为空就以为「声明与实况已对齐」。
  */
-export function declaredMissingTables(names: readonly string[], exact = false): string[] {
+export function declaredMissingTables(names: readonly string[], exact: boolean): string[] {
   return TABLES.map((t) => t.name).filter((n) => !names.some((a) => sameNameUnder(exact, n, a)))
 }
 
@@ -310,7 +310,7 @@ export function catalogColumnFailures(rows: ReadonlyArray<Record<string, unknown
 
 /** `schema_version` 的列名（按**实际对象名**精确匹配；`svName` 由 `findSchemaVersionKind` 解析）。 */
 export async function catalogSchemaVersionColumns(
-  session: CatalogSession, svName = 'schema_version',
+  session: CatalogSession, svName: string,
 ): Promise<string[]> {
   const q = svColumnsQueryOf(session.backend, svName)
   return (await catalogRows(session, q.sql, q.params)).map((r) => String(r.column_name))
@@ -323,12 +323,9 @@ export async function catalogSchemaVersionColumns(
 export async function catalogExactNames(session: CatalogSession): Promise<boolean> {
   if (session.backend === 'postgres') return true
   if (session.backend !== 'mysql') return false
-  const rows = await catalogRows(session, 'SELECT @@lower_case_table_names AS v')
-  const n = Number(rows[0]?.['v'])
-  if (n !== 0 && n !== 1 && n !== 2) {
-    throw new Error(`无法读取 MySQL 的 lower_case_table_names（得到 ${String(rows[0]?.['v'])}）—— 无法判定表名大小写口径`)
-  }
-  return n === 0
+  const rows = await catalogRows(session, MYSQL_LOWER_CASE_TABLE_NAMES_SQL)
+  // 取值白名单与错误文案的唯一实现点（recheck27 复审 P2-2：此前三处各写一份）。
+  return exactFromLowerCaseTableNames(rows[0]?.['v'])
 }
 
 /**
@@ -384,7 +381,7 @@ export function nonBaseTablesWarning(nonBase: ReadonlyArray<ObjectKind>): string
  * 两半都为空 → `undefined`（`meta.warnings` 是条件键）。
  */
 export function storeTablesWarnings(
-  names: readonly string[], path: string, profileFlag?: string, backendFlag?: string, exact = false,
+  names: readonly string[], path: string, profileFlag: string | undefined, backendFlag: string | undefined, exact: boolean,
 ): string[] | undefined {
   const warnings: string[] = []
   const missing = declaredMissingTables(names, exact)
@@ -420,8 +417,8 @@ export function storeTablesWarnings(
  * （`openSandbox` 的 session / `openStore` 的 store），关会话是调用方的所有权责任。
  */
 export function schemaVersionMissing(
-  path: string, names: readonly string[], versionColumns?: readonly string[],
-  backendFlag?: string, exact = false,
+  path: string, names: readonly string[], versionColumns: readonly string[] | undefined,
+  backendFlag: string | undefined, exact: boolean,
 ): ErrorInput | null {
   // ⚠️ 存在性同样走 `sameNameUnder`（Codex PR#76：DuckDB 的 `"SCHEMA_VERSION"` 表会被后续
   // 按小写名的查询解析到；Codex recheck27 F6：PG / MySQL(lctn=0) 的变体名不是 CLI 的

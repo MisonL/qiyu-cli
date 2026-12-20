@@ -57,16 +57,28 @@
   `WHERE "name" LIKE ? ESCAPE '!'`。`core/placeholders.ts` 的「中缀操作数之间视为 JSONB 运算符」
   启发式在这里同时看到左邻 `LIKE` 的 E 与右邻 `ESCAPE` 的 E —— 占位符被原样留成字面 `?`，PG 收到
   后报 `type "escape" does not exist`，`resolve --name`（组名分支）与读路径 parity 整组失败。
-  修法不是给翻译器加关键字例外（那样要按 LIKE 上下文判、还得处理限定名/行注释/非 ASCII 标识符
-  一族边界 —— 三轮复审各补一条都能再找出下一角），而是让**生成式 SQL 自己消歧**：模式位写成
-  `LIKE (?) ESCAPE '!'`，`?` 右邻是 `)`，翻译器按原契约（中缀操作数形态才视为 JSONB 运算符）
-  直接翻译，`core/placeholders.ts` 回到无例外的单一规则；`ESCAPE` 作用于括号内的模式表达式，
-  语义不变（PG/MySQL 真容器实测）。回归：真 PG 上 `resolve --name` 恢复退出 0
-  （`resolve-postgres.test.ts` 与 parity 此前就是该缺陷的端到端红例，合并批实测红、修复后
-  86/86 全绿）；DuckDB/SQLite/MySQL 的叶子匹配沿用既有回归。另加源码漂移守卫：
-  `placeholders.test.ts` 扫描 `src/`，禁止再出现裸 `LIKE ?` / `ILIKE ?`（自检覆盖裸形态、
-  括号包住谓词的形态、括号模式位、整行注释、「注释后同行代码」与「字符串里含 `https://`」；
-  把叶子查询改回裸写实测该守卫变红）。
+  中间形态先试过「按 LIKE 上下文判」与「模式位加括号」（各被下一轮复审找出同族边界：限定名、
+  行注释、非 ASCII 标识符），**最终形态（第五轮复审收敛）**是删掉该启发式：`?`/`?|`/`?&` 在词法单元外一律按占位符编号
+  （生成式 SQL 从不用 JSONB 运算符；用户 `--sql` 带 `?` 在 layer1-③ 就被拒绝，走不到这里），
+  叶子查询回到裸 `LIKE ? ESCAPE '!'`，先前的「`LIKE (?)` + 源码漂移守卫」一并撤除
+  （裸形态已是合法写法，再禁就成过严判据）。回归：`placeholders.test.ts` 补齐
+  `BETWEEN ? AND ?` / `LIMIT ? OFFSET ?` / `ORDER BY ? DESC` / `LIKE ? ESCAPE` 四条编号用例；
+  真 PG 上 `resolve --name` 恢复退出 0（`resolve-postgres.test.ts` 与 parity 是该缺陷的
+  端到端红例，合并批实测红、修复后全绿）。
+- **替代评审（Claude 腿，Codex 被网关 503 阻塞期间）指出的默认值/唯一实现点/文案口径**
+  （2026-12-20 recheck27 复审，P0=0 P1=0）：①`undeclaredTables` / `declaredMissingTables` /
+  `storeTablesWarnings` / `schemaVersionMissing` / `catalogSchemaVersionColumns` /
+  `nonBaseObjectOf` 的 `exact` / `svName` 默认值恰好是 PG 与 MySQL(lctn=0) 的**错误口径**
+  （类型系统挡不住下一个漏传的调用点）→ 改为必填（现有调用点已逐个走查，typecheck 0；
+  删掉一处实参实测 `TS2554` 变红）。②`@@lower_case_table_names` 的取值校验与错误文案原有三份
+  实现 → 收敛到 `store/catalog.ts` 的 `exactFromLowerCaseTableNames` + 共用探测 SQL 常量
+  `MYSQL_LOWER_CASE_TABLE_NAMES_SQL`（全仓只剩常量定义与错误提示各一处）。③`resolve` 的
+  孤儿成员 warning 在成员列表被截断时只是**下限**、文案却读成全量 → 截断分支改为「已列出的
+  N 行里有 M 个…（真实数量 ≥ 该数）」，并补万行夹具回归（去掉该分支实测变红）。④
+  `missingTableCauses` 的「换新库」分支补上「新库不会带过去未声明表与回补窗口外的本地历史，
+  切换前先备份或保留原库」（与文件型分支同一事实，两条断言钉住）。⑤`member_count` 图例补
+  「等号依赖 staff.id 唯一（LEFT JOIN 不放大行数）」；测试头部路径订正；MySQL 集成的 lctn≠0
+  跳过改为带成因的 skip note（runner 上少测一条 major 必须可见）。
 - **`store status` / `store init` 与 `db tables` 对同一个库给出互相矛盾的答案，四后端对象口径不一致**
   （2026-12-20 全项目复评 recheck27：Codex 独立评审 F1/F2/F3/F6/F7/F8 + Orca P2-2 + 《独立审查#1》P2-3）：
   写路径 `store.tables()`（PG 按 `table_type='BASE TABLE'` 过滤、DuckDB 不过滤）与命令层
