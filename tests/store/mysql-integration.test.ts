@@ -498,8 +498,10 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
     const [lrows] = await probe.query('SELECT @@lower_case_table_names AS v') as [Array<{ v: unknown }>, unknown]
     await probe.end()
     if (Number(lrows[0]?.v) !== 0) {
-      // 用 `return` 兜底（Codex recheck27 复评 P3-A）：d.ts 写 `skip(note): never`，但类型里
-      // 没写「必抛异常」；若某些版本只打标记不中断，后面的 fixture 会继续建库跑）。
+      // 用 `return` 兜底（Codex recheck27 复评 P3-A）：d.ts 的 `skip(note): never` 注明会抛
+      // 异常，正常路径本来就中断；这里的 return 是防御性写法 —— 同一声明还有
+      // `skip(condition, note): void` 重载，condition 为 false 时**正常返回**，将来谁把写法
+      // 简化成 `ctx.skip(v !== 0, note)` 再删掉 return 才会漏。
       return ctx.skip(`lower_case_table_names=${String(lrows[0]?.v)}（大小写不敏感比较）：`
         + 'SCHEMA_VERSION view 与 schema_version 基表按服务端口径同名冲突，CREATE VIEW 无法建立，本用例跳过')
     }

@@ -80,8 +80,9 @@
   `missingTableCauses` 的「换新库」分支补上「新库不会带过去未声明表与回补窗口外的本地历史，
   切换前先备份或保留原库」（与文件型分支同一事实，两条断言钉住）。⑤`member_count` 图例补
   「等号依赖 staff.id 唯一（LEFT JOIN 不放大行数）」；测试头部路径订正；MySQL 集成的 lctn≠0
-  跳过改为带成因的 skip note + `return` 兜底（`ctx.skip` 的 d.ts 只写返回 `never`、没写必抛，
-  若某版本只打标记，后面的 fixture 会继续跑）。复评另指出守卫自检的「合法样本」还是 2 参旧形态
+  跳过改为带成因的 skip note + `return` 兜底（d.ts 的 `skip(note): never` 注明会抛、正常路径
+  本来就中断；return 是防御性写法 —— 同一声明还有 `skip(condition, note): void` 重载，
+  condition 为 false 时正常返回，将来简化成该形态又删 return 才会漏）。复评另指出守卫自检的「合法样本」还是 2 参旧形态
   （`store-precheck-single-source.test.ts`，字符串常量不影响扫描器但已与现实脱节）→ 改为 5 参。
 - **`store status` / `store init` 与 `db tables` 对同一个库给出互相矛盾的答案，四后端对象口径不一致**
   （2026-12-20 全项目复评 recheck27：Codex 独立评审 F1/F2/F3/F6/F7/F8 + Orca P2-2 + 《独立审查#1》P2-3）：
