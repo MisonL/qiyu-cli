@@ -356,7 +356,9 @@ describe('单一实现点（漂移守卫）', () => {
       ['旧缺库 message', "        message: `数据库文件不存在：${path}`,", 1],
       // 合法：调用共享实现
       ['合法 调用 statGuard', "  const guarded = statGuard(resolved.path)", 0],
-      ['合法 用 schemaVersionMissing', "    const missing = schemaVersionMissing(config.path, names)", 0],
+      // 合法：调用共享实现（5 参形态与当前签名一致 —— recheck27 复评 P3-B 前这里还是
+      // 2 参旧样本，虽只是字符串常量、不影响扫描器，但与现实脱节）
+      ['合法 用 schemaVersionMissing', "    const missing = schemaVersionMissing(config.path, names, versionColumns, backendFlag, exact)", 0],
       ['合法 取用共享文案常量', "      message: `不是普通文件：${config.path}`, hint: nonRegularFileHint(true) })", 0],
       // 合法：`store init` 自己那条**权限** hint 是另一条规则（父目录无执行权限/链接循环）
       ['合法 init 权限 hint', "          hint: '请检查路径权限（父目录无执行权限/链接循环/路径过长都会导致无法访问）' })", 0],

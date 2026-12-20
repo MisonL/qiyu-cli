@@ -70,7 +70,9 @@
   `storeTablesWarnings` / `schemaVersionMissing` / `catalogSchemaVersionColumns` /
   `nonBaseObjectOf` 的 `exact` / `svName` 默认值恰好是 PG 与 MySQL(lctn=0) 的**错误口径**
   （类型系统挡不住下一个漏传的调用点）→ 改为必填（现有调用点已逐个走查，typecheck 0；
-  删掉一处实参实测 `TS2554` 变红）。②`@@lower_case_table_names` 的取值校验与错误文案原有三份
+  删掉一处实参实测 `TS2554` 变红；复评补出 `store/` 层同形的三个 `svName` 默认值
+  ——`svColumnsQueryOf`、`querySchemaVersionColumns`、SQLite 的局部 `schemaVersionColumns`
+  —— 一并改必填，`grep "svName = " src/` 归零）。②`@@lower_case_table_names` 的取值校验与错误文案原有三份
   实现 → 收敛到 `store/catalog.ts` 的 `exactFromLowerCaseTableNames` + 共用探测 SQL 常量
   `MYSQL_LOWER_CASE_TABLE_NAMES_SQL`（全仓只剩常量定义与错误提示各一处）。③`resolve` 的
   孤儿成员 warning 在成员列表被截断时只是**下限**、文案却读成全量 → 截断分支改为「已列出的
@@ -78,7 +80,9 @@
   `missingTableCauses` 的「换新库」分支补上「新库不会带过去未声明表与回补窗口外的本地历史，
   切换前先备份或保留原库」（与文件型分支同一事实，两条断言钉住）。⑤`member_count` 图例补
   「等号依赖 staff.id 唯一（LEFT JOIN 不放大行数）」；测试头部路径订正；MySQL 集成的 lctn≠0
-  跳过改为带成因的 skip note（runner 上少测一条 major 必须可见）。
+  跳过改为带成因的 skip note + `return` 兜底（`ctx.skip` 的 d.ts 只写返回 `never`、没写必抛，
+  若某版本只打标记，后面的 fixture 会继续跑）。复评另指出守卫自检的「合法样本」还是 2 参旧形态
+  （`store-precheck-single-source.test.ts`，字符串常量不影响扫描器但已与现实脱节）→ 改为 5 参。
 - **`store status` / `store init` 与 `db tables` 对同一个库给出互相矛盾的答案，四后端对象口径不一致**
   （2026-12-20 全项目复评 recheck27：Codex 独立评审 F1/F2/F3/F6/F7/F8 + Orca P2-2 + 《独立审查#1》P2-3）：
   写路径 `store.tables()`（PG 按 `table_type='BASE TABLE'` 过滤、DuckDB 不过滤）与命令层

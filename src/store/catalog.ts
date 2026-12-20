@@ -176,7 +176,7 @@ export function readColumnsSql(
  *  命中 0 行，诊断会报「schema_version 表缺少 version 列，实际列：（空）」—— 成因是错的。
  *  调用方先用 `findSchemaVersionKind` 解析出实际对象名再传给这里。 */
 export function svColumnsQueryOf(
-  backend: BackendName, svName = 'schema_version',
+  backend: BackendName, svName: string,
 ): { sql: string; params: unknown[] } {
   const sql = backend === 'postgres' ? PG_SV_COLUMNS_SQL
     : backend === 'mysql' ? MYSQL_SV_COLUMNS_SQL
@@ -198,7 +198,7 @@ export async function queryObjectKinds(
 
 /** schema_version 的列名（原样，大小写交给 `sameNameUnder` 比对）。 */
 export async function querySchemaVersionColumns(
-  store: Store, backend: BackendName, svName = 'schema_version',
+  store: Store, backend: BackendName, svName: string,
 ): Promise<string[]> {
   const q = svColumnsQueryOf(backend, svName)
   return (await store.query(q.sql, q.params)).rows.map((r) => String(r['column_name']))

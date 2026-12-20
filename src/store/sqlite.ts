@@ -559,7 +559,7 @@ export async function createSqliteStore(
   // —— 他人库指纹（D7）：与 duckdb.ts 的 detectForeignStore 五类一一对应 ——
   const sqliteObjectKinds = (): ObjectKind[] =>
     objectKinds(mapSqliteKindRows(doQuery(SQLITE_OBJECT_KINDS_SQL, []).rows))
-  const schemaVersionColumns = (svName = 'schema_version'): string[] =>
+  const schemaVersionColumns = (svName: string): string[] =>
     doQuery(SQLITE_SV_COLUMNS_SQL, [svName]).rows.map((r) => String(r['column_name']))
   const readSchemaVersion = () => schemaVersionOf(doQuery(SCHEMA_VERSION_STAT_SQL, []).rows[0])
 

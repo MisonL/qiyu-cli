@@ -498,9 +498,9 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
     const [lrows] = await probe.query('SELECT @@lower_case_table_names AS v') as [Array<{ v: unknown }>, unknown]
     await probe.end()
     if (Number(lrows[0]?.v) !== 0) {
-      // 跳过必须**可见**（Codex recheck27 复审）：lctn≠0 的 runner 上这条 major 用例会被
-      // 静默少测，注释写在意也看不见；把成因放进 skip note，报告里能直接读。
-      ctx.skip(`lower_case_table_names=${String(lrows[0]?.v)}（大小写不敏感比较）：`
+      // 用 `return` 兜底（Codex recheck27 复评 P3-A）：d.ts 写 `skip(note): never`，但类型里
+      // 没写「必抛异常」；若某些版本只打标记不中断，后面的 fixture 会继续建库跑）。
+      return ctx.skip(`lower_case_table_names=${String(lrows[0]?.v)}（大小写不敏感比较）：`
         + 'SCHEMA_VERSION view 与 schema_version 基表按服务端口径同名冲突，CREATE VIEW 无法建立，本用例跳过')
     }
     const url = await fresh()
