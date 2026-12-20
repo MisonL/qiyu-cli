@@ -240,6 +240,25 @@ describe('resolve —— 客服组', () => {
     expect((meta().warnings as string[]).join('')).toContain('staff_group_members')
   })
 
+  it('成员行在 staff 里找不到对应客服 → LEFT JOIN 仍列出（字段为 null）+ 点名 staff 侧成因（Codex recheck27 P2-4）', async () => {
+    await seed()
+    const s = await createDuckDbStore(
+      { backend: 'duckdb', path: dbPath(), readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+    await s.upsert('staff_group_members', [
+      { group_id: '4003', staff_id: '9999', synchronized_at: '2026-11-30T00:00:00.000Z' },
+    ])
+    await s.close()
+    expect(await resolveCommand(['--name', '专项', ...DB()])).toBe(0)
+    const t = data().target as Record<string, unknown>
+    expect(t.member_count, '成员行仍被计数（INNER JOIN 会静默丢成 0）').toBe(1)
+    const ms = t.members as Array<Record<string, unknown>>
+    expect(ms.length).toBe(1)
+    expect(ms[0]!.id).toBeNull()
+    const w = (meta().warnings as string[]).join('\n')
+    expect(w, '必须点名 staff 侧对不上，而不是说「该组当前没有成员记录」').toContain('staff 表里找不到')
+    expect(w).not.toContain('该组当前没有成员记录')
+  })
+
   it('组名里的 % 不是通配符（逐字后缀比较，不做 LIKE 模式匹配）', async () => {
     await seed()
     expect(await resolveCommand(['--name', '%', ...DB()])).toBe(0)

@@ -16,7 +16,7 @@ import { displayStorePath } from '../core/db-uri.js'
 import { missingTableCauses } from '../query/errors.js'
 import type { SandboxSession } from '../query/sandbox.js'
 import { MAX_ROW_LIMIT, readCandidates } from '../query/sandbox.js'
-import { catalogObjectKinds, nonBaseObjectOf, nonBaseTypeLabel, sameObjectName } from './store-precheck.js'
+import { catalogExactNames, catalogObjectKinds, nonBaseObjectOf, nonBaseTypeLabel, sameNameUnder } from './store-precheck.js'
 
 export interface StaffRow {
   id: string
@@ -80,8 +80,9 @@ export async function requireBaseTables(
   opened: { dbPath: string; profileFlag?: string; backendFlag?: string },
 ): Promise<number | undefined> {
   const kinds = await catalogObjectKinds(session)
+  const exact = await catalogExactNames(session)
   for (const table of needed) {
-    const nonBase = nonBaseObjectOf(kinds, table)
+    const nonBase = nonBaseObjectOf(kinds, table, exact)
     if (nonBase !== undefined) {
       return fail({
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
@@ -90,7 +91,7 @@ export async function requireBaseTables(
           + '先备份旧库文件，再用 --db 指向新的数据库文件路径重建并重新同步（见 qiyu store init / sync run 帮助）',
       })
     }
-    if (!kinds.some((r) => sameObjectName(String(r.table_name), table))) {
+    if (!kinds.some((r) => sameNameUnder(exact, String(r.table_name), table))) {
       return fail({
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
         message: `数据库中缺表：${table}（${displayStorePath(opened.dbPath)}）`,
@@ -202,23 +203,33 @@ export async function resolveGroups(session: SandboxSession, name: string): Prom
   for (const r of exact.rows) groupHits.push({ ref: r, leaf: false })
   const leaf = name
   if (!name.includes('/') && leaf !== '') {
+    // ⚠️ 谓词下推（Codex recheck27 Orca P2-3 / 《独立审查#1》P2-1）：此前是**全表扫描**
+    // `SELECT … FROM staff_groups ORDER BY id` 再在 JS 里筛叶子 —— 组表超过读取上限
+    // （10000 行）时整个判定被拒（连全局唯一的叶子名也不可用），且拒绝文案把「表太大」
+    // 说成「候选太多」（候选其实只有 1 个）。现在把「以 '/' + leaf 结尾」下推进 SQL，
+    // 命中行数就是候选数 —— 截断只在候选真的超过读取上限时发生，文案也随之成立。
+    // SQL 侧只是**超集预筛**：SQLite/MySQL 的 LIKE 默认大小写不敏感，精确判据仍是下面
+    // JS 的 `endsWith('/' + leaf)`（区分大小写）。转义符用 `!`（四个后端都支持
+    // `ESCAPE '!'`；不用反斜杠，免得撞 MySQL 的字符串转义）。
     const all = await readCandidates<GroupRef>(
-      session, `SELECT "id", "name" FROM "staff_groups" ORDER BY "id"`,
+      session,
+      `SELECT "id", "name" FROM "staff_groups" WHERE "name" LIKE ? ESCAPE '!' ORDER BY "id"`,
+      [leafSuffixLikePattern(leaf)],
     )
     incomplete ||= all.truncated
-    // 裸叶子：组名**以 `/` + leaf 结尾**。位置判据（见文件头注释）：末段长度先相等，
-    // 再要求从最后一个 `/` 的下一字符起恰好是 leaf 的起点。
     for (const r of all.rows) {
       const full = String(r.name)
       if (exactIds.has(String(r.id))) continue
-      const last = full.lastIndexOf('/')
-      if (last < 0) continue
-      if (last + 1 + leaf.length !== full.length) continue
-      if (full.indexOf(leaf, last + 1) !== last + 1) continue
+      if (!full.endsWith('/' + leaf)) continue
       groupHits.push({ ref: r, leaf: true })
     }
   }
   return { hits: groupHits, incomplete }
+}
+
+/** 「裸叶子名以 '/' + leaf 结尾」的 LIKE 预筛模式（转义 `!`（转义符本身）/ `%` / `_`）。 */
+function leafSuffixLikePattern(leaf: string): string {
+  return '%/' + leaf.replace(/[!%_]/g, (c) => '!' + c)
 }
 
 /**
@@ -232,8 +243,8 @@ export function incompleteCandidatesFailure(
   subject: 'staff' | 'group',
   syncCommand: string,
 ): { message: string; hint: string } {
-  // 客服的候选集就是「同名」的那批（按 username/realname/nickname 过滤）；
-  // 组的候选集来自全表扫描（叶子名），截断时**整个表**都没读完 —— 措辞按这两种口径分开。
+  // 两侧的候选集都是按匹配条件过滤后的查询（客服：username/realname/nickname 等值；
+  // 组：精确名 + 下推 LIKE 的叶子后缀）—— 截断即**候选**超过读取上限，措辞共用成立。
   const subjectCn = subject === 'staff' ? '同名客服候选' : '组候选'
   return {
     message: `本地库里的${subjectCn}超过读取上限（${MAX_ROW_LIMIT} 行），无法判定是否唯一 —— `

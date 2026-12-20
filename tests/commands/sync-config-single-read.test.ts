@@ -19,6 +19,10 @@ import { join } from 'node:path'
 import { syncCommand } from '../../src/commands/sync.js'
 import { __resetPermissionWarnings } from '../../src/core/config.js'
 
+// 成功路径要真开 DuckDB 库 + 跑迁移（冷启动在负载高的机器上可超过缺省 5s 超时，
+// 那是环境慢不是回归 —— 与同目录其它真库用例一样显式放宽；recheck27 实测 5010ms 超时）。
+vi.setConfig({ testTimeout: 60_000 })
+
 /** 每次 readFileSync 的目标路径（node:fs 被 mock 后由本文件的桩填入）。 */
 const readLog: string[] = []
 
@@ -99,5 +103,24 @@ describe('一次 sync run = 一遍配置读取（库与凭证同源同修订）'
     const code = await syncCommand(['run', 'dim.staff'])
     expect(code).not.toBe(0)
     expect(cfgReads(), '环境凭证齐备 → 凭证侧不读文件').toBe(1)
+  })
+
+  it('成功路径（robots 兜底也复用同一次读取）：一次 sync run 仍只读一遍配置', async () => {
+    // ⚠️ 前两条的夹具把 store.path 指向目录 → openStore 必然失败，**走不到**
+    // robotsFromConfig 的调用点（Codex recheck27 评审 P2-2：robots 兜底此前不带 loaded，
+    // 会在成功路径上再读一次配置 —— robots 与库/凭证来自两份不同的修订）。
+    // 这里用能成功打开的库路径 + fetch 桩，让命令走完**成功路径**再数读次数。
+    const p = join(home, 'ok.duckdb')
+    writeCfg(p)
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ code: 200, message: 'OK', data: [] }),
+      { status: 200, headers: { 'content-type': 'application/json' } }))))
+    try {
+      const code = await syncCommand(['run', 'dim.staff', '--full', '--quiet', '--db', p])
+      expect(code, '成功路径必须跑完（用例的前提）').toBe(0)
+      expect(cfgReads(), `成功路径配置被读了 ${cfgReads()} 次`).toBe(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

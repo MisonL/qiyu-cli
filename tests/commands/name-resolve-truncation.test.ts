@@ -6,10 +6,12 @@
 // 真的发出去）。同一轮还指出：组成员列表的 `truncated` 被直接丢弃，`member_count =
 // members.length` 会**少报**。
 //
-// 本文件的判据（两条，都必须是「拒绝给结论」而不是「猜一个」）：
-//   1. 候选集不完整 → 读族（`resolve`）与写族（`ticket --group`）都**拒绝判定**，
-//      绝不返回那个「前若干行里唯一」的组。
-//   2. 成员列表被截断 → `member_count` 仍是**准确总数**（另跑 COUNT），
+// 本文件的判据（三条，都必须是「拒绝给结论」而不是「猜一个」）：
+//   1. 同名叶子候选本身不完整（> 10000 个）→ 读族（`resolve`）与写族（`ticket --group`）
+//      都**拒绝判定**，绝不返回那个「前若干行里唯一」的组。
+//   2. 组表规模超过读取上限但同名叶子只有 2 个 → 正常给出 ambiguous（Codex recheck27
+//      Orca P2-3：叶子匹配已下推进 SQL，不再因**整表**读不完而拒绝对一个 2 候选的判定）。
+//   3. 成员列表被截断 → `member_count` 仍是**准确总数**（另跑 COUNT），
 //      `members_truncated` 明说列表是残的。
 //
 // 夹具：真 DuckDB 临时库 + 10002 个组 + 10001 名成员（全部用 `range()` 一次灌进去，
@@ -94,14 +96,43 @@ async function seed(groupCount = OVER): Promise<void> {
   }
 }
 
+/** 同名叶子**候选本身**超过上限的夹具：10001 个组都叫 `P<序号>/support`。 */
+async function seedManyLeaf(): Promise<void> {
+  const s = await createDuckDbStore(
+    { backend: 'duckdb', path: dbPath(), readOnlyRetryMs: 30000, batchSize: 1000 }, 'rw')
+  try {
+    await s.init()
+    await s.query(
+      `INSERT INTO staff_groups (id, name, synchronized_at)
+       SELECT 'g' || lpad(CAST(i AS VARCHAR), 5, '0'), 'P' || CAST(i AS VARCHAR) || '/support',
+              '2026-12-20T00:00:00.000Z'
+       FROM range(1, ${OVER + 1}) AS t(i)`)
+  } finally {
+    await s.close()
+  }
+}
+
 const DB = (): string[] => ['--db', dbPath()]
 
-describe('名称解析 —— 候选集被截断时拒绝判定（Codex recheck26 P1）', () => {
-  it('读族：裸叶子名有第二个同名前缀组落在读取上限之外 → 拒绝给出唯一目标（退出码 2）', async () => {
+describe('名称解析 —— 叶子匹配下推后：组表规模不再误伤，候选超限仍拒绝（Codex recheck26 P1 + recheck27 P2-3）', () => {
+  it('读族：组表超过读取上限但同名叶子只有 2 个 → 正常给出 ambiguous（两个候选都在）', async () => {
     await seed()
     out = ''
     const code = await resolveCommand(['--name', 'support', ...DB()])
-    // ⚠️ 旧行为：退出码 0、target.id = 'g00001'（把工单派给**错的组**）。
+    // Codex recheck26 P1 的原始缺陷是「第 1001 行之后的重名组看不见 → 当成唯一目标」。
+    // Codex recheck27 Orca P2-3 把「以 / + leaf 结尾」下推进 SQL 后：命中数 = 候选数
+    // = 2（g00001 / g10001）→ 如实 ambiguous，不再因为**整表**读不完而拒绝。
+    expect(code).toBe(1)
+    const e = errorOf()
+    expect(e.kind).toBe('ambiguous')
+    const cands = e.candidates as Array<Record<string, unknown>>
+    expect(cands.map((c) => c.id).sort()).toEqual(['g00001', 'g10001'])
+  })
+
+  it('读族：同名叶子候选本身超过读取上限（10001 个）→ 仍然拒绝判定（退出码 2，不猜也不取第一个）', async () => {
+    await seedManyLeaf()
+    out = ''
+    const code = await resolveCommand(['--name', 'support', ...DB()])
     expect(code).toBe(2)
     const e = errorOf()
     expect(e.kind).toBe('usage')
@@ -116,13 +147,13 @@ describe('名称解析 —— 候选集被截断时拒绝判定（Codex recheck2
   it('读族：完整路径仍可正常解析（拒绝只针对「判定不了唯一」的那条路）', async () => {
     await seed()
     out = ''
-    // 完整路径走的是精确匹配（库里过滤），不依赖全表扫描 → 上限之外也不影响。
+    // 完整路径走的是精确匹配（库里过滤），不依赖叶子扫描 → 上限之外也不影响。
     expect(await resolveCommand(['--name', 'B/support', ...DB()])).toBe(0)
     expect((data().target as Record<string, unknown>).id).toBe('g10001')
   })
 
   it('写族：ticket transfer --group 撞上被截断的候选集 → 退出码 2、fetch 零调用', async () => {
-    await seed()
+    await seedManyLeaf()
     const spy = vi.fn(() => Promise.resolve(new Response(JSON.stringify({ code: 200, data: { id: 1 } }),
       { status: 200, headers: { 'content-type': 'application/json' } })))
     vi.stubGlobal('fetch', spy)
@@ -131,6 +162,18 @@ describe('名称解析 —— 候选集被截断时拒绝判定（Codex recheck2
     expect(code).toBe(2)
     expect(spy).not.toHaveBeenCalled()
     expect(String(errorOf().message)).toContain('超过读取上限')
+  })
+
+  it('写族：2 个同名叶子 → ambiguous（不替人挑）、fetch 零调用', async () => {
+    await seed()
+    const spy = vi.fn(() => Promise.resolve(new Response(JSON.stringify({ code: 200, data: { id: 1 } }),
+      { status: 200, headers: { 'content-type': 'application/json' } })))
+    vi.stubGlobal('fetch', spy)
+    out = ''
+    const code = await ticketCommand(['transfer', '--ticket-id', '7', '--staff', '1', '--group', 'support', ...DB()])
+    expect(code).toBe(1)
+    expect(spy).not.toHaveBeenCalled()
+    expect(errorOf().kind).toBe('ambiguous')
   })
 
   it('成员列表被截断：member_count 是准确总数，members_truncated 明说列表是残的', async () => {

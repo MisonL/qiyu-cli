@@ -233,16 +233,23 @@ function wireCategories(task: SyncTask, robotIds: number[], clock: () => number)
  * ⚠️ 畸形配置（无 kind）返回 `[]`：本函数是**兜底**，不是主路径 —— 上面
  * `resolveStoreConfig` 已经对同一份文件做过权限裁决与结构校验（含凭证且过宽
  * 会在此前抛出），这里再报一遍只会把同一个问题说两遍。
- * ⚠️ 但 `fileProfile` 报告的 **fatal（`config_insecure`）不得吞**：那是两次读取之间的
- * TOCTOU 窗口 —— `resolveStoreConfig` 裁决之后、本函数读取之前文件被 chmod 放宽。
- * 把它折进 `[]` 会让 robotId 注入面在危险状态下静默失效（同步悄悄改用空 robot 集合）；
- * 向上抛（带 kind）由外层 `thrownToExit` 按 `config_insecure` 出 1，与首次裁决同一口径。
+ * ⚠️ **必须带上与库侧同一份 `loaded`**（Codex recheck27 评审 P2-2）：此前本函数不带
+ * `loaded` → `fileProfile` 会**再读一次**配置文件 —— robots 的档位与键来自另一份修订，
+ * 而库与凭证来自第一次读的修订；两次读之间配置被改档（`auth login` 是原子 rename 换入）
+ * 就会得到「A 的库 + A 的凭证 + B 的 robots」。带上 `loaded` 后与库同源（不再读文件、
+ * 不再做权限裁决 —— 裁决随读取同源）。
+ * ⚠️ `fatal`（`config_insecure`）仍不吞：未带 `loaded` 的调用方（若有）走的是
+ * `loadConfigChecked`，读失败时 `fileProfile` 把它带出来。把它折进 `[]` 会让 robotId
+ * 注入面在危险状态下静默失效；向上抛（带 kind）由外层 `thrownToExit` 按 `config_insecure`
+ * 出 1。
  */
-function robotsFromConfig(configPath: string, profileFlag: string | undefined): number[] {
+function robotsFromConfig(
+  configPath: string, profileFlag: string | undefined, loaded?: LoadedConfig,
+): number[] {
   // 空串口径与 resolveStoreConfig 同源（core/config.ts 的 nonEmptyValue 是唯一实现）：
   // `--profile`/`QIYU_PROFILE` 的显式空取值不得变成一个名叫空串的档。
   // flag 与 env 各走各的槽位（与 credentials-source 同形），优先级由 resolveProfileName 定。
-  const r = fileProfile(configPath, process.env.QIYU_PROFILE, profileFlag)
+  const r = fileProfile(configPath, process.env.QIYU_PROFILE, profileFlag, loaded)
   if (r.fatal !== undefined) throw r.fatal
   // 键的形态（正安全整数）已由 parseConfig 在**配置解析处**判定（core/ids.ts 的 judgeId，
   // 唯一判据）：能走到这里的键必然合法，Number() 不会再舍入、也不会静默丢掉 0
@@ -551,9 +558,9 @@ export async function runSyncRun(argv: string[]): Promise<number> {
       // ⚠️ G1 起配置里的 `profiles.<name>.robots`（`auth whoami` 输出的那份映射）
       // 是兜底来源 —— 否则它是个「声明了但没人读」的死字段。优先级：
       // store.options.knowledgeRobotIds > robots 键（向后兼容：已配 options 的
-      // 行为逐字不变）。权限裁决复用上方 resolveStoreConfig 的结果（同一次
-      // 调用已经查过），这里只读不再裁决。
-      ?? robotsFromConfig(resolved.configPath, flags['--profile'])
+      // 行为逐字不变）。⚠️ 传 `loadedConfig`（与库/凭证**同一次读取**，Codex recheck27
+      // P2-2）：不带它这里会再读一次配置文件，robots 与库/凭证可能来自两份不同的修订。
+      ?? robotsFromConfig(resolved.configPath, flags['--profile'], loadedConfig)
 
     const dbShown = redactConnString(resolved.config.path)
     const ctxBase = {

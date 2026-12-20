@@ -82,7 +82,8 @@ ${DB_PATH_HELP}
 
 /** 组成员行（staff_group_members × staff 的联表投影）。 */
 interface MemberRow {
-  id: string; username: string | null; realname: string | null
+  /** staffId；staff 侧找不到该成员时为 null（LEFT JOIN，见成员列表的说明，Codex recheck27 P2-4）。 */
+  id: string | null; username: string | null; realname: string | null
   nickname: string | null; status: string | null
 }
 
@@ -205,10 +206,14 @@ export async function resolveCommand(argv: string[]): Promise<number> {
     // 唯一命中的组：附成员表（本地联表；0 成员是合法状态、见 warnings）。
     const g = groupHits[0]!
     const warnings: string[] = []
+    // ⚠️ LEFT JOIN（Codex recheck27 P2-4）：`staff_group_members` 与 `staff` 是两个独立的
+    // 同步任务、没有外键 —— INNER JOIN 会把「有成员行但 staff 侧暂无该客服」的行静默丢掉，
+    // 成员数为 0 却被说成「该组当前没有成员记录」。LEFT JOIN 保留成员行（staff 侧字段为
+    // null），并在下面点名「对不上 staff」的成因。排序按 m.staff_id（孤儿行的 s.id 是 null）。
     const membersRead = await readCandidates<MemberRow>(opened.session,
       `SELECT s."id", s."username", s."realname", s."nickname", s."status"
-       FROM "staff_group_members" m JOIN "staff" s ON s."id" = m."staff_id"
-       WHERE m."group_id" = ? ORDER BY s."id"`,
+       FROM "staff_group_members" m LEFT JOIN "staff" s ON s."id" = m."staff_id"
+       WHERE m."group_id" = ? ORDER BY m."staff_id"`,
       [g.ref.id])
     const members = membersRead.rows
     // 成员数：列表**没被截断**时列表长度就是准确计数；被截断时列表只是前 MAX_ROW_LIMIT 行，
@@ -217,8 +222,7 @@ export async function resolveCommand(argv: string[]): Promise<number> {
     let memberCount = members.length
     if (membersRead.truncated) {
       const c = await opened.session.run(
-        `SELECT COUNT(*) AS n FROM "staff_group_members" m JOIN "staff" s ON s."id" = m."staff_id"
-         WHERE m."group_id" = ?`,
+        `SELECT COUNT(*) AS n FROM "staff_group_members" WHERE "group_id" = ?`,
         { params: [g.ref.id] },
       )
       // ⚠️ COUNT 是 BIGINT，经沙箱的 JSON 层是**字符串** —— 必须 Number() 收敛（见 db.ts 同款）。
@@ -229,6 +233,15 @@ export async function resolveCommand(argv: string[]): Promise<number> {
       warnings.push('该组当前没有成员记录。两种成因：①该组确实没有成员（含管理员也未加入）；'
         + '②staff_group_members 尚未同步 —— 权威来源是 staff.group.list?staff=true 的 staffIdList'
         + '（含组管理员），用 `' + syncStatusCommand(loc) + '` 确认该任务水位')
+    }
+    // ⚠️ 「有成员行但对不上 staff」（LEFT JOIN 的孤儿行，Codex recheck27 P2-4）：成员行在
+    // staff_group_members 里，staff 表里却没有对应 staff_id —— 成因在 **staff** 任务的水位
+    // （或该成员已从 staff 侧消失），与上面 0 成员那两种成因不同，不能混在一起。
+    const orphans = members.filter((m) => m.id === null).length
+    if (orphans > 0) {
+      warnings.push(`有 ${orphans} 个成员在 staff 表里找不到对应客服记录（id/username 等字段为 null）。`
+        + '成因：staff 任务尚未同步，或该成员已从 staff 侧消失 —— 用 `'
+        + syncStatusCommand(loc) + '` 确认 staff 任务的水位')
     }
     if (membersRead.truncated) {
       warnings.push(`该组成员超过读取上限（${MAX_ROW_LIMIT} 行），members 只列出了前 ${members.length} 行；`
@@ -284,14 +297,15 @@ export function resolveFieldNotes(loc?: { db?: string; profile?: string }): Reco
     'target.groups[].id': '组 id',
     'target.groups[].name': '组名（完整 `/` 路径）',
     'target.name': '组名（完整 `/` 路径）',
-    'target.member_count': '组成员数（能联表到 staff 记录的成员数；members 未被截断时 = members.length）。'
-      + '⚠️ 允许为 0：要么该组确实无成员，要么成员表未同步（见 meta.warnings）。'
+    'target.member_count': '组成员数（= staff_group_members 里该组的成员行数；members 未被截断时 = members.length）。'
+      + '⚠️ 允许为 0：要么该组确实无成员，要么 staff_group_members 未同步（见 meta.warnings）。'
       + '⚠️ 成员超过读取上限时它**仍然是准确总数**（另跑 COUNT 得出），而 members 只列前若干行',
-    'target.members': '组成员列表（staff_group_members × staff 的联表）。'
+    'target.members': '组成员列表（staff_group_members LEFT JOIN staff）。'
+      + '⚠️ 成员在 staff 表里找不到记录时，该成员的 id/username 等字段为 null（见 meta.warnings 的点名）。'
       + '⚠️ 成员超过读取上限时这是**残缺列表**（见 target.members_truncated）',
     'target.members_truncated': 'true = 成员数超过读取上限，members 只列出了前若干行（不完整）；'
       + '此时 member_count 仍是准确总数。false = members 就是完整列表',
-    'target.members[].id': 'staffId',
+    'target.members[].id': 'staffId（staff 侧无对应记录时为 null）',
     'target.members[].username': '用户名（唯一无歧义的客服解析键）',
     'target.members[].realname': '真实姓名（展示名，可能重名）',
     'target.members[].nickname': '昵称（展示名，可能重名）',
