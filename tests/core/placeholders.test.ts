@@ -1,5 +1,5 @@
 // tests/query/placeholders.test.ts —— C2-pg：`?` → `$n` 的词法感知翻译。
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { translatePlaceholders } from '../../src/core/placeholders.js'
 
 describe('translatePlaceholders', () => {
@@ -44,5 +44,51 @@ describe('translatePlaceholders', () => {
 
   it('关键字之后的占位符仍按占位符处理（WHERE ? = 1）', () => {
     expect(translatePlaceholders('SELECT 1 WHERE ? = 1')).toBe('SELECT 1 WHERE $1 = 1')
+  })
+})
+// ————————————————————————————————————————————————————————————————
+// 生成式 SQL 的 LIKE 模式位必须写成 `LIKE (?)`（源码漂移守卫）
+//
+// 背景（2026-12-20 recheck27 实测）：`WHERE "name" LIKE ? ESCAPE '!'` 的 `?` 左邻是
+// `LIKE` 的 E、右邻是 `ESCAPE` 的 E —— 中缀操作数判据把它当成 JSONB 运算符保留，
+// 字面 `?` 进了 PG 的 SQL（`type "escape" does not exist`，整条 resolve 失败）。
+// 修法是生成端消歧：模式位加括号（`LIKE (?)`），翻译器回到无例外的单一规则。
+// 这条守卫钉住「全仓不得再出现裸 LIKE ?」；LIKE/ILIKE 带占位符的生成式 SQL 目前
+// 只有 staff_groups 叶子下推一处。
+import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { dirname, join, relative } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+// 全仓源码扫描属仓库既定的负载敏感类（同 missing-table-causes.test.ts）：本机 loadavg
+// 100+ 时 28 个文件 + 目录遍历可超默认 5s。
+vi.setConfig({ testTimeout: 120_000 })
+
+describe('生成式 SQL 的 LIKE 模式位（源码漂移守卫）', () => {
+  const SRC = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src')
+  const walk = (d: string): string[] =>
+    readdirSync(d).flatMap((n) => {
+      const p = join(d, n)
+      return statSync(p).isDirectory() ? walk(p) : p.endsWith('.ts') ? [p] : []
+    })
+  /** 抹掉注释行（与 `missing-table-causes.test.ts` 同一约定），只看字符串/代码本体。 */
+  const stripCommentLines = (text: string): string =>
+    text.split('\n').filter((l) => !/^\s*(\/\/|\/\*|\*)/.test(l)).join('\n')
+  const BARE_LIKE_PLACEHOLDER = /\bI?LIKE\s+\?(?!\s*\))/
+
+  it('src 里不得出现裸 `LIKE ?` / `ILIKE ?`（会被 JSONB 运算符判据留下，PG 直接语法错）', () => {
+    const offenders: string[] = []
+    for (const f of walk(SRC)) {
+      const code = stripCommentLines(readFileSync(f, 'utf8'))
+      if (BARE_LIKE_PLACEHOLDER.test(code)) offenders.push(relative(SRC, f))
+    }
+    expect(offenders).toEqual([])
+  })
+
+  it('自检：守卫能抓裸形态、放过括号形态与字符串字面量', () => {
+    expect(BARE_LIKE_PLACEHOLDER.test('... WHERE "name" LIKE ? ESCAPE \'!\'')).toBe(true)
+    expect(BARE_LIKE_PLACEHOLDER.test('... WHERE "name" LIKE (?) ESCAPE \'!\'')).toBe(false)
+    expect(BARE_LIKE_PLACEHOLDER.test('... WHERE "name" ILIKE ?')).toBe(true)
+    // 注释行被抹掉（本仓库自己的解释性注释含裸形态）
+    expect(stripCommentLines("// 旧写法 LIKE ? ESCAPE").includes('LIKE ? ESCAPE')).toBe(false)
   })
 })
