@@ -43,7 +43,9 @@ const SRC = join(ROOT, 'src')
 
 // DuckDB 冷启动偶发 >5s（与 tests/store-hint-selection.test.ts 同款放宽）：
 // 本文件每个用例要连开多个真库，机器高负载下实测单例 >6s。
-vi.setConfig({ testTimeout: 30_000 })
+// ⚠️ 2026-12-20 全量分片实测：负载 130–250 时「全仓扫文案」那条单独就要 ~59s（独立跑 25s）
+// —— 30s 会在负载高的机器上假红，放宽到 90s。
+vi.setConfig({ testTimeout: 90_000 })
 
 let dir = ''
 let out = ''

@@ -575,13 +575,23 @@ describe('恢复命令的漂移守卫（源码文本）', () => {
     // ⚠️ 判据按**调用方式**而非某一种写法（Codex PR#78 第二轮 P1）：探测可以是裸
     // `metaHint.run(...)`，也可以经 `catalogRows(metaHint, ...)` —— 但**绝不能**换成
     // `session`（未包 hint）或另一个会话。两种合法形态都认，`session.run(` 必然不认。
-    // C2-read：目录 SQL 收敛到 catalogObjectNames（内部仍走 catalogRows 的放大上限），
-    // 合法形态是 `catalogObjectNames(metaHint)`；`session` 版本是回归。
+    // C2-read：目录 SQL 收敛到目录查询（内部仍走 catalogRows 的放大上限）。
+    // recheck27 F1：`store status`/`db tables` 与前置探测统一到**同一份对象清单**
+    // `catalogObjectKinds`（四分类 + 物化视图），`catalogObjectNames` 退居二线 ——
+    // 合法形态改为 `catalogObjectKinds(metaHint)`。
     expect(dbCode, '前置探测必须经 metaHint 会话执行')
-      .toMatch(/\bcatalogObjectNames\(metaHint\)/)
-    // 反向：任何**裸 session** 的目录存在性读都是回归（Codex PR#78 第二轮 P1 的事故形态）
-    expect(dbCode, '前置探测被换回了未注入 hint 的 session')
-      .not.toMatch(/\bcatalogObjectNames\(session\)|\bsession\.run\(\s*"SELECT table_name FROM information_schema/)
+      .toMatch(/\bcatalogObjectKinds\(metaHint\)/)
+    // 反向：任何**裸 session** 的目录存在性读都是回归（Codex PR#78 第二轮 P1 的事故形态）。
+    // ⚠️ `catalogObjectKinds(session)` 在 db.ts 别处有合法的调用方（tableUsableProblem /
+    // dbDescribe / dbTables），所以反向判据**只在探测段内**生效 —— 切片先验两端锚都在场
+    // 且 结束锚 > 开始锚（锚缺失时 slice 会静默吞成空段，`not.toMatch` 对空串恒绿）。
+    const probeStart = dbCode.indexOf('const metaHint =')
+    const probeEnd = dbCode.indexOf('schemaVersionMissing(config.path', probeStart)
+    expect(probeStart, '探测段开始锚必须在场').toBeGreaterThanOrEqual(0)
+    expect(probeEnd, '探测段结束锚必须在开始锚之后').toBeGreaterThan(probeStart)
+    const probeSeg = dbCode.slice(probeStart, probeEnd)
+    expect(probeSeg, '前置探测被换回了未注入 hint 的 session')
+      .not.toMatch(/\bcatalogObjectKinds\(session\)|\bcatalogExactNames\(session\)|\bsession\.run\(\s*"SELECT table_name FROM information_schema/)
     // 元数据命令必须把渲染器传进去；query 不得传（否则探测给出「改用 qiyu query --sql」）
     expect(dbCode, 'db tables/describe 未把元数据 hint 传给前置探测')
       .toMatch(/openGuardedSession\(flags, 'db', metadataTimeoutHint\)/)

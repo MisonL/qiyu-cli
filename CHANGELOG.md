@@ -33,6 +33,80 @@
 
 ### 修复
 
+- **`store status` / `store init` 与 `db tables` 对同一个库给出互相矛盾的答案，四后端对象口径不一致**
+  （2026-12-20 全项目复评 recheck27：Codex 独立评审 F1/F2/F3/F6/F7/F8 + Orca P2-2 + 《独立审查#1》P2-3）：
+  写路径 `store.tables()`（PG 按 `table_type='BASE TABLE'` 过滤、DuckDB 不过滤）与命令层
+  `queryObjectKinds` 是两份清单 —— 一条与声明表同名的 view 会被同时报成「声明有而库中无」+
+  「同名对象不是基表」（互相矛盾），未声明的 view 还会被 `store status` 漏报；MySQL / DuckDB
+  的对象清单 SQL 各有两份副本（改一处不改另一处）。现在 `store status` / `store init` / `db tables`
+  / `sync verify` / `resolve` / `stats` 全部走**同一份** `queryObjectKinds`，`nonBase` 也由同一份行
+  派生；PG 的 `store.tables()` 不再按类型过滤；MySQL/DuckDB 的清单 SQL 收敛到 `store/catalog.ts`
+  一处（`OBJECT_KINDS_SQL` 常量由各 store 引用）。
+  **对象名的同一性口径按后端**（`store/object-kinds.ts` 的 `sameNameUnder`：PG / MySQL
+  `lower_case_table_names=0` 精确拼写；DuckDB / SQLite / MySQL `lctn≠0` 只折叠 ASCII 大小写）——
+  此前 `foreign.ts` 用无序 + 大小写折叠的 `find` 定位 `schema_version`，库里同时有
+  `schema_version`（基表）与 `SCHEMA_VERSION`（view 变体）时结论随创建顺序（PG）或
+  `utf8mb3_bin` 排序（MySQL）翻转：合法库可能被拒成「他人库」或 `schema_version` 读成 0。
+  现在 `findSchemaVersionKind` 精确拼写优先（`schema.ts` 的 `declaredNameUnder` 同口径归位）；
+  `schema_version` 列名查询按**实际对象名**参数化（`svColumnsQueryOf` —— PG/MySQL 的
+  `information_schema` 比较是二进制大小写敏感，固定字面量会把变体表的列清单查成空、把成因说成
+  「缺 version 列」）。`missingTableCauses` 按后端分流：文件型库保留「先备份库文件再重建」，
+  postgres / mysql 的库由服务端持有 → 改为「换一个新的库 / 连接串（或 search_path 指到别的 schema）」。
+  回归：真 PG 容器五条（同名 view 与 `db tables` 同结论且不报「库中无」；未声明 view 不再漏报；
+  `schema_version`+`SCHEMA_VERSION` 并存时 init/status 都取精确拼写=10；只有大小写变体表 →
+  判「不是本 CLI 的库」而非「缺 version 列」；物化视图占位 init 不得静默成功）+ 真 MySQL 一条
+  （`SCHEMA_VERSION` view 并存时 status ok=10、init 不被拒）。
+- **PG 的同名物化视图对目录层完全不可见，`store init` 报 ok 但声明表永远建不出来**
+  （2026-12-20 recheck27 独立评审 F4）：`information_schema.tables` 不含物化视图（relkind `'m'`，
+  只在 `pg_matviews`）—— `store init` 的 `CREATE TABLE IF NOT EXISTS` 被 PG 静默跳过（NOTICE），
+  `schema_version` 照样推到 10。现在 `PG_OBJECT_KINDS_SQL` 以 `UNION ALL` 并入 `pg_matviews`
+  （类型 `MATERIALIZED VIEW`，判据层归 nonBase 并点名）；PG 迁移的 `ddl` 在 `CREATE TABLE
+  IF NOT EXISTS` 前先问对象形态（`tablePresenceOf`），同名非基表对象就停手点名（类型 + 动作），
+  不静默跳过。回归：真 PG 两条（`store init` 不再 ok；Store 层迁移建表报「迁移无法建表 tickets」、
+  `relkind` 仍是 `'m'`、版本停在 5）。故障注入：去掉 ddl 守卫 → Store 那条翻红（实测）。
+- **MySQL 读沙箱把用户 SQL 包进派生表，破坏合法的重名列 JOIN**
+  （2026-12-20 recheck27 独立评审 F5）：`SELECT * FROM j1 JOIN j2` 在 MySQL 服务端本身合法，
+  被 `SELECT * FROM (…) AS qiyu_sub LIMIT n+1` 包装后报 `ER_DUP_FIELDNAME`(1060) 并落
+  `internal`。现在包装执行撞 1060 时退回不包装重试；用户自己写的派生表重名列仍归 `usage`
+  （不是 `internal`）。回归：真 MySQL 一条（JOIN 返回 `['id','v','id:1','w']`；用户派生表重名列
+  → `usage`）。
+- **名称解析的组侧叶子匹配是整表扫描，组表超读取上限时连唯一叶子名也被拒，且归因说成「候选太多」**
+  （2026-12-20 recheck27 Orca P2-3 + 《独立审查#1》P2-1）：把「以 `'/' + leaf` 结尾」下推进 SQL
+  （`LIKE ? ESCAPE '!'`，转义 `!%_`；SQL 侧只是超集预筛，精确判据仍是 JS 的区分大小写
+  `endsWith('/' + leaf)`）—— 命中数 = 候选数，截断只在候选真的超过 10000 行时发生，拒绝文案也
+  随之成立；`errors.md` 的 `kind: usage` 行登记了这一例外（成因是本地库候选集太大，改法见 hint）。
+  回归：DuckDB 夹具（组表 10002 行、同名叶子 2 个 → 如实 ambiguous 且两个候选都在；10001 个同名
+  叶子 → 仍拒；写族 `ticket transfer --group` 两条对应）。故障注入：退回全表扫描 → 两条翻红（实测）。
+- **组成员列表用 INNER JOIN，孤儿成员行被静默丢掉，0 成员警告还给出错误成因**
+  （2026-12-20 recheck27 Orca P2-4）：`staff_group_members` 与 `staff` 是两张独立同步的表，
+  staff 任务未同步时成员行在 `staff` 里找不到对应客服 —— INNER JOIN 把成员行丢掉，
+  `member_count` 变 0 且警告说「该组当前没有成员记录」。现在改 `LEFT JOIN`（staff 侧字段为 null，
+  `target.members[].id` 可空并写明图例），计数另跑 `COUNT(*)`（只数成员表）；有孤儿行时新增警告
+  点名「在 staff 表里找不到对应客服记录」并指向 `sync status`。回归：DuckDB 一条。
+  故障注入：改回 INNER JOIN → 该条翻红（实测）。
+- **同步任务的 `robots` 兜底配置来自另一份配置修订**（2026-12-20 recheck27 Orca P2-2）：
+  `robotsFromConfig` 此前不带 `loaded`，`fileProfile` 会再读一次配置文件 —— 两次读之间配置被改档
+  会得到「A 的库 + A 的凭证 + B 的 robots」。现在传入与库/凭证同一次读取的 `loadedConfig`。
+  回归：`sync-config-single-read` 新增成功路径一条（`sync run` 成功完成时配置 `readFileSync`
+  恰好 1 次；故障注入让 robots 侧不共享 → 计数变 2 → 翻红，实测）。
+- **PG 的 `search_path` 钉死让当前 schema 之外的扩展函数不可见，报错只说「function does not exist」**
+  （2026-12-20 recheck27 Orca P1-1 + P3-5）：PG 用同一条 `search_path` 解析表名与函数名，钉死到
+  `current_schema()` 后装在 `public` 的扩展函数（如 pgcrypto `digest`）在未限定调用下不可见。
+  现在报文点破真实成因（搜索路径）并给出唯一可用的改法（显式写 schema 名）；已分类分支补算该
+  成因（此前那段专门文案只写在未包装分支 → 落地起就是死代码，P3-5）；README 与 `core/pg-session.ts`
+  同步写明该作用域同时管到函数与操作符。回归：真 PG 两条（未限定调用 → 报文点破搜索路径并给出
+  `public.digest` 改法；显式写 schema 名 → 同一个函数调用成功）。故障注入：去掉已分类分支的补算
+  → 第一条翻红（实测）。
+- **工单/会话族的库路径与凭证来自两份不同的配置修订**（2026-12-20 recheck27 Orca P3-6）：
+  recheck26 的「库侧与凭证侧共用同一次配置读取」只推广到 sync 族，ticket / ticket-read / session
+  三族仍各读一次 —— 两次读之间配置被改档会用 A 档的库配 B 档的凭证。现在 `resolveStoreConfig`
+  透出实际使用的那份 `loaded`，`openGuardedSession` 透出 `loaded` + `configPath`，
+  `nameCtx` 的 `ctx.credOpts()` 复用；纯数字 id 的零开库路径不构成配错对。回归：读次数守卫一条
+  （配置 `readFileSync` 恰好 1 次；故障注入让凭证侧不共享 → 计数变 2 → 翻红，实测）。
+- **v10 迁移的「或另一个 schema」在 CLI 上没有对应开关**（2026-12-20 recheck27 Orca P3-7）：
+  文案改为写明 postgres 可把连接串的 `search_path` 指向另一个 schema、本 CLI 没有独立的
+  `--schema` 开关；`catalog.ts` 注释订正 `'LOCAL TEMPORARY'` 在 `pg_temp_N` 里、
+  `table_schema = current_schema()` 查不到它（Orca P2-2 实测）。
 - **名称解析在候选集被截断时把「前若干行里唯一」当成全库唯一**（2026-12-20 全项目复评
   Codex recheck26 P1）：`resolve --name` 与 `ticket --group` 的名字解析从候选集里判断
   「唯一 / 多个 / 没有」，而候选读取走的是沙箱的**缺省上限 1000 行**，且 `truncated` 标记被
