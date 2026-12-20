@@ -45,6 +45,8 @@ interface MysqlRowStream extends AsyncIterable<unknown> {
 }
 interface MysqlCoreConnection {
   query(opts: { sql: string; values?: unknown[] }): MysqlCoreQuery
+  /** 底层 TCP socket（mysql2 的 `connection.stream`）—— 截断后彻底关断用。 */
+  stream?: { destroy(): void }
 }
 interface MysqlConnection {
   query(opts: { sql: string; values?: unknown[] }): Promise<[unknown, unknown]>
@@ -353,7 +355,15 @@ async function runUnwrappedBounded(
   } finally {
     stream.destroy()
   }
-  if (rows.length > limit) c.destroy?.()
+  if (rows.length > limit) {
+    // 截断时彻底关断传输。只调 `c.destroy()`（close 的别名）不够：它发 FIN 后停在
+    // 半关闭状态，且 mysql2 3.x 早期版本的流销毁不会 resume 被背压 pause 的连接 ——
+    // 残留 socket 可能拖住事件循环（CodeRabbit recheck27 delta 复审 major）。直接销毁
+    // 底层 socket，挂起的读取一并中止；本次 run 的 ROLLBACK 会因连接已关闭立刻失败，
+    // 由 finally 丢弃这个连接，下一条查询自动重连。
+    core.stream?.destroy()
+    c.destroy?.()
+  }
   return { rows, fields }
 }
 

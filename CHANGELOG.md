@@ -38,7 +38,9 @@
   `ER_DUP_FIELDNAME` 后会退回不包装执行，此前走 promise 的**整块缓冲** —— 结果集只受 SQL 自身
   LIMIT 约束（这条退路没有包装层的服务端 LIMIT），一条大 JOIN 就能把进程内存打爆。现在改走底层
   连接的对象模式行流，只取 `limit + 1` 行（与包装路径同一上限，`truncated` 判据不变），确认截断
-  时立即关断连接（剩余传输不再挡在本次 ROLLBACK 前面，下一条查询自动重连）。⚠️ 有界性由构造
+  时直接销毁底层 socket 并关断连接（剩余传输不再挡在本次 ROLLBACK 前面，下一条查询自动重连；
+  只发 FIN 的半关闭会留下被背压挂起的 socket，mysql2 3.x 早期版本的流销毁不会 resume 它）。
+  ⚠️ 有界性由构造
   保证，回归测试钉住行为契约（列名、截断、截断后会话可继续用）；「去掉提前 break」的变异在输出上
   不可区分（客户端输出本来就按 limit 切片），故不把它计作可变异判据。
   另：`missingTableCauses` 的「换库」对策此前对 postgres / mysql 一起给「或把连接串的 search_path
@@ -55,11 +57,13 @@
   `WHERE "name" LIKE ? ESCAPE '!'`。`core/placeholders.ts` 的「中缀操作数之间视为 JSONB 运算符」
   启发式在这里同时看到左邻 `LIKE` 的 E 与右邻 `ESCAPE` 的 E —— 占位符被原样留成字面 `?`，PG 收到
   后报 `type "escape" does not exist`，`resolve --name`（组名分支）与读路径 parity 整组失败。
-  现在占位符后紧跟子句关键字（封闭集合 `CLAUSE_KEYWORDS_AFTER_PLACEHOLDER`，目前只有 `ESCAPE`，
-  大小写不敏感）按占位符翻译；集合之外的「操作数 ? 操作数」仍按 JSONB 运算符保留（`payload ? 'k'`
-  的原契约不变）。回归：`placeholders.test.ts` 新增三条（含小写 `escape` 与集合外形态的负控）+
-  真 PG 上 `resolve --name` 恢复退出 0（`resolve-postgres.test.ts` 与 parity 此前就是该缺陷的
-  端到端红例，本次合并批里实测红、修复后 86/86 全绿）。
+  现在按**左邻上下文**判定：`?` 的前一个词是 `LIKE`/`ILIKE` 时是模式位、必按占位符翻译（后接
+  `ESCAPE`、`AND` 等都不影响）；其余「操作数 ? 操作数」仍按 JSONB 运算符保留（`payload ? 'k'`
+  的原契约不变）。判据刻意不认「后一个词是 ESCAPE」——`ESCAPE` 是合法未加引号列名、`escape$key`
+  这类含 `$` 的标识符也以 escape 开头，按后词破例会把 `payload ? escape` 改写成参数。回归：
+  `placeholders.test.ts` 新增五条（`LIKE ? ESCAPE`、小写 `escape`、`LIKE ? AND` 家族、`payload ?
+  escape`、`payload ? escape$key`）+ 真 PG 上 `resolve --name` 恢复退出 0（`resolve-postgres.test.ts`
+  与 parity 此前就是该缺陷的端到端红例，合并批实测红、修复后 86/86 全绿）。
 - **`store status` / `store init` 与 `db tables` 对同一个库给出互相矛盾的答案，四后端对象口径不一致**
   （2026-12-20 全项目复评 recheck27：Codex 独立评审 F1/F2/F3/F6/F7/F8 + Orca P2-2 + 《独立审查#1》P2-3）：
   写路径 `store.tables()`（PG 按 `table_type='BASE TABLE'` 过滤、DuckDB 不过滤）与命令层
