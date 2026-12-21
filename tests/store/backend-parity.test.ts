@@ -131,13 +131,24 @@ describe.skipIf(!SQLITE_OK)('跨引擎一致性（DuckDB vs SQLite）', () => {
       // Store 的 query() 是只读面（写语句会被 usage 拒绝）—— 这里直接用驱动改库。
       if (backend === 'duckdb') {
         const { DuckDBInstance } = await import('@duckdb/node-api') as {
-          DuckDBInstance: { create(p: string): Promise<{ connect(): Promise<{ run(s: string): Promise<unknown> }> }> }
+          DuckDBInstance: { create(p: string): Promise<{
+            connect(): Promise<{ run(s: string): Promise<unknown>; closeSync(): void }>; closeSync(): void
+          }> }
         }
         const inst = await DuckDBInstance.create(path)
-        const c = await inst.connect()
-        await c.run('DELETE FROM schema_version WHERE version > 5')
-        await c.run('DROP TABLE tickets')
-        await c.run('CREATE VIEW tickets AS SELECT 1 AS id')
+        try {
+          const c = await inst.connect()
+          try {
+            await c.run('DELETE FROM schema_version WHERE version > 5')
+            await c.run('DROP TABLE tickets')
+            await c.run('CREATE VIEW tickets AS SELECT 1 AS id')
+          } finally {
+            c.closeSync()
+          }
+        } finally {
+          // 驱动文档不建议对同一文件保留两个实例（CR 复审）：重开前确定性释放。
+          inst.closeSync()
+        }
       } else {
         const Database = (await import('better-sqlite3')).default as new (p: string) => {
           exec(s: string): unknown; close(): void
