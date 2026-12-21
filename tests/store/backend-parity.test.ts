@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { createDuckDbStore } from '../../src/store/duckdb.js'
 import { createSqliteStore } from '../../src/store/sqlite.js'
 import { createPostgresStore } from '../../src/store/postgres.js'
+import { thrownToExit } from '../../src/commands/store.js'
 import { LATEST_VERSION, TABLES } from '../../src/store/schema.js'
 import type { BackendName, Store } from '../../src/store/types.js'
 
@@ -161,7 +162,13 @@ describe.skipIf(!SQLITE_OK)('跨引擎一致性（DuckDB vs SQLite）', () => {
       }
       const s2 = await open(backend, path)
       try {
-        await expect(s2.init(), backend).rejects.toThrow(/迁移无法建表 tickets/)
+        const err = await s2.init().then(() => undefined, (e: unknown) => e)
+        expect(String((err as Error).message), backend).toMatch(/迁移无法建表 tickets/)
+        // kind 必须分类到库状态问题（Claude recheck27 P2）：裸 Error 会落 thrownToExit 的
+        // internal 兜底，报文化成「存储操作失败（底层：…）」+ 文件型 hint。
+        expect((err as { kind?: string }).kind, `${backend}：kind 必须是 store_not_initialized`)
+          .toBe('store_not_initialized')
+        expect(thrownToExit(err), `${backend}：存状态问题退出码是 1`).toBe(1)
       } finally { await s2.close() }
     }
   })

@@ -37,7 +37,7 @@ export const ERROR_KINDS = [
   // 是写进程** —— DuckDB 的只读会话同样挡住写者（2026-11-05 审查实测）—— 退出码 1，可重试
   'store_locked',
   // 存储层（C1）：库不存在 / 缺表 / 依赖缺失 / 非 DuckDB 文件 / 文件已损坏 / 他人库
-  // —— 退出码 1
+  // / 声明表名被同名非基表对象占用（迁移停手）—— 退出码 1
   'store_not_initialized',
   // 查询层（E）：只读查询超时（conn.interrupt 生效）—— 退出码 1；
   // `output.ts` 的 `exitCodeFor` 不设分支，落 default（EXIT.BUSINESS）

@@ -368,9 +368,11 @@ export function nonBaseTypeLabel(o: ObjectKind): string {
  *
  * ⚠️ 分两段渲染（Codex recheck27 复审 P3-3）：此前所有非基表对象一律写成「库中有**同名**
  * 对象但不是基表」—— 但「同名」只对**占用声明表名**的那批成立；未声明的用户 view / 物化
- * 视图与任何声明表都不同名，被叫「同名对象」既措辞不实，又与该对象在「库中有而声明无」
- * 里的出现重复。现在：占用声明名的点明冲突（这才是迁移要停手的那批），未声明的一段单独
- * 点名并带类型。
+ * 视图与任何声明表都不同名，被叫「同名对象」措辞不实。现在：占用声明名的点明冲突
+ * （这才是迁移要停手的那批），未声明的一段单独点名并带类型。
+ * ⚠️ 未声明的那批**同时**出现在 `undeclaredTablesWarning` 的「库中有而声明无」里
+ * （那是比对结果，本函数补的是对象类型）—— 括注必须如实说明，不能写成「不参与声明比对」
+ * （Claude recheck27 P3-2：两者放同一份 warnings 里，自相矛盾）。
  */
 export function nonBaseTablesWarning(
   nonBase: ReadonlyArray<ObjectKind>, exact: boolean,
@@ -386,7 +388,7 @@ export function nonBaseTablesWarning(
     parts.push(`库中有与声明表同名、但不是基表的对象：${fmt(conflicts)}。它们占用了声明名，不被计数、不出现在 tables 中`)
   }
   if (others.length > 0) {
-    parts.push(`库中另有未声明的非基表对象：${fmt(others)}（它们不是本 CLI 的表，不参与声明比对）`)
+    parts.push(`库中另有未声明的非基表对象：${fmt(others)}（这些名字同时列在「库中有而声明无」里，此处补上对象类型）`)
   }
   return parts
 }

@@ -527,9 +527,16 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
     await c.query('DROP TABLE `tickets`')
     await c.query('CREATE VIEW `tickets` AS SELECT 1 AS id')
     await c.end()
-    const re = await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))
-    expect(re.ok, `迁移不得静默成功：${out.slice(0, 300)}`).toBe(false)
+    out = ''; err = ''
+    const code = await storeCommand(['init', '--backend', 'mysql', '--db', url])
+    expect(code, `迁移不得静默成功：${out.slice(0, 300)}`).toBe(1)
+    const re = parse(out)
+    expect(re.ok).toBe(false)
     expect(JSON.stringify(re)).toContain('迁移无法建表 tickets')
+    // kind 必须分类到库状态问题（Claude recheck27 P2）：裸 Error 会落 internal 兜底，
+    // 报文被包一层、hint 变成文件型的「备份该文件 / 换 --db 路径」—— 对 MySQL 连接串不成立。
+    expect((re.error as Record<string, unknown>)['code'],
+      'kind 必须是 store_not_initialized，不能落 internal').toBe('store_not_initialized')
   })
 
   it('读沙箱词法纯函数（本文件也跑一遍，不依赖容器）', () => {

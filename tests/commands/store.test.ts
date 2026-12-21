@@ -11,6 +11,10 @@ import { syncCommand } from '../../src/commands/sync.js'
 import { TABLES } from '../../src/store/schema.js'
 import { spawnLockHolder, lockVerdict, terminateHolder, LOCK_BUDGET_MS } from '../helpers/lock-holder.js'
 
+// 本机首个 DuckDB 打开在外部负载下要 19–21s（既有记录）：5s 默认会随机把 init/status
+// 类用例判红。与同目录 db.test.ts / stats.test.ts 的显式预算同一做法。
+vi.setConfig({ testTimeout: 30_000 })
+
 /** terminateHolder的测试侧包装：清理未确认时**保留夹具目录**——不得在可能仍开着的库
  *文件上执行删除；目录留到下一用例开始时由 beforeEach复位（CR第六十七轮 major）。 */
 const terminateConfirmed = async (h: import('node:child_process').ChildProcess | undefined): Promise<void> => {
@@ -186,6 +190,30 @@ describe('store init', () => {
     expect(data().tables as string[], '同名 view（大小写变体）不得进 init 的 tables').not.toContain('tags')
     expect((JSON.parse(out).meta.warnings as string[]).join('\n'),
       '它必须被点名为「不是基表」并点名类型').toContain('类型 VIEW')
+  })
+
+  it('未声明的 view：两段 warnings 都点名它，括注不得说「不参与声明比对」（Claude recheck27 P3-2）', async () => {
+    // 实测：`store status` 的「库中有而声明无」按名字比对、不区分类别，未声明的 view 会
+    // 同时出现在非基表段。第二段的括注必须如实说明这一点 —— 写成「不参与声明比对」与
+    // 同一份 warnings 里的第一段（那正是比对结果）自相矛盾。
+    expect(await storeCommand(['init', '--db', dbPath()])).toBe(0)
+    const mod = (await import('@duckdb/node-api')) as unknown as {
+      DuckDBInstance: { create: (x: string) => Promise<{ connect: () => Promise<{ run: (s: string) => Promise<unknown>; closeSync: () => void }>; closeSync: () => void }> }
+    }
+    const inst = await mod.DuckDBInstance.create(dbPath())
+    const conn = await inst.connect()
+    await conn.run('CREATE VIEW "user_view" AS SELECT 1 AS x')
+    conn.closeSync(); inst.closeSync()
+
+    out = ''
+    expect(await storeCommand(['status', '--db', dbPath()])).toBe(0)
+    const warns = JSON.parse(out).meta.warnings as string[]
+    const undeclared = warns.find((w) => w.startsWith('库中有而声明无')) ?? ''
+    const nonBase = warns.find((w) => w.startsWith('库中另有未声明的非基表对象')) ?? ''
+    expect(undeclared, '第一段（比对结果）必须列它').toContain('user_view')
+    expect(nonBase, '第二段必须点名并带类型').toMatch(/user_view（类型 VIEW）/)
+    expect(nonBase, '不得声称不参与声明比对').not.toContain('不参与声明比对')
+    expect(nonBase, '要如实说明它与第一段是同一批').toContain('同时列在「库中有而声明无」')
   })
 
   it('重复 init 幂等（验收 41 + 18：schema_version 不变）', async () => {

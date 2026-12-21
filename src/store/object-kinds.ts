@@ -132,16 +132,25 @@ const classify = (o: ObjectKind): TablePresence =>
  *
  * 返回要在 DDL 前抛出的错误（四后端共用同一文案）；没有非基表占位 → `undefined`。
  * 大小写变体只在 `quotedExactMatch=false` 时算同一个对象（见 `tablePresenceOf`）。
+ *
+ * ⚠️ 错误必须带 `kind`（Claude recheck27 P2）：裸 Error 会落 `thrownToExit` 的 internal
+ * 兜底——报文被包成「存储操作失败（底层：…）」，hint 变成文件型的「备份该文件 + 换 --db
+ * 路径」，对 `postgres://` / `mysql://` 根本不成立。这与 `store/duckdb.ts` 的他人库
+ * 判据同类（库状态不对，退出码 1）：kind 用 `store_not_initialized`，修法写进 hint。
  */
 export function nonBaseClaimError(
   kinds: ReadonlyArray<ObjectKind>, declared: string, quotedExactMatch: boolean,
 ): Error | undefined {
   const p = tablePresenceOf(kinds, declared, quotedExactMatch)
   if (p.kind !== 'other') return undefined
-  return new Error(
+  const err = new Error(
     `迁移无法建表 ${declared}：库里存在同名但不是基表的对象 ${p.name}（类型 ${p.type ?? '未知'}）`
-    + '—— CREATE TABLE IF NOT EXISTS 会跳过它，声明表不会被建出来。请先人工处理该对象'
-    + '（改名或删除），或换一个 --db 路径重建')
+    + '—— CREATE TABLE IF NOT EXISTS 会跳过它，声明表不会被建出来')
+  ;(err as { kind?: string }).kind = 'store_not_initialized'
+  ;(err as { hint?: string }).hint =
+    '这属于库状态问题，迁移已停手。请先人工处理该对象（改名或删除），或换一个 --db 重建'
+    + '（文件库换新文件、服务端库换新库或连接串；切换前先备份原库）'
+  return err
 }
 
 /**
