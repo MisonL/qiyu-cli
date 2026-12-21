@@ -7,6 +7,7 @@
 // 一个 rw Store —— 这正是被验证的契约，所以每个用例在 afterEach 必须 close。
 import { describe, it, expect, afterEach, vi } from 'vitest'
 import { createPostgresStore } from '../../src/store/postgres.js'
+import { thrownToExit } from '../../src/commands/store.js'
 import type { Store, StoreConfig, WriteTx } from '../../src/store/types.js'
 
 // 每条用例建独立数据库 + `store init`（25 表迁移）+ 若干净库若干次 ACL 探测；外部负载下
@@ -473,7 +474,13 @@ describePg('PostgreSQL 对象清单补物化视图（Codex recheck27 独立评�
     await admin.query('CREATE MATERIALIZED VIEW "tickets" AS SELECT 1 AS id')
     await admin.end()
     const s2 = await open(cfg)
-    await expect(s2.init()).rejects.toThrow(/迁移无法建表 tickets/)
+    const err = await s2.init().then(() => undefined, (e: unknown) => e)
+    expect(String((err as Error).message)).toMatch(/迁移无法建表 tickets/)
+    // kind 必须是库状态类（与「他人库」同档、退出码 1）：裸 Error 会落 thrownToExit 的
+    // internal 兜底，报文被包成「存储操作失败（底层：…）」（recheck27 复评 P3；
+    // skill 的 errors.md 现在承诺了这条成因，文档与实况必须一致）。
+    expect((err as { kind?: string }).kind).toBe('store_not_initialized')
+    expect(thrownToExit(err)).toBe(1)
     // tickets 还是物化视图（没有被换成空表冒充）；版本没有推进到 6
     const chk = await pgClient(cfg.path)
     const t = (await chk.query(
