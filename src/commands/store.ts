@@ -305,7 +305,7 @@ export async function storeCommand(argv: string[]): Promise<number> {
       const svOut = schemaVersionNumber(sv.rows[0]?.v)
       const warnings = [
         ...(storeTablesWarnings(all, config.path, profileFlag, backendFlag, exact) ?? []),
-        ...(nonBaseTablesWarning(nonBase) ?? []),
+        ...(nonBaseTablesWarning(nonBase, exact) ?? []),
         ...(svOut.warning !== undefined ? [svOut.warning] : []),
       ]
       return ok({ path: redactConnString(config.path), backend: config.backend, config_path: configPath,
@@ -393,7 +393,7 @@ export async function storeCommand(argv: string[]): Promise<number> {
     const warnings = storeTablesWarnings(names, config.path, profileFlag, backendFlag, exact)
     const allWarnings = [
       ...(warnings ?? []),
-      ...(nonBaseTablesWarning(nonBase) ?? []),
+      ...(nonBaseTablesWarning(nonBase, exact) ?? []),
       ...(svOut.warning !== undefined ? [svOut.warning] : []),
     ]
     return ok({ path: redactConnString(config.path), backend: config.backend, config_path: configPath,

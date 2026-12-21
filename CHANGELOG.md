@@ -33,6 +33,15 @@
 
 ### 修复
 
+- **迁移建表对「同名非基表对象占位」的静默跳过，四后端补齐同一判据；非基表警告拆成两段**（2026-12-21
+  recheck27 Claude 替代评审 P3）：PG 的 `migrationExec.ddl` 此前已会挡住「声明表名被 view / 外部表占住 →
+  `CREATE TABLE IF NOT EXISTS` 静默跳过」，但同一场景下 MySQL / SQLite / DuckDB 会落到「init 报 ok 但
+  声明表缺失」或一条原始「已存在」错误（2026-12-21 四后端实测同款静默跳过）。现在判据与文案收口到
+  `store/object-kinds.ts` 的 `nonBaseClaimError`，四个后端的 ddl 共用同一份、含对象名与原样类型。
+  `meta.warnings` 的非基表诊断拆成「与声明表同名、但不是基表」（占用声明名，迁移会停手）与「未声明的
+  非基表对象」两段 —— 此前统一叫「同名对象」，对未声明的用户 view / 物化视图措辞不实。README 与
+  `core/pg-session.ts` 里「内建函数一律带 `pg_catalog.` 前缀」的说法同步订正为「要么显式带前缀、要么
+  由 pg_catalog 的隐式查找解析」。
 - **MySQL 重名列退路的读取没有上限；MySQL 的缺表对策错给了 search_path**（2026-12-20 recheck27
   CodeRabbit delta 复审）：`SELECT * FROM a JOIN b ON …` 这类重名列查询被派生表包装打成
   `ER_DUP_FIELDNAME` 后会退回不包装执行，此前走 promise 的**整块缓冲** —— 结果集只受 SQL 自身

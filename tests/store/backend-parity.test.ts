@@ -117,6 +117,44 @@ describe.skipIf(!SQLITE_OK)('跨引擎一致性（DuckDB vs SQLite）', () => {
     expect(duck.finalCount).toBe(1)
   })
 
+  it('同名 view 占住声明表名 → init 必须拒绝并点名，不得静默跳过（DuckDB / SQLite；recheck27 复审 P3-2）', async () => {
+    // 2026-12-21 实测：DuckDB 与 SQLite 的 `CREATE TABLE IF NOT EXISTS` 在存在同名 view 时
+    // 直接返回成功、表一张没建 —— 迁移若不管，init 会报 ok 而声明表永久缺失。判据与文案
+    // 收口到 `object-kinds.ts` 的 `nonBaseClaimError`（四后端同一份）。
+    // 场景必须落在**迁移中段**：全新库只放一条同 view 会先被「他人库指纹」拦下
+    // （目标库不是本 CLI 创建的），到不了迁移。这里先完整 init，再把版本退回 v5、
+    // 用同名 view 换掉 `tickets`（v6 要建它）—— 与 PG 的物化视图用例同一剧本。
+    for (const [backend, file] of [['duckdb', 'q.duckdb'], ['sqlite', 'q.db']] as const) {
+      const path = join(tmp(), file)
+      const s = await open(backend, path)
+      try { await s.init() } finally { await s.close() }
+      // Store 的 query() 是只读面（写语句会被 usage 拒绝）—— 这里直接用驱动改库。
+      if (backend === 'duckdb') {
+        const { DuckDBInstance } = await import('@duckdb/node-api') as {
+          DuckDBInstance: { create(p: string): Promise<{ connect(): Promise<{ run(s: string): Promise<unknown> }> }> }
+        }
+        const inst = await DuckDBInstance.create(path)
+        const c = await inst.connect()
+        await c.run('DELETE FROM schema_version WHERE version > 5')
+        await c.run('DROP TABLE tickets')
+        await c.run('CREATE VIEW tickets AS SELECT 1 AS id')
+      } else {
+        const Database = (await import('better-sqlite3')).default as new (p: string) => {
+          exec(s: string): unknown; close(): void
+        }
+        const db = new Database(path)
+        db.exec('DELETE FROM schema_version WHERE version > 5')
+        db.exec('DROP TABLE tickets')
+        db.exec('CREATE VIEW tickets AS SELECT 1 AS id')
+        db.close()
+      }
+      const s2 = await open(backend, path)
+      try {
+        await expect(s2.init(), backend).rejects.toThrow(/迁移无法建表 tickets/)
+      } finally { await s2.close() }
+    }
+  })
+
   it('记录在案的差异：SQLite 的 busy_timeout 只约束写者，readOnlyRetryMs 不生效', async () => {
     // 这不是「不想测」：readOnlyRetryMs 约束的是「读者打开库时撞上写者」这一面，
     // SQLite 的阻塞方向相反（读者会挡住写者的提交，由 busy_timeout 约束）——

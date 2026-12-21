@@ -517,6 +517,21 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
     expect(re.ok, '同名变体 view 不得把一个合法库拒成他人库').toBe(true)
   })
 
+  it('同名 view 占住声明表名 → init 必须拒绝并点名，不得被 CREATE TABLE IF NOT EXISTS 静默跳过（recheck27 复审 P3-2）', async () => {
+    // 2026-12-21 真 MySQL 8.4 实测：view 占名后 `CREATE TABLE IF NOT EXISTS` 返回成功、表没建。
+    // 先把库完整 init，再把版本退回 v5 并用同名 view 换掉 `tickets`（v6 要建它）。
+    const url = await fresh()
+    expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })
+    const c = await admin(url)
+    await c.query('DELETE FROM `schema_version` WHERE `version` > 5')
+    await c.query('DROP TABLE `tickets`')
+    await c.query('CREATE VIEW `tickets` AS SELECT 1 AS id')
+    await c.end()
+    const re = await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))
+    expect(re.ok, `迁移不得静默成功：${out.slice(0, 300)}`).toBe(false)
+    expect(JSON.stringify(re)).toContain('迁移无法建表 tickets')
+  })
+
   it('读沙箱词法纯函数（本文件也跑一遍，不依赖容器）', () => {
     expect(() => analyzeStatement('SELECT 1')).not.toThrow()
     expect(() => analyzeStatement('SELECT 1; SELECT 2')).toThrow()

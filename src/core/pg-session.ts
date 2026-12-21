@@ -39,8 +39,10 @@ export type PgQuery = (sql: string) => Promise<{ rows: unknown[][] }>
  *    `DROP TABLE "sync_gaps"` 静默删掉了用户 `public` 里的同名表）；
  * ② 目录口径与解析口径必须**同一个** —— 否则 `store status` 说「表不存在」而
  *    `query --sql` 读得出数据，两条路径对同一个库给出不同答案（recheck26 P2）。
- * 本 CLI 自己生成的 SQL 不受收窄影响（内建函数一律带 `pg_catalog.` 前缀，
- * `query/dialect.ts`），受影响的只有用户自己写的 `query --sql`。
+ * 本 CLI 自己生成的 SQL 不受收窄影响（内建函数要么显式带 `pg_catalog.` 前缀，要么靠
+ * `pg_catalog` 的**隐式搜索**——它始终先于 `search_path` 解析），
+ * 受影响的只有用户自己写的 `query --sql`（Codex recheck27 复审 P3-1：原句「一律带前缀」
+ * 与实现不符，全仓只有 stats/dialect 两处带前缀）。
  */
 export async function pinPostgresSearchPath(query: PgQuery): Promise<void> {
   const res = await query('SELECT current_schema()')

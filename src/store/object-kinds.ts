@@ -124,6 +124,27 @@ const classify = (o: ObjectKind): TablePresence =>
   ({ kind: isBaseTable(o) ? 'table' : 'other', name: o.name, type: o.type })
 
 /**
+ * 迁移建表前的占位检查：声明表名被**非基表**对象占住时，`CREATE TABLE IF NOT EXISTS`
+ * 会**静默跳过**，声明表永远建不出来（2026-12-21 实测四后端同款：PG 只发 NOTICE 就跳过；
+ * MySQL / SQLite / DuckDB 的 `CREATE TABLE IF NOT EXISTS` 在存在同名 view 时直接返回成功、
+ * 表一张没建）。此前只有 PostgreSQL 的 `migrationExec.ddl` 有这道判据，另三个后端落到
+ * 「init 报 ok 但声明表缺失」或一条原始「已存在」错误（recheck27 复审 P3-2）。
+ *
+ * 返回要在 DDL 前抛出的错误（四后端共用同一文案）；没有非基表占位 → `undefined`。
+ * 大小写变体只在 `quotedExactMatch=false` 时算同一个对象（见 `tablePresenceOf`）。
+ */
+export function nonBaseClaimError(
+  kinds: ReadonlyArray<ObjectKind>, declared: string, quotedExactMatch: boolean,
+): Error | undefined {
+  const p = tablePresenceOf(kinds, declared, quotedExactMatch)
+  if (p.kind !== 'other') return undefined
+  return new Error(
+    `迁移无法建表 ${declared}：库里存在同名但不是基表的对象 ${p.name}（类型 ${p.type ?? '未知'}）`
+    + '—— CREATE TABLE IF NOT EXISTS 会跳过它，声明表不会被建出来。请先人工处理该对象'
+    + '（改名或删除），或换一个 --db 路径重建')
+}
+
+/**
  * 在对象清单里找声明名对应的对象并判定形态 —— 迁移自恢复的**唯一判据**
  * （四个后端共用；Codex recheck24 P2：DuckDB/MySQL/PG 此前各自数
  * `information_schema.tables` 的行数、SQLite 只认 `type = 'table'`，三方口径不一致，

@@ -364,7 +364,7 @@ async function dbTables(argv: string[]): Promise<number> {
     // 静默。这里与 store 现在共用同一个渲染器，`declaredMissing` 也不再单独算。
     const warnings = [
       ...(storeTablesWarnings(actualNames, opened.dbPath, opened.profileFlag, opened.backendFlag, exact) ?? []),
-      ...(nonBaseTablesWarning(nonBase) ?? []),
+      ...(nonBaseTablesWarning(nonBase, exact) ?? []),
     ]
 
     // 实际列集一次查全库（25 次往返 → 1 次）：时间列被删的表不能让 timeRangeOf 的

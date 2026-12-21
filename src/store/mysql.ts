@@ -21,7 +21,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { MIGRATIONS, tableByName, declaredNameUnder, type MigrationExec, type TableDef } from './schema.js'
-import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, type ObjectKind, type TablePresence } from './object-kinds.js'
+import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, nonBaseClaimError, type ObjectKind, type TablePresence } from './object-kinds.js'
 import { MYSQL_OBJECT_KINDS_SQL, MYSQL_SV_COLUMNS_SQL, exactFromLowerCaseTableNames, MYSQL_LOWER_CASE_TABLE_NAMES_SQL } from './catalog.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
 import { planUpsert, assertUpsertRows, type UpsertPlan } from './upsert.js'
@@ -581,7 +581,14 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
   const migrationExec = (): MigrationExec => Object.assign(
     async (sql: string) => { await doExec(sql) },
     {
-      ddl: async (t: TableDef) => { await doExec(mysqlDdlFor(t)) },
+      ddl: async (t: TableDef) => {
+        // 声明表名被非基表对象占住时 CREATE TABLE IF NOT EXISTS 直接返回成功、表没建出来
+        // （2026-12-21 真 MySQL 8.4 实测：view 占名后建表静默跳过）。判据/文案四后端共用
+        // （`nonBaseClaimError`；recheck27 复审 P3-2）。
+        const claimErr = nonBaseClaimError(await readKinds(), t.name, await quotedExactTableNames())
+        if (claimErr !== undefined) throw claimErr
+        await doExec(mysqlDdlFor(t))
+      },
       addColumnIfMissing: async (table: string, column: string, type: 'VARCHAR' | 'INTEGER') => {
         // MySQL 没有 ADD COLUMN IF NOT EXISTS（1170/1064 实测）——先查 information_schema 再补。
         const t = assertTable(table)

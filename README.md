@@ -220,7 +220,8 @@ shell 历史与 `ps` 输出里）。它把配置写到 `~/.config/qiyu/config.js
   开关）：装在别的 schema 里的扩展函数（如 `public` 里的 pgcrypto `digest`）在未限定调用
   下**不可见**，PG 会报 `function digest(...) does not exist` —— 那是**搜索路径问题，不是
   函数不存在**。要调用它请显式写 schema 名（`public.digest(...)`）；本 CLI 自己生成的 SQL
-  不受影响（内建函数一律带 `pg_catalog.` 前缀）。
+  不受影响（内建函数要么显式带 `pg_catalog.` 前缀，要么靠 `pg_catalog` 的隐式搜索 ——
+  它始终先于 `search_path` 解析）。
 
 - **MySQL 后端**：`--db` / `profiles.<name>.store.path` 直接写连接串
   （`mysql://user:pass@host:3306/db`），不是文件路径；要求 **MySQL ≥ 8.0.19**（读路径依赖

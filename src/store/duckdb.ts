@@ -13,7 +13,7 @@
 //（knowledge.categories 的驱动序 SELECT DISTINCT robot_id），不在上述 9 处内。
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { MIGRATIONS, TABLES, ddlFor, tableByName, declaredNameUnder, type TableDef } from './schema.js'
-import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, type ObjectKind, type TablePresence } from './object-kinds.js'
+import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, nonBaseClaimError, type ObjectKind, type TablePresence } from './object-kinds.js'
 import { DUCKDB_OBJECT_KINDS_SQL } from './catalog.js'
 import { planUpsert, upsertSql, upsertParams } from './upsert.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
@@ -1477,7 +1477,16 @@ export async function createDuckDbStore(cfg: StoreConfig, mode: StoreMode, deps:
           const exec = Object.assign(
             (sql: string) => store.execSql(sql).then(() => undefined),
             {
-              ddl: (t: TableDef) => store.execSql(ddlFor(t)).then(() => undefined),
+              ddl: async (t: TableDef) => {
+                // view 占住声明表名时 CREATE TABLE IF NOT EXISTS 静默跳过（2026-12-21 实测）。
+                // 判据/文案四后端共用（`nonBaseClaimError`；recheck27 复审 P3-2）。
+                const r = await store.execSql(DUCKDB_OBJECT_KINDS_SQL)
+                const kinds = objectKinds((r as { getRowObjectsJson: () => Record<string, unknown>[] })
+                  .getRowObjectsJson())
+                const claimErr = nonBaseClaimError(kinds, t.name, false)
+                if (claimErr !== undefined) throw claimErr
+                await store.execSql(ddlFor(t))
+              },
               addColumnIfMissing: (table: string, column: string, type: 'VARCHAR' | 'INTEGER') =>
                 store.execSql(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${type}`)
                   .then(() => undefined),

@@ -363,12 +363,32 @@ export function nonBaseTypeLabel(o: ObjectKind): string {
   return o.type === '' ? '类型未知' : `类型 ${o.type}`
 }
 
-/** 「同名对象不是基表」的警告（空数组 → `undefined`，与 `undeclaredTablesWarning` 同约定）。 */
-export function nonBaseTablesWarning(nonBase: ReadonlyArray<ObjectKind>): string[] | undefined {
+/**
+ * 非基表对象的警告（空数组 → `undefined`，与 `undeclaredTablesWarning` 同约定）。
+ *
+ * ⚠️ 分两段渲染（Codex recheck27 复审 P3-3）：此前所有非基表对象一律写成「库中有**同名**
+ * 对象但不是基表」—— 但「同名」只对**占用声明表名**的那批成立；未声明的用户 view / 物化
+ * 视图与任何声明表都不同名，被叫「同名对象」既措辞不实，又与该对象在「库中有而声明无」
+ * 里的出现重复。现在：占用声明名的点明冲突（这才是迁移要停手的那批），未声明的一段单独
+ * 点名并带类型。
+ */
+export function nonBaseTablesWarning(
+  nonBase: ReadonlyArray<ObjectKind>, exact: boolean,
+): string[] | undefined {
   if (nonBase.length === 0) return undefined
-  const list = [...new Set(nonBase.map((o) => `${o.name}（${nonBaseTypeLabel(o)}）`))].join('、')
-  return [`库中有同名对象但不是基表：${list}。这些对象不被计数、`
-    + '不出现在 tables 中']
+  const isDeclared = (n: string): boolean => TABLES.some((t) => sameNameUnder(exact, t.name, n))
+  const fmt = (os: ReadonlyArray<ObjectKind>): string =>
+    [...new Set(os.map((o) => `${o.name}（${nonBaseTypeLabel(o)}）`))].join('、')
+  const conflicts = nonBase.filter((o) => isDeclared(o.name))
+  const others = nonBase.filter((o) => !isDeclared(o.name))
+  const parts: string[] = []
+  if (conflicts.length > 0) {
+    parts.push(`库中有与声明表同名、但不是基表的对象：${fmt(conflicts)}。它们占用了声明名，不被计数、不出现在 tables 中`)
+  }
+  if (others.length > 0) {
+    parts.push(`库中另有未声明的非基表对象：${fmt(others)}（它们不是本 CLI 的表，不参与声明比对）`)
+  }
+  return parts
 }
 
 /**

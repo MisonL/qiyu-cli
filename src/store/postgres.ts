@@ -15,7 +15,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { MIGRATIONS, ddlFor, tableByName, declaredNameUnder, type MigrationExec, type TableDef } from './schema.js'
-import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, type ObjectKind, type TablePresence } from './object-kinds.js'
+import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, nonBaseClaimError, type ObjectKind, type TablePresence } from './object-kinds.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
 import { pinPostgresSearchPath } from '../core/pg-session.js'
 import { PG_OBJECT_KINDS_SQL, PG_SV_COLUMNS_SQL } from './catalog.js'
@@ -151,7 +151,8 @@ const UNLOCK_SQL = `SELECT pg_advisory_unlock(${ADVISORY_LOCK_KEY}, hashtext(cur
 // **两份**且口径不同（Codex recheck26 P2）—— 命令层目录查询用的那一份按 table_type 过滤
 // （外部表不可见），本文件这份不按类型过滤；两条通道对同一个库给出不同诊断。共享后：
 // 判据层（object-kinds.ts 的 isBaseTable）统一分类，只有 'BASE TABLE' 算基表，
-// 其余（view / 外部表）一律进「同名对象但不是基表」的诊断。
+// 其余（view / 外部表）一律进非基表诊断（`nonBaseTablesWarning` 按「占用声明名」与
+// 「未声明」两段渲染，recheck27 复审 P3-3）。
 // （Codex recheck27 独立评审 P3-2：上一版注释把「哪一侧曾按类型过滤」写反了，已订正。）
 const OBJECT_KINDS_SQL = PG_OBJECT_KINDS_SQL
 // ⚠️ 同为共享常量（catalog.ts 的 PG_SV_COLUMNS_SQL，Codex recheck27 F3/F8）：
@@ -500,17 +501,11 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
     async (sql: string) => { await doExec(sql) },
     {
       ddl: async (t: TableDef) => {
-        // ⚠️ 「同名非基表对象占位」时 `CREATE TABLE IF NOT EXISTS` 会**静默跳过**
-        // （PostgreSQL 只发一条 NOTICE relation already exists, skipping —— 物化视图也
-        // 一样；Codex recheck27 F4 实测 init 报 ok 但声明表从没建出来）。迁移在 DDL 前
-        // 先问一次对象形态（与 v10 自恢复的 tablePresence 同一判据），不是基表就停手点名。
-        const p = tablePresenceOf(await readKinds(), t.name, true)
-        if (p.kind === 'other') {
-          throw new Error(
-            `迁移无法建表 ${t.name}：库里存在同名但不是基表的对象 ${p.name}（类型 ${p.type ?? '未知'}）`
-            + '—— CREATE TABLE IF NOT EXISTS 会跳过它，声明表不会被建出来。请先人工处理该对象'
-            + '（改名或删除），或换一个 --db 路径重建')
-        }
+        // 「同名非基表对象占位」时 `CREATE TABLE IF NOT EXISTS` 会**静默跳过**（PG 只发
+        // NOTICE；Codex recheck27 F4 实测 init 报 ok 但声明表从没建出来）。判据与文案
+        // 已收口到 `object-kinds.ts` 的 `nonBaseClaimError`，四后端同一份（复审 P3-2）。
+        const claimErr = nonBaseClaimError(await readKinds(), t.name, true)
+        if (claimErr !== undefined) throw claimErr
         await doExec(ddlFor(t))
       },
       addColumnIfMissing: async (table: string, column: string, type: 'VARCHAR' | 'INTEGER') => {

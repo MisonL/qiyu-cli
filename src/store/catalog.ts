@@ -39,7 +39,7 @@ export const MYSQL_LOWER_CASE_TABLE_NAMES_SQL = 'SELECT @@lower_case_table_names
  * 按类型过滤会把外部表**整个丢掉** —— 判据层（`object-kinds.ts` 的 `isBaseTable`）再也看不到它，
  * 于是「同名对象是外部表」被报成「声明有而库中无」，提示还引导重建库（漏掉真正可诊断的
  * 对象类型）。保留原始类型、由判据分层：只有 'BASE TABLE' 算基表，其余（view / 外部表 /
- * 物化视图）一律进 `nonBaseObjects` 的「同名对象但不是基表」诊断。
+ * 物化视图）一律进 `nonBaseObjects` 的非基表诊断（渲染时分「占用声明名」与「未声明」两段）。
  */
 export const PG_OBJECT_KINDS_SQL =
   "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = current_schema() "
