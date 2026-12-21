@@ -162,7 +162,10 @@ describe.skipIf(!SQLITE_OK)('跨引擎一致性（DuckDB vs SQLite）', () => {
       }
       const s2 = await open(backend, path)
       try {
-        const err = await s2.init().then(() => undefined, (e: unknown) => e)
+        const err = await s2.init().then(
+          () => { throw new Error(`${backend}：init 必须拒绝（同名 view 占名）`) },
+          (e: unknown) => e,
+        )
         expect(String((err as Error).message), backend).toMatch(/迁移无法建表 tickets/)
         // kind 必须分类到库状态问题（Claude recheck27 P2）：裸 Error 会落 thrownToExit 的
         // internal 兜底，报文化成「存储操作失败（底层：…）」+ 文件型 hint。

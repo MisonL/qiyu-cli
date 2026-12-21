@@ -474,7 +474,10 @@ describePg('PostgreSQL 对象清单补物化视图（Codex recheck27 独立评�
     await admin.query('CREATE MATERIALIZED VIEW "tickets" AS SELECT 1 AS id')
     await admin.end()
     const s2 = await open(cfg)
-    const err = await s2.init().then(() => undefined, (e: unknown) => e)
+    const err = await s2.init().then(
+      () => { throw new Error('init 必须拒绝：同名物化视图占名') },
+      (e: unknown) => e,
+    )
     expect(String((err as Error).message)).toMatch(/迁移无法建表 tickets/)
     // kind 必须是库状态类（与「他人库」同档、退出码 1）：裸 Error 会落 thrownToExit 的
     // internal 兜底，报文被包成「存储操作失败（底层：…）」（recheck27 复评 P3；
