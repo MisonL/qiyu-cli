@@ -33,6 +33,26 @@
 
 ### 修复
 
+- **v10 自恢复的停手分类、占名与他人库修法的按库形态收敛、PG 占名判据补全**
+  （2026-12-22 recheck28 替代评审复评 P2×2 + P3×3；该轮另一条 P3 只是测试进程内裸调 CLI 出口
+  造成的输出噪音，不改用户可见行为，故不入发布记录）：
+  ① `store init` 的 v10 自恢复在停手时此前抛裸 `Error`，落 `thrownToExit` 的 internal 兜底 ——
+  与 skill 文档 `errors.md` 承诺的 `store_not_initialized` 成因清单相反；现统一经
+  `store/object-kinds.ts` 的 `storeStateStopError` 构造（kind + 退出码 1）。非基表类型的渲染也
+  收口到 `nonBaseTypeLabelOf` 一处（此前迁移层写 `p.type ?? '未知'` 是死分支，元数据类型为空串时
+  渲染成「（类型 ）」，与命令层的「类型未知」两套写法）。
+  ② 面向 Agent 的修法文本此前在四个命令出口各写一份，且一律只对文件后端成立（「先备份旧库文件，
+  再把 --db 换成新的数据库文件路径」/「请换 --db **路径**」）—— `--db` 是连接串时既没有文件可
+  备份、也没有路径可换。现收敛到 `output.ts` 的 `switchDbRebuildHint` / `rebuildDbHint` 与
+  `store/foreign.ts` 的 `notCliCreatedHint`：措辞按库形态分岔（文件后端说新文件路径、服务端说
+  新建空库与新连接串、拿不到形态时两种都点名），只有 postgres 提 `search_path` 退路，重建命令一律
+  经渲染器带出本次显式来源的 `--profile/--backend`（库上下文由 `resolveStoreConfig` 单点写入
+  `StoreConfig.profileFlag/backendFlag`，四个后端的迁移层都取得到）。
+  ③ PostgreSQL 的占名判据补上 `information_schema.tables` **看不见**的四类关系：序列、索引、
+  分区索引、复合类型（PG 16 真机实测：这四类占名时 `CREATE TABLE IF NOT EXISTS` 只发一条
+  `NOTICE … already exists, skipping` 就返回成功，声明表一张没建，而 `store init` 报 ok）。
+  该清单只喂迁移的占名判据，**不**并进 `tables()` / 他人库指纹 —— 真库里普遍存在别人建的索引与
+  序列，并进去会把正常库判成他人库。
 - **迁移占名的错误分类与两段非基表警告的括注订正**（2026-12-21 recheck27 替代评审 delta 复审 P2/P3）：
   迁移在「声明表名被同名 view 占住」时抛的错误此前没带 `kind`，会落 `thrownToExit` 的 internal 兜底 ——
   报文被包成「存储操作失败（底层：…）」、hint 变成文件型的「备份该文件 + 换 --db 路径」，对
