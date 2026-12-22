@@ -584,4 +584,34 @@ describePg('PG 占名对象不止 information_schema 那几类（Claude recheck2
       expect(names, 'tables() 不得把迁移专用的占名对象算成表').not.toContain('tickets')
     })
   }
+
+  it('判据边界 = 被钉住的 current_schema：另一个 schema 的同名序列不算占名', async () => {
+    // CR delta 复评质疑「`PG_RELATION_CLAIMS_SQL` 是否限定到目标 schema」—— 质疑本身不成立
+    // （SQL 写的是 `nspname = current_schema()`，而 `pinPostgresSearchPath` 把会话
+    // `search_path` 钉成 `current_schema()`，两者同一个范围），但边界要落成用例才不会被
+    // 下一次「顺手改成不限 schema」悄悄放大：不限的话，别处（如审计 schema）放的同名序列
+    // 会让一次合法升级被判停手 —— 过严判据。
+    const { cfg } = await setup()
+    const s = await open(cfg)
+    await s.init()
+    await s.close()
+    const admin = await pgClient(cfg.path)
+    await admin.query('DELETE FROM "schema_version" WHERE "version" > 5')
+    await admin.query('DROP TABLE "tickets"')
+    await admin.query('CREATE SCHEMA other_r28')
+    await admin.query('CREATE SEQUENCE other_r28."tickets"')
+    await admin.end()
+    const s2 = await open(cfg)
+    await s2.init()   // 必须成功：占名判据看不见别的 schema，也不该看见
+    const chk = await pgClient(cfg.path)
+    const v = (await chk.query('SELECT MAX(version) AS v FROM "schema_version"')).rows
+    expect(Number((v[0] as unknown as Record<string, unknown>)['v']), '升级必须推进过 v5')
+      .toBeGreaterThan(5)
+    const own = (await chk.query(
+      'SELECT c.relkind::text AS k FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace '
+      + "WHERE n.nspname = current_schema() AND c.relname = 'tickets'",
+    )).rows
+    expect(own[0], 'tickets 必须建在会话 schema 里（声明表真的建出来了）').toEqual({ k: 'r' })
+    await chk.end()
+  })
 })
