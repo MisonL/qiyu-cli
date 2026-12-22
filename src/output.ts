@@ -324,7 +324,7 @@ export function storeLocationFromFlags(
 }
 
 /** 已解析出的库路径/档名 → 定位（命令层 `opened` 的用法）。 */
-export function storeLocationOf(db: string, profile?: string, backend?: string): StoreLocation {
+export function storeLocationOf(db: string, profile?: string, backend?: string): StoreLocation & { db: string } {
   const red = redactConnString(db)
   return {
     // C2-pg：postgres 的「db」是连接串，密码不得出现在任何回显里（含 hint）。

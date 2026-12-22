@@ -88,7 +88,7 @@ function usage(msg: string): Error {
 const SQLITE_BUSY_CODES = new Set(['SQLITE_BUSY', 'SQLITE_LOCKED'])
 
 /** 驱动错误 → 契约错误：BUSY/LOCKED 是 store_locked，其余原样（由调用方归类）。 */
-function translate(e: unknown, path: string, profileFlag?: string): never {
+function translate(e: unknown, path: string, profileFlag: string | undefined): never {
   const code = typeof (e as { code?: unknown })?.code === 'string'
     ? (e as { code: string }).code : undefined
   if (code !== undefined && SQLITE_BUSY_CODES.has(code)) {

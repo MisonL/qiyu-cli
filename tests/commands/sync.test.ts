@@ -547,7 +547,7 @@ describe('sync run —— store 与凭证前置检查', () => {
     // 把 (profileFlag, backendFlag) 的传参顺序与「不漏档名」钉住。
     out = ''
     const e = Object.assign(new Error('打不开'), { kind: 'store_not_initialized' })
-    expect(storeInitFail(e, '/tmp/q.db', 'postgres', 'alpha')).toBe(1)
+    expect(storeInitFail(e, '/tmp/q.db', 'alpha', 'postgres')).toBe(1)
     expect(JSON.parse(out).error.hint).toBe(
       '数据库尚未初始化。请先运行：qiyu store init --db /tmp/q.db --profile alpha --backend postgres')
   })

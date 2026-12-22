@@ -973,6 +973,15 @@ describe('评审第三轮：本地存储链重渲的完整性与诊断口径', (
     expect(String(posix.hint)).toContain('无读取权限')
   })
 
+  it('storeChainErrorText 的 `qiyu store init` 提及同样带「本次 --db/档位」限定（recheck28 delta3 P3-2）', () => {
+    // 路径被脱敏的固定文案里没法渲染真实命令，但必须点明两个命令都带本次的 --db/档位 ——
+    // 只给 store status 加限定、store init 裸着，Agent 逐字执行会落到默认库/默认档。
+    expect(String(storeChainErrorText('store_not_initialized').hint))
+      .toContain('`qiyu store init`（同样带上本次 --db/档位')
+    expect(String(storeChainErrorText('other').hint))
+      .toContain('`qiyu store init`（同样带本次 --db/档位）')
+  })
+
   it('customFiled[].value 为空数组：嵌套判据同样按值相等，不计入 masked_columns', async () => {
     stubJson(getPayload({ customFiled: [{ id: 1, name: '字段名', value: [] as unknown as string }] }))
     expect(await sessionCommand(['get', '13800138000'])).toBe(0)

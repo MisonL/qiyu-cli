@@ -282,7 +282,7 @@ export function storeChainErrorText(kind: string, platform: string = process.pla
       return {
         message: '存储后端不可用（可能尚未初始化；路径与底层正文不回显）',
         hint: '确认库文件位置与状态：运行 `qiyu store status`（同一 --db/档位）；'
-          + '需要新建库时用 `qiyu store init`（保留已有文件），再 `qiyu sync run` 同步',
+          + '需要新建库时用 `qiyu store init`（同样带上本次 --db/档位；保留已有文件），再 `qiyu sync run` 同步',
       }
     case 'store_locked':
       return {
@@ -309,7 +309,7 @@ export function storeChainErrorText(kind: string, platform: string = process.pla
       return {
         message: '存储后端不可访问（连接信息与底层正文不回显）',
         hint: '运行 `qiyu store status` 查看后端与库位置；postgres/mysql 另查网络连通与数据库服务状态；'
-          + '本地库文件损坏时可用 `qiyu store init` 指向新文件重建并重新同步',
+          + '本地库文件损坏时可用 `qiyu store init`（同样带本次 --db/档位）指向新文件重建并重新同步',
       }
   }
 }

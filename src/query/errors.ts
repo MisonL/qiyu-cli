@@ -588,7 +588,9 @@ export function emitQueryFailure(f: QueryFailure, noMask = false): number {
  * 判据收紧到「缺失名确实属于该表的声明」才认作漂移 —— 否则可能把真实的代码 bug
  *（生成的 SQL 里写错了列名）掩盖成环境问题。不属于时返回 null，交回原生分派。
  */
-export function driftFailureFor(table: TableDef, e: unknown, loc?: StoreLocation): QueryFailure | null {
+export function driftFailureFor(
+  table: TableDef, e: unknown, loc: StoreLocation & { db: string },
+): QueryFailure | null {
   // ⚠️ 判据要吃**原生原文**：sandbox 把 prepare 期的原生错误包成 `SQL 无法执行：…` 并把原文
   // 挂在 `cause` 上（裁决 R9），而 2026-11-01 起表/列判据要求「DuckDB 自己那句话在报文
   // 开头」—— 拿包装后的中文串去判会**永远不命中**（本用例实测：删列后 hint 退化成
@@ -601,8 +603,7 @@ export function driftFailureFor(table: TableDef, e: unknown, loc?: StoreLocation
       message: `表 ${table.name} 在库中不存在——与 TABLES 声明漂移（表被删或建库不完整）`,
       hint: '这不是你的查询写错了：本命令的 SQL 由 CLI 生成。用 `' + dbDescribeCommand(table.name, loc) + '` 核对，'
         + '并考虑重新同步或重建库（`'
-        + (loc?.db !== undefined
-          ? storeInitCommand(loc.dbArg ?? loc.db, loc.profile, loc.backend) : 'qiyu store init')
+        + storeInitCommand(loc.dbArg ?? loc.db, loc.profile, loc.backend)
         + '` 只补未执行的迁移，不重建已删的表）',
     }
   }
