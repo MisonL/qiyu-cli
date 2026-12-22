@@ -5,7 +5,7 @@
 // 「这个对象是不是基表」（他人库指纹不认同名 view），而 `store/` 不得 import
 // `commands/`。SQL 字符串在 `store/catalog.ts`（`readObjectsSql` / 两个后端常量）
 // （那里按命令层用法导出），本模块只放**判据**——两边共用这一份。
-import { switchDbRebuildHint, type RecoveryFlags } from '../output.js'
+import { NON_BASE_OCCUPIED_ACTION, switchDbRebuildHint, type RecoveryFlags } from '../output.js'
 import type { StoreConfig } from './types.js'
 
 /**
@@ -177,7 +177,7 @@ export function nonBaseClaimError(
   return storeStateStopError(
     `迁移无法建表 ${declared}：库里存在同名但不是基表的对象 ${p.name}（${nonBaseTypeLabelOf(p.type)}）`
     + '—— CREATE TABLE IF NOT EXISTS 会跳过它，声明表不会被建出来',
-    '人工处理该对象（改名或删除）', recovery)
+    NON_BASE_OCCUPIED_ACTION, recovery)
 }
 
 /**

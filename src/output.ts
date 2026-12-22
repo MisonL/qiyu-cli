@@ -418,6 +418,14 @@ export function rebuildDbHint(
   return '换一个 --db 重建' + rebuildSteps(path, flags) + (note === undefined ? '' : '；' + note)
 }
 
+/**
+ * postgres 独有的一条退路（`store/foreign.ts` 与他人库 hint、`query/errors.ts` 的缺表成因
+ * 共用同一个字面 —— Claude recheck28 delta P3-3：此前三支各写一份、限定语只在其中一份里，
+ * 同一事实在不同命令上说法不一）。**只有连接串是 postgres 时才可用**（mysql 没有 schema 层，
+ * 本 CLI 也没有独立的 `--schema` 开关）。
+ */
+export const PG_SEARCH_PATH_ALT = '（或把连接串的 search_path 指到另一个 schema —— 本 CLI 没有独立的 --schema 开关）'
+
 /** 「同名非基表对象占位」的首选人工动作（迁移层与命令层同一说法）。 */
 export const NON_BASE_OCCUPIED_ACTION = '人工处理该对象（改名或删除）'
 
@@ -428,9 +436,7 @@ function rebuildSteps(path: string | undefined, flags: RecoveryFlags): string {
   // 换库与原地重建一样丢本地历史（Codex recheck27 复审 P3-3 的同一条理由）—— 各分支都说。
   const lost = '（新库里不会带过去未声明表与超出 API 回补窗口的本地历史 —— 切换前先备份原库）'
   if (path !== undefined && isSqlUri(path)) {
-    const alt = isPostgresUri(path)
-      ? '（或把连接串的 search_path 指到另一个 schema —— 本 CLI 没有独立的 --schema 开关）'
-      : ''
+    const alt = isPostgresUri(path) ? PG_SEARCH_PATH_ALT : ''
     return `：在服务端新建一个空库${alt}，再把 --db 换成新库的连接串跑 `
       + cmd(REBUILD_CONN_PLACEHOLDER)
       + `（把 ${REBUILD_CONN_PLACEHOLDER} 整段替换成新连接串，不要指回原库）` + lost

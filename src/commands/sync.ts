@@ -310,7 +310,8 @@ async function openRo(
     const versionColumns = svKind !== undefined
       ? await querySchemaVersionColumns(store, config.backend, svKind.name)
       : undefined
-    const missing = schemaVersionMissing(config.path, names, versionColumns, backendFlag, exact)
+    const missing = schemaVersionMissing(config.path, names, versionColumns, backendFlag, exact,
+      profileFlag)
     if (missing !== null) {
       await store.close()
       // 成因分形在共享实现里（有表无 schema_version = 他人库 → 换路径；
@@ -358,7 +359,7 @@ async function syncStatus(argv: string[]): Promise<number> {
     // （含凭证且权限过宽 —— 退出码 1、只能由人 chmod）。包成 usageFail 会把它降级成
     // 「改参数重来」退出码 2 并丢掉 hint，与 auth/api 那条路径的说法相反。
   } catch (e) { return failFromTagged(e) }
-  const guarded = statGuard(resolved.path, resolved.backendFlag)
+  const guarded = statGuard(resolved.path, resolved.backendFlag, resolved.profileFlag)
   if (guarded !== null) return guarded
   const opened = await openRo(resolved.config, resolved.profileFlag, resolved.backendFlag)
   if (opened.code !== undefined || !opened.store) return opened.code ?? 1
@@ -677,7 +678,7 @@ async function syncVerify(argv: string[]): Promise<number> {
     else credError = credOutcome.error
   }
 
-  const guarded = statGuard(resolved.path, resolved.backendFlag)
+  const guarded = statGuard(resolved.path, resolved.backendFlag, resolved.profileFlag)
   if (guarded !== null) return guarded
   const opened = await openRo(resolved.config, resolved.profileFlag, resolved.backendFlag)
   if (opened.code !== undefined || !opened.store) return opened.code ?? 1
@@ -851,7 +852,7 @@ function storeArgsFor(parsed: ParsedFlags, resolved: { path: string; backend: st
 async function probeSynced(
   config: Parameters<typeof openStore>[0], path: string, profileFlag?: string, backendFlag?: string,
 ): Promise<number | null> {
-  const guarded = statGuard(path, backendFlag)
+  const guarded = statGuard(path, backendFlag, profileFlag)
   if (guarded !== null) return guarded
   const opened = await openRo(config, profileFlag, backendFlag)
   if (opened.code !== undefined || !opened.store) return opened.code ?? 1

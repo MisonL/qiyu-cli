@@ -10,6 +10,7 @@
 // 两个后端各自把目录数据映射成 `StoreIdentity`，判定与文案只在这里发生。
 import { isBaseTable, sameObjectName, findSchemaVersionKind, type ObjectKind } from './object-kinds.js'
 import { isSqlUri, isPostgresUri } from '../core/db-uri.js'
+import { PG_SEARCH_PATH_ALT } from '../output.js'
 
 /** 后端无关的库身份快照（两个后端各自从自己的目录表取）。 */
 export interface StoreIdentity {
@@ -40,7 +41,7 @@ export interface StoreIdentity {
 export function notCliCreatedHint(path: string | undefined): string {
   const lead = '目标数据库不是本 CLI 创建的，请换一个 --db'
   if (path !== undefined && isSqlUri(path)) {
-    const alt = isPostgresUri(path) ? '（或把连接串的 search_path 指向另一个 schema）' : ''
+    const alt = isPostgresUri(path) ? PG_SEARCH_PATH_ALT : ''
     return `${lead}：在服务端新建一个空库${alt}，再把 --db 换成新库的连接串`
   }
   if (path === undefined) {

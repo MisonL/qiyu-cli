@@ -1378,6 +1378,29 @@ describe('sync verify', () => {
     expect(out).not.toMatch(/aux_tbl/)
   })
 
+  it('sync run 侧同样保留「迁移已停手」的 kind 与 hint（recheck28 delta P3-5）', async () => {
+    // `errors.md` 承诺「`store init` 与 `sync run` 两侧、普通建表与 v10 自恢复的停手都是这个
+    // kind 与同一套 hint」——此前只测了 `store init` 侧：把 `storeInitFail` 换成恒用通用
+    // 「请先运行 store init」文案，所有既有用例照样绿（等价变异）。这条端到端用例补上另一侧：
+    // 迁移停在占名 → 信封必须是 store_not_initialized，hint 必须原样带着按库形态渲染的重建命令。
+    const s = await fresh()
+    await s.query('DELETE FROM "schema_version" WHERE "version" > 5')
+    await s.query('DROP TABLE "tickets"')
+    await s.query('CREATE VIEW "tickets" AS SELECT CAST(1 AS VARCHAR) AS id WHERE 1 = 0')
+    await s.close()
+    out = ''
+    const code = await syncCommand(['run', 'tickets.search', '--db', dbPath()])
+    expect(code, `迁移停手必须退 1；输出：${out.slice(0, 300)}`).toBe(1)
+    const e = JSON.parse(out).error
+    expect(e.kind).toBe('store_not_initialized')
+    expect(String(e.hint), 'sync run 侧的 hint 退回通用「请先运行 store init」= 丢掉按库形态的重建命令')
+      .toContain('这属于库状态问题，迁移已停手')
+    expect(String(e.hint)).toContain("store init --db '<新路径>'")
+    expect(String(e.hint)).toContain('把 <新路径> 整段替换成新的 --db 取值')
+    // 不得引导 Agent 原地重跑同一条 store init 之外的死路（占名时原地 init 必然再失败）
+    expect(String(e.hint)).toContain('请先人工处理该对象（改名或删除）')
+  })
+
   it('快照任务的同名 view：不发上游请求，expected_from_api=null + drift=not_base_table', async () => {
     const s = await fresh()
     await s.query('CREATE TABLE "aux_tbl" (id VARCHAR)')

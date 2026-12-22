@@ -17,7 +17,7 @@
 //
 // ⚠️ 分层约束（spec §5.1）：不 import `sync/`、`commands/`。`output.ts` 是 CLI 输出层
 // （信封与退出码），不是命令层，可以 import。
-import { fail, failCompact, sanitizeMessage, stripSqlEcho, storeInitCommand, syncRunCommand, dbTablesCommand, dbDescribeCommand, querySqlCommand, SQL_ARG_REPLACE_NOTE } from '../output.js'
+import { fail, failCompact, sanitizeMessage, stripSqlEcho, storeInitCommand, syncRunCommand, dbTablesCommand, dbDescribeCommand, querySqlCommand, SQL_ARG_REPLACE_NOTE, PG_SEARCH_PATH_ALT } from '../output.js'
 import type { StoreLocation } from '../output.js'
 import type { TableDef } from '../store/schema.js'
 import {
@@ -231,7 +231,7 @@ function matchMissingName(msg: string, patterns: readonly RegExp[]): RegExpExecA
  * 渲染走 `storeInitCommand(path)` / `syncRunCommand(path)`（output.ts 的唯一实现）。
  */
 export function missingTableCauses(path: string, profileFlag?: string, backendFlag?: string): string {
-  const head = '若为建库未完成（迁移未跑完），运行 ' + storeInitCommand(path, undefined, backendFlag)
+  const head = '若为建库未完成（迁移未跑完），运行 ' + storeInitCommand(path, profileFlag, backendFlag)
     + ' 可补建缺失的迁移；'
     + '若迁移已完成而表被删或损坏，store init 不会重建该表，重新同步也只会写入失败（缺表）——'
   // ⚠️ 「删库重建」只对**文件型**库成立（Codex recheck27 Orca P2-2）：postgres / mysql 的库
@@ -241,16 +241,16 @@ export function missingTableCauses(path: string, profileFlag?: string, backendFl
     // search_path 替代方案只对 PostgreSQL 成立（它的 schema = 连接串里的 search_path）；
     // MySQL 没有这层可选范围（库名就是连接串 path），给 MySQL 用户的 hint 不得提它
     // （CodeRabbit recheck27 delta minor）。
-    const alt = isPostgresUri(path) ? '（或把连接串的 search_path 指到另一个 schema）' : ''
+    const alt = isPostgresUri(path) ? PG_SEARCH_PATH_ALT : ''
     return head + '需换一个库：在服务端新建一个空库' + alt + '，'
-      + '再把 --db 换成新库的连接串跑 ' + storeInitCommand('<新连接串>', undefined, backendFlag) + ' 建库、'
+      + '再把 --db 换成新库的连接串跑 ' + storeInitCommand('<新连接串>', profileFlag, backendFlag) + ' 建库、'
       + syncRunCommand('<新连接串>', profileFlag, backendFlag) + ' 重新拉取'
       + '（把 <新连接串> 整段替换成新连接串，不要指回原库）'
       // 换库与文件型库的「重建」一样会丢本地历史（Codex recheck27 复审 P3-3：此前只有
       // 文件型分支写了这句，而换新库恰恰是「不删原库」的推荐路径，更容易被当成无所谓）。
       + '（新库里不会带过去未声明表与超出 API 回补窗口的本地历史 —— 切换前先备份或保留原库）'
   }
-  return head + '需重建库：先备份库文件，再删除并重新 ' + storeInitCommand(path, undefined, backendFlag) + '、'
+  return head + '需重建库：先备份库文件，再删除并重新 ' + storeInitCommand(path, profileFlag, backendFlag) + '、'
     + syncRunCommand(path, profileFlag, backendFlag)
     + '（未声明表与超出 API 回补窗口的本地历史无法靠重建恢复，删除前先确认）'
 }
@@ -601,7 +601,8 @@ export function driftFailureFor(table: TableDef, e: unknown, loc?: StoreLocation
       message: `表 ${table.name} 在库中不存在——与 TABLES 声明漂移（表被删或建库不完整）`,
       hint: '这不是你的查询写错了：本命令的 SQL 由 CLI 生成。用 `' + dbDescribeCommand(table.name, loc) + '` 核对，'
         + '并考虑重新同步或重建库（`'
-        + (loc?.db !== undefined ? storeInitCommand(loc.dbArg ?? loc.db, undefined, loc.backend) : 'qiyu store init')
+        + (loc?.db !== undefined
+          ? storeInitCommand(loc.dbArg ?? loc.db, loc.profile, loc.backend) : 'qiyu store init')
         + '` 只补未执行的迁移，不重建已删的表）',
     }
   }

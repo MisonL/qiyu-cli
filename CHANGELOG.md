@@ -46,13 +46,20 @@
   备份、也没有路径可换。现收敛到 `output.ts` 的 `switchDbRebuildHint` / `rebuildDbHint` 与
   `store/foreign.ts` 的 `notCliCreatedHint`：措辞按库形态分岔（文件后端说新文件路径、服务端说
   新建空库与新连接串、拿不到形态时两种都点名），只有 postgres 提 `search_path` 退路，重建命令一律
-  经渲染器带出本次显式来源的 `--profile/--backend`（库上下文由 `resolveStoreConfig` 单点写入
+  经渲染器带出本次的档名与后端（档名 = 有名字的档，含配置文件 `defaultProfile`；后端只取显式
+  来源，口径见 `store/config.ts`。库上下文由 `resolveStoreConfig` 单点写入
   `StoreConfig.profileFlag/backendFlag`，四个后端的迁移层都取得到）。
   ③ PostgreSQL 的占名判据补上 `information_schema.tables` **看不见**的四类关系：序列、索引、
   分区索引、复合类型（PG 16 真机实测：这四类占名时 `CREATE TABLE IF NOT EXISTS` 只发一条
   `NOTICE … already exists, skipping` 就返回成功，声明表一张没建，而 `store init` 报 ok）。
   该清单只喂迁移的占名判据，**不**并进 `tables()` / 他人库指纹 —— 真库里普遍存在别人建的索引与
   序列，并进去会把正常库判成他人库。
+  ④ delta 复评补的三处：缺表 / 空库类 hint 里 **`store init` 也带上本次档名**（此前同句只有
+  `sync run` 带，照 hint 建出来的是另一档的库）；postgres 的 `search_path` 退路收成一支
+  （曾有三份措辞不一的副本，「本 CLI 没有独立的 `--schema` 开关」这条限定只在其中一份里）；
+  `sync run` / `sync status` 的 `gaps[].detail` 图例与 README 不再逐字引用「备份旧库 → 换新路径
+  store init → sync run」—— 重建命令已按库形态分岔，图例引用其中一种就等于让 Agent 去 detail
+  里找一句它永远不会看到的话。
 - **迁移占名的错误分类与两段非基表警告的括注订正**（2026-12-21 recheck27 替代评审 delta 复审 P2/P3）：
   迁移在「声明表名被同名 view 占住」时抛的错误此前没带 `kind`，会落 `thrownToExit` 的 internal 兜底 ——
   报文被包成「存储操作失败（底层：…）」、hint 变成文件型的「备份该文件 + 换 --db 路径」，对

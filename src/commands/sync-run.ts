@@ -308,7 +308,7 @@ export function taskOut(r: TaskRunResult, watermark: string | null, lastSyncedAt
  * `sync run → store init → sync run` 死循环，且与 `store status`/`db tables` 对同一失败
  * 给出的 hint 互相矛盾。现在只在**没有**底层 hint 时补缺省建议。
  */
-function storeInitFail(e: unknown, path: string, backendFlag?: string): number {
+function storeInitFail(e: unknown, path: string, backendFlag?: string, profileFlag?: string): number {
   const err = e as { kind?: string; message?: string; retryable?: boolean; hint?: string }
   const msg = err.message ?? String(e)
   // ⚠️ 「不是 DuckDB 文件」的判据走 `store/retry.ts` 的 `classifyOpenFailure`（2026-10-31
@@ -322,7 +322,7 @@ function storeInitFail(e: unknown, path: string, backendFlag?: string): number {
     //（与 store.ts、sandbox.ts 共用 `openFailureHint`，不再各写各的）。
     const hint = err.hint ?? (openFailure !== null
       ? openFailureHint(openFailure)
-      : storeNotInitializedHint(path, backendFlag))
+      : storeNotInitializedHint(path, backendFlag, profileFlag))
     return fail({
       code: 'store_not_initialized', kind: 'store_not_initialized',
       retryable: false,
@@ -476,7 +476,7 @@ export async function runSyncRun(argv: string[]): Promise<number> {
     try {
       store = await openStore(resolved.config, 'rw')
       await store.init()
-    } catch (e) { return storeInitFail(e, resolved.config.path, resolved.backendFlag) }
+    } catch (e) { return storeInitFail(e, resolved.config.path, resolved.backendFlag, resolved.profileFlag) }
 
     // —— 区间合成（时钟注入点：parseTimeArg 接受 clock；Nd/yesterday 已带区间，
     //     YYYY-MM-DD/ISO 只给起点 → end 取本次区间合成的 now 或配对的另一端）——

@@ -19,12 +19,18 @@ export interface StoreConfig {
    * C1 忽略。 */
   options?: Record<string, unknown>
   /**
-   * 本次**显式来源**的档名（`--profile` / `QIYU_PROFILE` / 配置文件 defaultProfile）与
-   * 后端（`--backend` / `QIYU_STORE_BACKEND`）—— 存储层渲染恢复命令 hint 用
-   * （`nonBaseClaimError` / v10 自恢复的「换一个 --db 重建」命令必须带上它们，
-   * Claude recheck28 P3-2；口径同 `resolveStoreConfig().profileFlag/backendFlag`：
-   * 配置派生值不钉进 hint，否则配置变更后失真）。**唯一填充点是 `resolveStoreConfig`**，
-   * 与它顶层导出的同名字段同值。
+   * 恢复命令 hint 要回显的两面旗标 —— **两者的取值口径不同**（权威说明在
+   * `src/store/config.ts` 的 `resolveStoreConfig()` 返回类型上，这里只是随 `StoreConfig`
+   * 透传到存储层）：
+   *   · `profileFlag` = 本次**有名字的档**（`--profile` / `QIYU_PROFILE` / 配置文件
+   *     `defaultProfile`）；只有内置 `default`（无人点名）时为 undefined。档名决定
+   *     `store.options.knowledgeRobotIds` 与 `profiles.<name>.robots`，恢复命令落到另一档
+   *     会静默用错 robot 集合，所以配置文件点名的档也必须回显。
+   *   · `backendFlag` = 本次**显式来源**的后端（`--backend` / `QIYU_STORE_BACKEND`）；
+   *     配置文件派生的后端不钉 —— 恢复命令重跑时会重新解析同一份配置得到它，钉进 hint
+   *     反而在配置变更后失真（Codex 2026-12-01 评审 major）。
+   * 存储层的占名停手与 v10 自恢复都要用它们（Claude recheck28 P3-2）。
+   * **唯一填充点是 `resolveStoreConfig`**，与它顶层导出的同名字段同值。
    */
   profileFlag?: string
   backendFlag?: string

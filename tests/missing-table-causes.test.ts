@@ -141,11 +141,31 @@ describe('服务器型后端的缺表对策（纯函数口径）', () => {
   it('postgres：换库与 search_path 两种替代都给，且不回显连接串', () => {
     const text = missingTableCauses(PG)
     expect(text).toContain('需换一个库')
-    expect(text).toContain('在服务端新建一个空库（或把连接串的 search_path 指到另一个 schema），再把')
+    expect(text).toContain('在服务端新建一个空库（或把连接串的 search_path 指到另一个 schema —— 本 CLI 没有独立的 --schema 开关），再把')
     expect(text, '换新库同样会丢本地历史，这条必须说').toContain('切换前先备份或保留原库')
     expect(text).toContain('（把 <新连接串> 整段替换成新连接串，不要指回原库）')
     expect(text).not.toContain('需重建库')
     expect(text).not.toContain('secret')
+  })
+
+  it('带档名时同句两条命令都要带 --profile（recheck28 delta P3-4：此前只有 sync run 带）', () => {
+    // `storeInitCommand` 自己的注释写着「档名随路径一起带出：store init 也要落
+    // profiles.<name>.robots / store.options，重建出的库才是同一组数据」——只给 sync run
+    // 带档名，等于让 Agent 照 hint 建出一个**另一档**的库再同步到本次的档上。
+    // ⚠️ 断言用**计数**而不是「包含」：文件分支里有两条 store init（「可补建迁移」与「删除并
+    // 重新建」），只断言包含时，把其中一条的档名删掉照样绿 —— 本轮故障注入实测踩到过
+    //（B1 变异：head 那条退回 undefined，`toContain` 被第二条满足）。
+    const count = (s: string, sub: string): number => s.split(sub).length - 1
+    const pg = missingTableCauses(PG, 'alpha', 'postgres')
+    expect(count(pg, "qiyu store init --db '<新连接串>' --profile alpha --backend postgres")).toBe(1)
+    expect(count(pg, "qiyu sync run --db '<新连接串>' --profile alpha --backend postgres")).toBe(1)
+    const file = missingTableCauses('/tmp/qiyu-fake.duckdb', 'alpha', 'duckdb')
+    // 参数按 shell 方言引号化：无需转义的路径不加引号（`shellArg` 的既有口径），
+    // 这里要钉的是**两条命令都带 --profile**，不是引号形态。
+    expect(count(file, 'qiyu store init --db /tmp/qiyu-fake.duckdb --profile alpha --backend duckdb'),
+      '文件分支两条 store init 都要带档名').toBe(2)
+    expect(count(file, 'qiyu sync run --db /tmp/qiyu-fake.duckdb --profile alpha --backend duckdb')).toBe(1)
+    expect(file, '连接串形态的措辞不得落到文件库上').not.toContain('在服务端新建一个空库')
   })
 
   it('mysql：只给「换库」，不得提 search_path（MySQL 没有这层可选范围；CodeRabbit recheck27 复审 minor）', () => {

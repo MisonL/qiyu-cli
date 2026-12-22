@@ -227,7 +227,7 @@ export async function openGuardedSession(  flags: StoreFlags,
     return { exit: failFromTagged(e) }
   }
 
-  const guarded = statGuard(config.path, backendFlag)
+  const guarded = statGuard(config.path, backendFlag, config.profileFlag)
   if (guarded !== null) return { exit: guarded }
 
   let session: SandboxSession
@@ -264,7 +264,8 @@ export async function openGuardedSession(  flags: StoreFlags,
     const versionColumns = svKind !== undefined
       ? (await catalogSchemaVersionColumns(metaHint, svKind.name))
       : undefined
-    const missing = schemaVersionMissing(config.path, names, versionColumns, backendFlag, exact)
+    const missing = schemaVersionMissing(config.path, names, versionColumns, backendFlag, exact,
+      config.profileFlag)
     if (missing !== null) {
       await session.close()
       return { exit: fail(missing) }
@@ -308,8 +309,9 @@ export async function tableUsableProblem(
       ? `数据库中同名对象不是基表：${tableDef.name}（${nonBaseTypeLabel(nonBase)}，本命令未执行它）`
       : `数据库中缺表：${tableDef.name}（本表在 CLI 的表定义中存在，库里没有）`,
     hint: nonBase !== undefined
-      // 同名 view：`store init` 不会重建它（迁移已跳过），但**换新路径重建库 + sync run**
-        // 能；这段渲染与 `sync verify` 的 not_base_table detail 同口径（占位符带替换契约）。
+      // 同名 view：`store init` 不会重建它（迁移已跳过），但**换一个 --db 重建库 + sync run**
+        // 能（文件后端是新路径、服务端库是新库/新连接串）；这段渲染与 `sync verify` 的
+        // not_base_table detail 同口径（占位符带替换契约）。
       ? `本地同名对象不是基表（${nonBaseTypeLabel(nonBase)}），本命令未执行它。若本 CLI 的表已被同名对象取代：`
         + switchDbRebuildHint(opened.dbPath, NON_BASE_OCCUPIED_ACTION, opened)
         + '；用 `' + dbTablesCommand(loc) + '` 可确认该名字实际是什么对象'

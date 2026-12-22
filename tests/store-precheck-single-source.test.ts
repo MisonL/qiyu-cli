@@ -28,6 +28,7 @@ import { join, dirname, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { shellArg } from '../src/core/shell.js'
 import { notCliCreatedHint } from '../src/store/foreign.js'
+import { runFieldNotes, statusFieldNotes } from '../src/commands/sync-notes.js'
 import { dbCommand } from '../src/commands/db.js'
 import { createDuckDbStore } from '../src/store/duckdb.js'
 import type { Store } from '../src/store/types.js'
@@ -222,7 +223,9 @@ describe('库结构校验（缺 schema_version）：同一成因同一说法', (
   it('notCliCreatedHint 按库的形态分岔（Claude recheck28 P2-2）：连接串不说「路径」、postgres 才有 search_path', () => {
     // 旧写法一律是「请换 --db 路径」：那里的 --db 是连接串，没有路径可换。
     const pg = notCliCreatedHint('postgres://qiyu-fake@127.0.0.1:1/db')
-    expect(pg).toContain('在服务端新建一个空库（或把连接串的 search_path 指向另一个 schema），再把 --db 换成新库的连接串')
+    // 措辞三支已收口到 output.ts 的 PG_SEARCH_PATH_ALT（recheck28 delta P3-3）—— 这里按
+    // **渲染结果**断言，不再各抄一份短句：`--schema 开关不存在` 这条限定语现在三处都在。
+    expect(pg).toContain('在服务端新建一个空库（或把连接串的 search_path 指到另一个 schema —— 本 CLI 没有独立的 --schema 开关），再把 --db 换成新库的连接串')
     expect(pg).not.toContain('路径')
     const my = notCliCreatedHint('mysql://qiyu-fake@127.0.0.1:1/db')
     expect(my).toContain('在服务端新建一个空库，再把 --db 换成新库的连接串')
@@ -339,6 +342,12 @@ describe('单一实现点（漂移守卫）', () => {
     // （第二 alternative 是被订正的旧写法「请换 --db 路径」，对连接串不成立）。
     ['他人库 hint 措辞',
       /目标数据库不是本 CLI 创建的，请换一个 --db|目标数据库不是本 CLI 创建的，请换 --db 路径/, FOREIGN_SOURCE],
+    // 占名的首选动作（recheck28 delta P3-2：`object-kinds.ts` 一度把同一句话又写了一遍 ——
+    // 两份出处就能各改各的，而注释还宣称「迁移层与命令层同一说法」）。
+    ['占名首选动作', /人工处理该对象（改名或删除）/, OUTPUT_SOURCE],
+    // postgres 的 search_path 退路（recheck28 delta P3-3：曾有三份措辞不一的副本，
+    // 「本 CLI 没有独立的 --schema 开关」这条只对用户有价值的限定只在其中一份里）。
+    ['PG search_path 退路', /search_path 指(?:到|向)另一个 schema/, OUTPUT_SOURCE],
   ]
   const DEFAULT_HOME = join('commands', 'store-precheck.ts')
 
@@ -412,6 +421,12 @@ describe('单一实现点（漂移守卫）', () => {
       // 合法：改走共享渲染 / 共享函数
       ['合法 走 switchDbRebuildHint', "        + switchDbRebuildHint(opened.dbPath, NON_BASE_OCCUPIED_ACTION, opened)", 0],
       ['合法 走 notCliCreatedHint', "        hint: notCliCreatedHint(path),", 0],
+      // recheck28 delta P3-2/P3-3 的两条事故文本：动作字面在迁移层又写一遍、search_path 括注
+      // 在别人文件里各写一份（措辞还不一致）。合法写法是引用常量，所以计数必须是 0。
+      ['旧 object-kinds 写死动作', "    '人工处理该对象（改名或删除）', recovery)", 1],
+      ['旧 foreign 自己写 search_path', "    const alt = isPostgresUri(path) ? '（或把连接串的 search_path 指向另一个 schema）' : ''", 1],
+      ['合法 引用常量', "    NON_BASE_OCCUPIED_ACTION, recovery)", 0],
+      ['合法 引用 search_path 常量', "    const alt = isPostgresUri(path) ? PG_SEARCH_PATH_ALT : ''", 0],
     ]
     for (const [label, text, want] of cases) {
       expect(scanText(text).length, `${label}：${text}`).toBe(want)
@@ -450,6 +465,26 @@ describe('单一实现点（漂移守卫）', () => {
     const helperSrc = readFileSync(helper, 'utf8')
     expect(helperSrc, 'exitCodeOf 少了捕获句柄').toMatch(/startCapture\(\)/)
     expect(helperSrc, 'exitCodeOf 少了 writes 断言').toMatch(/cap\.writes/)
+  })
+
+  it('sync 图例不再逐字引用某一种重建措辞（recheck28 delta P2-1）', () => {
+    // `3841b28` 让 `write_failed` 的 detail 按库形态分岔，但描述 detail 的那份图例还写着
+    // 「备份旧库 → 换新路径 store init → sync run」—— 对 postgres / mysql 那句永远不会出现，
+    // Agent 会去 detail 里找一句不存在的话，还被引导去「备份」一个没有本地文件的库。
+    const KEY = 'tasks[].gaps[].detail'
+    const run = runFieldNotes()[KEY] ?? ''
+    const status = statusFieldNotes()[KEY] ?? ''
+    expect(run, 'sync run 的图例缺该键').not.toBe('')
+    const MARK = '⚠️ `write_failed`'
+    expect(run.slice(run.indexOf(MARK)), '两份图例又开始各写一份').toBe(status.slice(status.indexOf(MARK)))
+    for (const [name, note] of [['sync run', run], ['sync status', status]] as const) {
+      expect(note, `${name} 的图例写死了文件型那句`).not.toMatch(/备份旧库 ?→ ?换新路径/)
+      expect(note, `${name} 的图例没把动作指回 detail`).toContain('完整重建命令')
+    }
+    // README 的 gaps 图例与字段说明同样不得逐字引用一种措辞
+    const readme = readFileSync(join(ROOT, 'README.md'), 'utf8')
+    expect(readme, 'README 引用了 detail 不会产出的一句').not.toMatch(/「备份旧库 ?→ ?换新路径/)
+    expect(readme, 'README 仍把重建说成只有文件形态').not.toMatch(/需换新路径重建库再 `sync run`/)
   })
 })
 

@@ -137,6 +137,20 @@ const LAST_SYNCED_AT_NOTE = '上次成功提交同步事务的时刻（UTC `Z` �
   + '只有整轮没有任何带水位写入的成功提交（首窗即失败 / 全窗失败 / 快照失败 / 窗口全是被跳过的残段窗）'
   + '才保留上一轮的值（从未推进过则 null）'
 
+/**
+ * `write_failed` 缺口 detail 的恢复动作说明（`sync run` 与 `sync status` 两份图例共用一份）。
+ *
+ * ⚠️ 不要再逐字引用那句重建命令（Claude recheck28 delta P2-1）：detail 的措辞自 `3841b28`
+ * 起按**库的形态**分岔（`output.ts` 的 `switchDbRebuildHint`）—— 文件后端说「备份旧库文件 →
+ * 新的数据库文件路径」，postgres / mysql 说「在服务端新建一个空库 → 新库的连接串」。
+ * 图例里写死文件型那句，等于让 Agent 去 detail 里找一句永远不会出现的话，还会被引导去
+ * 「备份」一个不存在本地文件的库。
+ */
+const WRITE_FAILED_DETAIL_NOTE = '⚠️ `write_failed` 的 detail 若点名「库里的同名对象不是基表（view 等）」，'
+  + '那是某张声明表已被同名对象取代：重跑必然再失败。按 detail 给出的完整重建命令执行'
+  + '（措辞随库形态分岔：文件后端是「备份旧库文件 → 新路径」，postgres / mysql 是'
+  + '「服务端建空库 → 新连接串」，两者都会带出 `store init` 与 `sync run` 两条命令）'
+
 /** `sync run` 的 `meta.field_notes`（导出供测试核对真实渲染路径）。 */
 export function runFieldNotes(): Record<string, string> {
   return {
@@ -206,9 +220,7 @@ export function runFieldNotes(): Record<string, string> {
       + '的输出里 —— `sync_gaps` 无此列（`sync status` 的缺口看 `detail` 文本里的同句提示）',
     'tasks[].gaps[].detail': '给人读的说明（本命令是引擎产出的原文）。⚠️ 对丢失档的 reason，'
       + '这里给出的是丢失规模；其余 reason 下它只是描述，不代表数据缺失。'
-      + '⚠️ `write_failed` 的 detail 若点名「库里的同名对象不是基表（view 等）」，'
-      + '那是某张声明表已被同名 view 取代：重跑必然再失败，按 detail 给出的'
-      + '「备份旧库 → 换新路径 store init → sync run」重建',
+      + WRITE_FAILED_DETAIL_NOTE,
     'tasks[].gaps[].range': '本命令的缺口区间已格式化成 `+08:00` ISO（与 resolved_range 同一套时间解析）。'
       + '⚠️ `sync status` 的同名字段不是这个形态：那边原样回显 `sync_gaps` 的 epoch 毫秒字符串'
       + '（引擎落库的存储值）—— 跨命令比较缺口区间前先统一形态',
@@ -252,9 +264,7 @@ export function statusFieldNotes(): Record<string, string> {
     // 才是 epoch 毫秒字符串。两种形态在同一个 gaps[] 元素上并存，必须分开点明。
     'tasks[].gaps[].detail': '给人读的说明（引擎落库的原文）。⚠️ 对丢失档的 reason 它是丢失规模；'
       + '其余 reason 下只是描述，不代表数据缺失。'
-      + '⚠️ `write_failed` 的 detail 若点名「库里的同名对象不是基表（view 等）」，'
-      + '那是某张声明表已被同名 view 取代：重跑必然再失败，按 detail 给出的'
-      + '「备份旧库 → 换新路径 store init → sync run」重建',
+      + WRITE_FAILED_DETAIL_NOTE,
     'tasks[].gaps[].recorded_at': '这条缺口被记录的时刻（ISO 8601 UTC `Z` 字符串，如 '
       + '`2026-11-04T02:29:50.268Z`；落库时间）。⚠️ 它不是缺口所在区间的时间（那看 range —— '
       + '注意 range 是 epoch 毫秒字符串，两种形态），也不是「现在是否仍缺」的依据 ——'

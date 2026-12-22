@@ -40,8 +40,8 @@ import { isObjectDefinitionFailure } from '../query/sandbox-sqlite.js'
  * （都是「跑一次 store init」），文案因此也必须同源 —— 各写一份就是下一次漂移的种子
  * （本轮 `store-precheck-single-source.test.ts` 的指纹扫描正是从 `sync-run.ts` 抓到它的）。
  */
-export function storeNotInitializedHint(path: string, backendFlag?: string): string {
-  return '数据库尚未初始化。请先运行：' + storeInitCommand(path, undefined, backendFlag)
+export function storeNotInitializedHint(path: string, backendFlag?: string, profileFlag?: string): string {
+  return '数据库尚未初始化。请先运行：' + storeInitCommand(path, profileFlag, backendFlag)
 }
 
 /** `--db` 指向**目录**时的 hint。 */
@@ -118,7 +118,7 @@ function danglingSymlinkHint(path: string): string | null {
  * `backendFlag`：本次**显式来源**的后端（`resolveStoreConfig().backendFlag`，配置派生不传），
  * 见 `storeNotInitializedHint`。
  */
-export function statGuard(path: string, backendFlag?: string): number | null {
+export function statGuard(path: string, backendFlag?: string, profileFlag?: string): number | null {
   // C2-pg（D2）：postgres 的 path 是连接串，没有「文件存在性」可言——stat 只会得到
   // ENOENT 并误报「数据库文件不存在」。非文件后端在这里直接放行，连接错误由打开阶段交回。
   if (isSqlUri(path)) return null
@@ -140,7 +140,7 @@ export function statGuard(path: string, backendFlag?: string): number | null {
       return fail({
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
         message: `数据库文件不存在：${path}`,
-        hint: storeNotInitializedHint(path, backendFlag),
+        hint: storeNotInitializedHint(path, backendFlag, profileFlag),
       })
     }
     return fail({
@@ -443,7 +443,7 @@ export function storeTablesWarnings(
  */
 export function schemaVersionMissing(
   path: string, names: readonly string[], versionColumns: readonly string[] | undefined,
-  backendFlag: string | undefined, exact: boolean,
+  backendFlag: string | undefined, exact: boolean, profileFlag?: string,
 ): ErrorInput | null {
   // ⚠️ 存在性同样走 `sameNameUnder`（Codex PR#76：DuckDB 的 `"SCHEMA_VERSION"` 表会被后续
   // 按小写名的查询解析到；Codex recheck27 F6：PG / MySQL(lctn=0) 的变体名不是 CLI 的
@@ -470,6 +470,6 @@ export function schemaVersionMissing(
     message: `数据库结构不完整（缺表）：${displayStorePath(path)}`,
     hint: names.length > 0
       ? notCliCreatedHint(path)
-      : '空库（无任何表）。请先运行：' + storeInitCommand(path, undefined, backendFlag),
+      : '空库（无任何表）。请先运行：' + storeInitCommand(path, profileFlag, backendFlag),
   }
 }

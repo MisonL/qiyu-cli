@@ -655,7 +655,8 @@ qiyu query --custom-field '<问题类型字段名>' --month 2026-10 --timeout 30
 `store status` / `store init` / `db tables` / `sync verify` / `db describe` / `query --table` /
 `stats fields` 都不会去执行它（一条同名 view 的本体若读外部文件或引用已删的表，执行它会让整条
 命令失败；`db describe` 只出声明元数据、`row_count` / `time_range` 为 null，`query --table` 与
-`stats fields` 报 `store_not_initialized` 并给出「换新路径重建库 + `sync run`」的恢复动作）。**大小写也算同名**：DuckDB 标识符大小写不敏感，
+`stats fields` 报 `store_not_initialized` 并给出「换一个 `--db` 重建库 + `sync run`」的恢复动作
+—— 措辞按库形态分岔：文件后端是新的数据库文件路径，postgres / mysql 是服务端新建的空库与新连接串）。**大小写也算同名**：DuckDB 标识符大小写不敏感，
 `"TAGS"` view 会被 `"tags"` 解析到并执行。
 
 `schema_version` 要跟当前 CLI 的版本（`LATEST_VERSION`）比才有意义，小于它就是
@@ -790,7 +791,7 @@ detail 里点名实际类型，见下图例）。
 |---|---|---|
 | `rate_limit_local` | 本地限频冷却未到点（持久化冷却，跨进程有效） | 等到 `detail` 里的时刻再重跑覆盖该区间；提前重跑必然再失败 |
 | `fetch_failed` | 取数失败（有界重试后仍失败，本窗未写入） | 稍后重跑覆盖该区间 |
-| `write_failed` | 落库失败（事务已回滚，本窗未写入）。⚠️ 若 `detail` 点名「库里的同名对象不是基表（view 等）」：该表已被同名 view 取代，**重跑必然再失败** | 一般情况检查本地库（锁/磁盘）后重跑；被 view 取代时按 `detail` 里给出的「备份旧库 → 换新路径 `store init` → `sync run`」重建 |
+| `write_failed` | 落库失败（事务已回滚，本窗未写入）。⚠️ 若 `detail` 点名「库里的同名对象不是基表（view 等）」：该表已被同名 view 取代，**重跑必然再失败** | 一般情况检查本地库（锁/磁盘）后重跑；被 view 取代时按 `detail` 里给出的**完整重建命令**执行（措辞随库形态分岔：文件后端「备份旧库文件 → 新路径」，postgres / mysql「服务端建空库 → 新连接串」） |
 | `count_mismatch` | 写入意图行数 ≠ API 声明行数（事务已回滚） | 重跑；持续不符报告人类 |
 | `knowledge_row_malformed` | 快照映射时缺键列的行被丢弃（响应形态漂移）；含知识库类目树里缺 id 的节点（连同其子树） | 报告人类核对接口形态；快照全删重插下这些行已消失 |
 | `staff_id_list_malformed` | 分两种：`staffIdList` 非数组 → **该组全部成员**未落库（整组跳过）；成员 id 为空 → **该成员**未落库（同组其余成员照常落库） | 报告人类核对接口形态；快照全删重插下这些成员已消失 |
@@ -821,7 +822,8 @@ detail 里点名实际类型，见下图例）。
 `fetch_failed`（上游取数失败，**无法核对 ≠ 一致** → 稍后重试 verify）、
 `not_base_table`（本地同名对象不是基表（view、外部表等，detail 点名实际类型），**未做行数核对** —— 执行它的主体会读到
 错误数据或直接失败，此时 local_rows 为 null、快照任务也不发上游请求 → 用 db tables 看
-对象类型；本 CLI 的表已被同名对象取代时需换新路径重建库再 `sync run`，detail 里给了完整命令）。
+对象类型；本 CLI 的表已被同名对象取代时需换一个 `--db` 重建库再 `sync run`（文件后端换新路径、
+postgres / mysql 换服务端新建的空库与新连接串），detail 里给了完整命令）。
 
 ⚠️ `sync verify` 的 `state_windows_consistent: true` **不等于「数据完整」**，`drift` 为空
 或退出码 0 **同样不能当完整性证据**。对 **windowed 任务**，本命令只核对同步状态记录，而
