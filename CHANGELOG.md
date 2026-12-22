@@ -70,9 +70,10 @@
   旗标参数顺序统一为 `(path, profileFlag, backendFlag)`，与 `storeInitCommand` 一致（写反了
   编译器不报错，只会渲染出 `--profile postgres --backend alpha` 这种互换取值）。
   ⑥ delta2 复评补的三处：`storeInitFail` 的旗标参数顺序也改为 `(profileFlag, backendFlag)`
-  （全仓最后一对反序旗标）；`session` / `query` 的存储错误固定文案里，`qiyu store init` 的散文
-  提及补上「同样带本次 --db/档位」限定；`driftFailureFor` 去掉 `loc` 可选参数与裸
-  `qiyu store init` 回落（唯一调用点本就恒有定位），恢复命令一律经 `storeInitCommand`。
+  （全仓最后一对反序旗标）；`session` 的存储错误固定文案里，`qiyu store init` 的散文提及
+  补上「同样带本次 --db/档位」限定；`driftFailureFor` 去掉 `loc` 可选参数与裸
+  `qiyu store init` 回落（唯一调用点本就恒有定位，`storeLocationOf` 返回类型收窄为恒带 `db`），
+  恢复命令一律经 `storeInitCommand`。
 - **迁移占名的错误分类与两段非基表警告的括注订正**（2026-12-21 recheck27 替代评审 delta 复审 P2/P3）：
   迁移在「声明表名被同名 view 占住」时抛的错误此前没带 `kind`，会落 `thrownToExit` 的 internal 兜底 ——
   报文被包成「存储操作失败（底层：…）」、hint 变成文件型的「备份该文件 + 换 --db 路径」，对
