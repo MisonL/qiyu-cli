@@ -146,7 +146,7 @@ const LAST_SYNCED_AT_NOTE = '上次成功提交同步事务的时刻（UTC `Z` �
  * 图例里写死文件型那句，等于让 Agent 去 detail 里找一句永远不会出现的话，还会被引导去
  * 「备份」一个不存在本地文件的库。
  */
-const WRITE_FAILED_DETAIL_NOTE = '⚠️ `write_failed` 的 detail 若点名「库里的同名对象不是基表（view 等）」，'
+const WRITE_FAILED_DETAIL_NOTE = '⚠️ `write_failed` 的 detail 若点名「在库里不是基表（view 等，写入被库拒绝）」，'
   + '那是某张声明表已被同名对象取代：重跑必然再失败。按 detail 给出的完整重建命令执行'
   + '（措辞随库形态分岔：文件后端是「备份旧库文件 → 新路径」，postgres / mysql 是'
   + '「服务端建空库 → 新连接串」，两者都会带出 `store init` 与 `sync run` 两条命令）'

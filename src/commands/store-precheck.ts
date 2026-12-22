@@ -40,7 +40,7 @@ import { isObjectDefinitionFailure } from '../query/sandbox-sqlite.js'
  * （都是「跑一次 store init」），文案因此也必须同源 —— 各写一份就是下一次漂移的种子
  * （本轮 `store-precheck-single-source.test.ts` 的指纹扫描正是从 `sync-run.ts` 抓到它的）。
  */
-export function storeNotInitializedHint(path: string, backendFlag?: string, profileFlag?: string): string {
+export function storeNotInitializedHint(path: string, profileFlag?: string, backendFlag?: string): string {
   return '数据库尚未初始化。请先运行：' + storeInitCommand(path, profileFlag, backendFlag)
 }
 
@@ -115,10 +115,11 @@ function danglingSymlinkHint(path: string): string | null {
  *
  * hint 一律指向 `qiyu store init` 的**完整命令**（带本次 `--db` 绝对路径）——
  * 裸命令会作用在默认库上，逐字执行即死循环（`tests/store-hint-selection.test.ts`）。
- * `backendFlag`：本次**显式来源**的后端（`resolveStoreConfig().backendFlag`，配置派生不传），
- * 见 `storeNotInitializedHint`。
+ * 两个旗标的语义见 `storeNotInitializedHint`；**顺序与 `storeInitCommand` 一致**
+ * （`path, profileFlag, backendFlag`）—— 相邻函数各用一套顺序时，调用点写反了编译器
+ * 不会报错，只会渲染出 `--profile postgres --backend alpha` 这种互换取值。
  */
-export function statGuard(path: string, backendFlag?: string, profileFlag?: string): number | null {
+export function statGuard(path: string, profileFlag?: string, backendFlag?: string): number | null {
   // C2-pg（D2）：postgres 的 path 是连接串，没有「文件存在性」可言——stat 只会得到
   // ENOENT 并误报「数据库文件不存在」。非文件后端在这里直接放行，连接错误由打开阶段交回。
   if (isSqlUri(path)) return null
@@ -140,7 +141,7 @@ export function statGuard(path: string, backendFlag?: string, profileFlag?: stri
       return fail({
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
         message: `数据库文件不存在：${path}`,
-        hint: storeNotInitializedHint(path, backendFlag, profileFlag),
+        hint: storeNotInitializedHint(path, profileFlag, backendFlag),
       })
     }
     return fail({
@@ -443,7 +444,7 @@ export function storeTablesWarnings(
  */
 export function schemaVersionMissing(
   path: string, names: readonly string[], versionColumns: readonly string[] | undefined,
-  backendFlag: string | undefined, exact: boolean, profileFlag?: string,
+  profileFlag: string | undefined, backendFlag: string | undefined, exact: boolean,
 ): ErrorInput | null {
   // ⚠️ 存在性同样走 `sameNameUnder`（Codex PR#76：DuckDB 的 `"SCHEMA_VERSION"` 表会被后续
   // 按小写名的查询解析到；Codex recheck27 F6：PG / MySQL(lctn=0) 的变体名不是 CLI 的

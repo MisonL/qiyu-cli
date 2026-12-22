@@ -26,6 +26,7 @@ import { statsCommand } from '../src/commands/stats.js'
 import { storeCommand } from '../src/commands/store.js'
 import { syncCommand } from '../src/commands/sync.js'
 import { storeInitCommand, syncRunCommand, shellArg } from '../src/output.js'
+import { schemaVersionMissing, statGuard, storeNotInitializedHint } from '../src/commands/store-precheck.js'
 import {
   dbTablesCommand, dbDescribeCommand, syncStatusCommand, queryTableCommand, querySqlCommand,
   metadataTimeoutHint,
@@ -429,6 +430,29 @@ describe('恢复命令指向本次的库（真 DuckDB）', () => {
     out = ''
     expect(await syncCommand(['install', '--schedule', '0 2 * * *', '--db', db])).toBe(1)
     expect(String(errorOf().hint)).not.toContain('--profile')
+
+    // statGuard（db tables 缺库）：--profile alpha 与显式 --backend 必须按同一顺序一起回显
+    // （recheck28 delta2 P3-2：漏传档名或把两个旗标写反，既有用例全是绿的）
+    const missingDb = join(dir, 'missing-alpha.db')
+    out = ''
+    expect(await dbCommand(['tables', '--profile', 'alpha', '--backend', 'sqlite', '--db', missingDb]))
+      .toBe(1)
+    expect(errorOf().kind).toBe('store_not_initialized')
+    expect(String(errorOf().hint)).toContain(storeInitCommand(missingDb, 'alpha', 'sqlite'))
+
+    // schemaVersionMissing 的空库分支同样要带档名与显式后端（三个调用点：db / sync / store）
+    const emptyAlpha = join(dir, 'empty-alpha.duckdb')
+    await emptyDb(emptyAlpha)
+    const emptyCases: Array<[string, () => Promise<number>]> = [
+      ['db tables', () => dbCommand(['tables', '--profile', 'alpha', '--backend', 'duckdb', '--db', emptyAlpha])],
+      ['sync status', () => syncCommand(['status', '--profile', 'alpha', '--backend', 'duckdb', '--db', emptyAlpha])],
+      ['store status', () => storeCommand(['status', '--profile', 'alpha', '--backend', 'duckdb', '--db', emptyAlpha])],
+    ]
+    for (const [name, run] of emptyCases) {
+      out = ''
+      expect(await run(), name).toBe(1)
+      expect(String(errorOf().hint), name).toContain(storeInitCommand(emptyAlpha, 'alpha', 'duckdb'))
+    }
   })
 
   it('显式 --backend 随恢复命令回显（配置默认 sqlite 时也不能把重跑建议打偏后端）', async () => {
@@ -514,6 +538,28 @@ describe('恢复命令指向本次的库（真 DuckDB）', () => {
     expect(drift, JSON.stringify(tasks)).toBeDefined()
     expect(drift!.detail).toContain(syncRunCommand(db))
     expect(drift!.detail).toContain('--db ' + shellArg(db))
+  })
+
+  it('旗标按 (profileFlag, backendFlag) 顺序渲染与透传（recheck28 delta2 P3-2）', () => {
+    // 三个函数都按 storeInitCommand 的顺序收旗标；写反了编译器不报错，只会渲染出
+    // `--profile postgres --backend alpha` —— 直接断言渲染结果，把顺序钉死。
+    expect(storeNotInitializedHint('/tmp/q.db', 'alpha', 'postgres'))
+      .toBe('数据库尚未初始化。请先运行：qiyu store init --db /tmp/q.db --profile alpha --backend postgres')
+    expect(storeNotInitializedHint('/tmp/q.db', undefined, 'postgres'))
+      .toBe('数据库尚未初始化。请先运行：qiyu store init --db /tmp/q.db --backend postgres')
+    expect(storeNotInitializedHint('/tmp/q.db'))
+      .toBe('数据库尚未初始化。请先运行：qiyu store init --db /tmp/q.db')
+    // schemaVersionMissing 的空库分支（profileFlag 曾经是最后一个参数、透传没有断言）
+    expect(schemaVersionMissing('/tmp/q.db', [], [], 'alpha', 'postgres', false)).toMatchObject({
+      kind: 'store_not_initialized',
+      hint: '空库（无任何表）。请先运行：qiyu store init --db /tmp/q.db --profile alpha --backend postgres',
+    })
+    // statGuard 的 ENOENT 分支经 storeNotInitializedHint：两个旗标都在
+    out = ''
+    const missing = join(dir, 'nope.duckdb')
+    expect(statGuard(missing, 'alpha', 'postgres')).toBe(1)
+    expect(String(errorOf().hint))
+      .toBe('数据库尚未初始化。请先运行：' + storeInitCommand(missing, 'alpha', 'postgres'))
   })
 })
 

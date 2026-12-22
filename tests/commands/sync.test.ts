@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync, readFileSync
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { syncCommand } from '../../src/commands/sync.js'
-import { orderTasks } from '../../src/commands/sync-run.js'
+import { orderTasks, storeInitFail } from '../../src/commands/sync-run.js'
 import { taskById, SYNC_TASKS } from '../../src/sync/registry.js'
 import { __setPlatform, __setRun, __resetScheduleDeps } from '../../src/schedule/install.js'
 import { advanceWatermark, markPending, recordGap, readWatermark } from '../../src/sync/state.js'
@@ -517,6 +517,39 @@ describe('sync run —— store 与凭证前置检查', () => {
     const code = await syncCommand(['run', 'dim.staff', '--db', dbPath()])
     expect(code).toBe(1)
     expect(JSON.parse(out).error.kind).toBe('auth_missing')
+  })
+
+  it('sync run 侧同样保留「迁移已停手」的 kind 与 hint（recheck28 delta P3-5）', async () => {
+    // `errors.md` 承诺「`store init` 与 `sync run` 两侧、普通建表与 v10 自恢复的停手都是这个
+    // kind 与同一套 hint」——此前只测了 `store init` 侧：把 `storeInitFail` 换成恒用通用
+    // 「请先运行 store init」文案，所有既有用例照样绿（等价变异）。这条端到端用例补上另一侧：
+    // 迁移停在占名 → 信封必须是 store_not_initialized，hint 必须原样带着按库形态渲染的重建命令。
+    const s = await fresh()
+    await s.query('DELETE FROM "schema_version" WHERE "version" > 5')
+    await s.query('DROP TABLE "tickets"')
+    await s.query('CREATE VIEW "tickets" AS SELECT CAST(1 AS VARCHAR) AS id WHERE 1 = 0')
+    await s.close()
+    out = ''
+    const code = await syncCommand(['run', 'tickets.search', '--db', dbPath()])
+    expect(code, `迁移停手必须退 1；输出：${out.slice(0, 300)}`).toBe(1)
+    const e = JSON.parse(out).error
+    expect(e.kind).toBe('store_not_initialized')
+    expect(String(e.hint), 'sync run 侧的 hint 退回通用「请先运行 store init」= 丢掉按库形态的重建命令')
+      .toContain('这属于库状态问题，迁移已停手')
+    expect(String(e.hint)).toContain("store init --db '<新路径>'")
+    expect(String(e.hint)).toContain('把 <新路径> 整段替换成新的 --db 取值')
+    // 不得引导 Agent 原地重跑同一条 store init 之外的死路（占名时原地 init 必然再失败）
+    expect(String(e.hint)).toContain('请先人工处理该对象（改名或删除）')
+  })
+
+  it('storeInitFail 无底层 hint 的兜底带本次 --profile 与显式 --backend（recheck28 delta2 P3-2）', () => {
+    // 兜底在真实命令路径上几乎不可达（所有生产者都自带 hint）—— 直接驱它一次，
+    // 把 (profileFlag, backendFlag) 的传参顺序与「不漏档名」钉住。
+    out = ''
+    const e = Object.assign(new Error('打不开'), { kind: 'store_not_initialized' })
+    expect(storeInitFail(e, '/tmp/q.db', 'postgres', 'alpha')).toBe(1)
+    expect(JSON.parse(out).error.hint).toBe(
+      '数据库尚未初始化。请先运行：qiyu store init --db /tmp/q.db --profile alpha --backend postgres')
   })
 
   it('--pretty 已实现（G1）：tasks --pretty 成功且缩进；裸 --pretty 指引正确写法', async () => {
@@ -1376,29 +1409,6 @@ describe('sync verify', () => {
     expect(String(nb.detail)).toContain('把 <新路径> 整段替换成新的 --db 取值')
     // 报文本体不得回显 view 定义里的底层对象名（那是外部字节，不是本命令的成因）
     expect(out).not.toMatch(/aux_tbl/)
-  })
-
-  it('sync run 侧同样保留「迁移已停手」的 kind 与 hint（recheck28 delta P3-5）', async () => {
-    // `errors.md` 承诺「`store init` 与 `sync run` 两侧、普通建表与 v10 自恢复的停手都是这个
-    // kind 与同一套 hint」——此前只测了 `store init` 侧：把 `storeInitFail` 换成恒用通用
-    // 「请先运行 store init」文案，所有既有用例照样绿（等价变异）。这条端到端用例补上另一侧：
-    // 迁移停在占名 → 信封必须是 store_not_initialized，hint 必须原样带着按库形态渲染的重建命令。
-    const s = await fresh()
-    await s.query('DELETE FROM "schema_version" WHERE "version" > 5')
-    await s.query('DROP TABLE "tickets"')
-    await s.query('CREATE VIEW "tickets" AS SELECT CAST(1 AS VARCHAR) AS id WHERE 1 = 0')
-    await s.close()
-    out = ''
-    const code = await syncCommand(['run', 'tickets.search', '--db', dbPath()])
-    expect(code, `迁移停手必须退 1；输出：${out.slice(0, 300)}`).toBe(1)
-    const e = JSON.parse(out).error
-    expect(e.kind).toBe('store_not_initialized')
-    expect(String(e.hint), 'sync run 侧的 hint 退回通用「请先运行 store init」= 丢掉按库形态的重建命令')
-      .toContain('这属于库状态问题，迁移已停手')
-    expect(String(e.hint)).toContain("store init --db '<新路径>'")
-    expect(String(e.hint)).toContain('把 <新路径> 整段替换成新的 --db 取值')
-    // 不得引导 Agent 原地重跑同一条 store init 之外的死路（占名时原地 init 必然再失败）
-    expect(String(e.hint)).toContain('请先人工处理该对象（改名或删除）')
   })
 
   it('快照任务的同名 view：不发上游请求，expected_from_api=null + drift=not_base_table', async () => {

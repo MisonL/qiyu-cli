@@ -452,8 +452,18 @@ describe.skipIf(!SQLITE_OK)('锁与打开失败', () => {
     await expect(open(p)).rejects.toThrow(/不是 SQLite 数据库文件/)
   })
 
-  it('ro 打开不存在的文件 → store_not_initialized', async () => {
-    await expect(open(join(tmp(), 'missing.db'), 'ro')).rejects.toMatchObject({ kind: 'store_not_initialized' })
+  it('ro 打开不存在的文件 → store_not_initialized，hint 带回本次档名与 --backend sqlite（recheck28 delta2 P3-1）', async () => {
+    const p = join(tmp(), 'missing.db')
+    // 恢复命令必须指回 sqlite 后端（否则会按配置默认建出 DuckDB 库）
+    await expect(open(p, 'ro')).rejects.toMatchObject({
+      kind: 'store_not_initialized',
+      hint: expect.stringContaining('--backend sqlite'),
+    })
+    // 档名同样要带出：丢掉 profileFlag 会让恢复命令落回默认档（另一组 robots / store.options）
+    await expect(createSqliteStore({ ...cfg(p), profileFlag: 'alpha' }, 'ro')).rejects.toMatchObject({
+      kind: 'store_not_initialized',
+      hint: expect.stringContaining('--profile alpha --backend sqlite'),
+    })
   })
 
   it('依赖缺失（import 失败）→ store_not_initialized + 安装 hint', async () => {

@@ -308,7 +308,7 @@ export function taskOut(r: TaskRunResult, watermark: string | null, lastSyncedAt
  * `sync run → store init → sync run` 死循环，且与 `store status`/`db tables` 对同一失败
  * 给出的 hint 互相矛盾。现在只在**没有**底层 hint 时补缺省建议。
  */
-function storeInitFail(e: unknown, path: string, backendFlag?: string, profileFlag?: string): number {
+export function storeInitFail(e: unknown, path: string, backendFlag?: string, profileFlag?: string): number {
   const err = e as { kind?: string; message?: string; retryable?: boolean; hint?: string }
   const msg = err.message ?? String(e)
   // ⚠️ 「不是 DuckDB 文件」的判据走 `store/retry.ts` 的 `classifyOpenFailure`（2026-10-31
@@ -322,7 +322,7 @@ function storeInitFail(e: unknown, path: string, backendFlag?: string, profileFl
     //（与 store.ts、sandbox.ts 共用 `openFailureHint`，不再各写各的）。
     const hint = err.hint ?? (openFailure !== null
       ? openFailureHint(openFailure)
-      : storeNotInitializedHint(path, backendFlag, profileFlag))
+      : storeNotInitializedHint(path, profileFlag, backendFlag))
     return fail({
       code: 'store_not_initialized', kind: 'store_not_initialized',
       retryable: false,

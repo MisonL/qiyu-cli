@@ -52,13 +52,15 @@ afterEach(() => {
 })
 
 describe.skipIf(!NODE_OK)('SQLite 只读沙箱：打开与依赖', () => {
-  it('库文件不存在 → store_not_initialized，hint 指向 store init --backend sqlite', async () => {
+  it('库文件不存在 → store_not_initialized，hint 指向 store init --backend sqlite（带本次档名）', async () => {
     const missing = join(dir, 'nope.sqlite')
-    const f = await failureOf(openSqliteSandbox({ ...cfg(), path: missing }))
+    const f = await failureOf(openSqliteSandbox({ ...cfg(), path: missing, profileFlag: 'alpha' }))
     expect(f.kind).toBe('store_not_initialized')
     expect(f.message).toContain('无法打开 SQLite 数据库文件')
     expect(f.hint).toContain('store init')
     expect(f.hint).toContain('--backend sqlite')
+    // recheck28 delta2 P3-1：旧实现自己拼命令且丢了档名 —— 恢复命令会落回默认档
+    expect(f.hint).toContain('--profile alpha --backend sqlite')
   })
 
   it('非 SQLite 文件 → store_not_initialized（点名「不是 SQLite 数据库文件」）', async () => {

@@ -332,7 +332,7 @@ export async function storeCommand(argv: string[]): Promise<number> {
   // `qiyu sync run`（设计稿 §9.5 的「D 交付后改指 sync run」不再采纳）——「初始化存储」
   // 的最小命令是 store init，且 sync status/verify 是只读命令，指它们跑一次写操作并非必要。
   // 同步侧（sync status/verify/install、sync run 的 storeInitFail）与 C1 同口径。
-  const guarded = statGuard(config.path, backendFlag, profileFlag)
+  const guarded = statGuard(config.path, profileFlag, backendFlag)
   if (guarded !== null) return guarded
   let store
   try { store = await openStore(config, 'ro') } catch (e) { return thrownToExit(e, profileFlag, backendFlag, config.path) }
@@ -358,8 +358,8 @@ export async function storeCommand(argv: string[]): Promise<number> {
     const versionColumns = svKind !== undefined
       ? await querySchemaVersionColumns(store, config.backend, svKind.name)
       : undefined
-    const missing = schemaVersionMissing(config.path, names, versionColumns, backendFlag, exact,
-      profileFlag)
+    const missing = schemaVersionMissing(config.path, names, versionColumns, profileFlag, backendFlag,
+      exact)
     if (missing !== null) return fail(missing)
     const tables: Array<{ name: string; rows: number }> = []
     // ⚠️ 只能对**声明表**（`TABLES`）做 COUNT（2026-11-01 实测修）：`store.count()` 内部

@@ -125,6 +125,6 @@ describe('位置回显与 statGuard', () => {
 
   it('statGuard 对连接串直接放行（不再 stat 出「文件不存在」）', () => {
     expect(statGuard(URI)).toBeNull()
-    expect(statGuard(URI, 'postgres')).toBeNull()
+    expect(statGuard(URI, undefined, 'postgres')).toBeNull()
   })
 })

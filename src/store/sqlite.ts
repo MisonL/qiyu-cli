@@ -88,7 +88,7 @@ function usage(msg: string): Error {
 const SQLITE_BUSY_CODES = new Set(['SQLITE_BUSY', 'SQLITE_LOCKED'])
 
 /** 驱动错误 → 契约错误：BUSY/LOCKED 是 store_locked，其余原样（由调用方归类）。 */
-function translate(e: unknown, path: string): never {
+function translate(e: unknown, path: string, profileFlag?: string): never {
   const code = typeof (e as { code?: unknown })?.code === 'string'
     ? (e as { code: string }).code : undefined
   if (code !== undefined && SQLITE_BUSY_CODES.has(code)) {
@@ -104,7 +104,7 @@ function translate(e: unknown, path: string): never {
   }
   if (code === 'SQLITE_CANTOPEN') {
     throw sqliteNotInitialized('无法打开 SQLite 数据库文件', path,
-      '确认路径存在且是普通文件；新库请先运行 ' + storeInitCommand(path, undefined, 'sqlite'))
+      '确认路径存在且是普通文件；新库请先运行 ' + storeInitCommand(path, profileFlag, 'sqlite'))
   }
   throw e
 }
@@ -333,7 +333,7 @@ export async function createSqliteStore(
     if (/bindings|NODE_MODULE_VERSION|Could not locate/i.test(e instanceof Error ? e.message : '')) {
       throw sqliteDepError(e)
     }
-    throw translate(e, cfg.path)
+    throw translate(e, cfg.path, cfg.profileFlag)
   }
 
   let closed = false
@@ -414,13 +414,13 @@ export async function createSqliteStore(
 
   const doExec = (sql: string, txControl = false): void => {
     if (!txControl) assertTxAlive()
-    try { db.exec(sql) } catch (e) { translate(e, cfg.path) }
+    try { db.exec(sql) } catch (e) { translate(e, cfg.path, cfg.profileFlag) }
   }
 
   const doQuery = (sql: string, params: unknown[]): QueryResult => {
     assertTxAlive()
     let stmt: SqliteStatement
-    try { stmt = db.prepare(sql) } catch (e) { translate(e, cfg.path) }
+    try { stmt = db.prepare(sql) } catch (e) { translate(e, cfg.path, cfg.profileFlag) }
     // query() 只接受**只读语句**（D5）：`reader` 挡不住 `INSERT … RETURNING`（它有结果列，
     // 但 readonly=false），所以判据是 `readonly`。
     if (!stmt.readonly) {
@@ -433,7 +433,7 @@ export async function createSqliteStore(
       // ⚠️ 按位置取值（raw）而不是对象行：同名列（`SELECT 1 AS x, 2 AS x`）在对象形态
       // 里会互相覆盖，而列元数据却有两个 —— 行与列对不上（Codex 评审 minor）。
       raw = stmt.safeIntegers(true).raw(true).all(...params) as unknown[][]
-    } catch (e) { translate(e, cfg.path) }
+    } catch (e) { translate(e, cfg.path, cfg.profileFlag) }
     return {
       columns: cols,
       rows: raw.map((vals) => Object.fromEntries(cols.map((c, i) => [c, toJsonSafe(vals[i])]))),
@@ -474,9 +474,9 @@ export async function createSqliteStore(
       const batch = plan.uniq.slice(i, i + rowsPerStmt).map((r) => coerceRowValues(t, r))
       // 参数化语句走 prepare/run（SQL 形状来自 store/upsert.ts 的共享生成器）。
       let stmt: SqliteStatement
-      try { stmt = db.prepare(upsertSql(t, plan, batch.length)) } catch (e) { translate(e, cfg.path) }
+      try { stmt = db.prepare(upsertSql(t, plan, batch.length)) } catch (e) { translate(e, cfg.path, cfg.profileFlag) }
       assertTxAlive()
-      try { stmt.run(...upsertParams(plan, batch)) } catch (e) { translate(e, cfg.path) }
+      try { stmt.run(...upsertParams(plan, batch)) } catch (e) { translate(e, cfg.path, cfg.profileFlag) }
       written += batch.length
     }
     return countDelta ? Math.max(0, doCount(t.name) - before) : written
@@ -486,8 +486,8 @@ export async function createSqliteStore(
     const t = assertTable(table)
     assertTxAlive()
     let stmt: SqliteStatement
-    try { stmt = db.prepare(`DELETE FROM "${t.name}" WHERE ${where}`) } catch (e) { translate(e, cfg.path) }
-    try { return stmt.run(...params).changes } catch (e) { translate(e, cfg.path) }
+    try { stmt = db.prepare(`DELETE FROM "${t.name}" WHERE ${where}`) } catch (e) { translate(e, cfg.path, cfg.profileFlag) }
+    try { return stmt.run(...params).changes } catch (e) { translate(e, cfg.path, cfg.profileFlag) }
   }
 
   /** 事务内写/读的投影（与 duckdb.ts 同形：不含 query/init/close）。 */

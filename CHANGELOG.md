@@ -60,6 +60,15 @@
   `sync run` / `sync status` 的 `gaps[].detail` 图例与 README 不再逐字引用「备份旧库 → 换新路径
   store init → sync run」—— 重建命令已按库形态分岔，图例引用其中一种就等于让 Agent 去 detail
   里找一句它永远不会看到的话。
+  ⑤ delta2 复评补的四处：SQLite 写路径（`store/sqlite.ts`）与只读沙箱（`query/sandbox-sqlite.ts`）
+  的「打不开」hint 同样带上本次档名，且沙箱那条不再自己拼命令（改经 `storeInitCommand`，
+  路径按 shell 方言引号化 —— 旧实现用 `JSON.stringify`，POSIX 与 PowerShell 都不是它的引号规则）；
+  `sqliteNotInitialized` 的默认 hint 分支没有任何调用点会走到（四个调用点都自带 hint），
+  删除它，免得留着第三份硬编码的恢复命令；`write_failed` 图例与 README 引用的短语改为
+  `detail` 的真实子串（旧句「库里的同名对象不是基表（view 等）」在 detail 里找不到，Agent 会去
+  搜一句不存在的话）。`statGuard` / `storeNotInitializedHint` / `schemaVersionMissing` 的三个
+  旗标参数顺序统一为 `(path, profileFlag, backendFlag)`，与 `storeInitCommand` 一致（写反了
+  编译器不报错，只会渲染出 `--profile postgres --backend alpha` 这种互换取值）。
 - **迁移占名的错误分类与两段非基表警告的括注订正**（2026-12-21 recheck27 替代评审 delta 复审 P2/P3）：
   迁移在「声明表名被同名 view 占住」时抛的错误此前没带 `kind`，会落 `thrownToExit` 的 internal 兜底 ——
   报文被包成「存储操作失败（底层：…）」、hint 变成文件型的「备份该文件 + 换 --db 路径」，对

@@ -21,6 +21,7 @@ import { sandboxError } from './sandbox-error.js'
 import { deduplicateNames } from './column-names.js'
 import { retryWithBackoff } from '../store/retry.js'
 import { assertSqliteNodeVersion, sqliteDepError, sqliteNotInitialized } from '../store/sqlite-runtime.js'
+import { storeInitCommand } from '../output.js'
 
 /** 子进程入口：vitest（src/query/…）与发布包（dist/query/…）两态都用相对定位。 */
 export const SQLITE_READ_CHILD_PATH = fileURLToPath(new URL('./sqlite-read-child.mjs', import.meta.url))
@@ -258,7 +259,7 @@ function mapOpenFailed(cfg: StoreConfig, m: ChildReply): Error {
     })
   }
   return sqliteNotInitialized('无法打开 SQLite 数据库文件', cfg.path,
-    '确认路径存在且是普通文件；新库请先运行 ' + `qiyu store init --db ${JSON.stringify(cfg.path)} --backend sqlite`)
+    '确认路径存在且是普通文件；新库请先运行 ' + storeInitCommand(cfg.path, cfg.profileFlag, 'sqlite'))
 }
 
 /**

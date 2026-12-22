@@ -227,7 +227,7 @@ export async function openGuardedSession(  flags: StoreFlags,
     return { exit: failFromTagged(e) }
   }
 
-  const guarded = statGuard(config.path, backendFlag, config.profileFlag)
+  const guarded = statGuard(config.path, config.profileFlag, backendFlag)
   if (guarded !== null) return { exit: guarded }
 
   let session: SandboxSession
@@ -264,8 +264,8 @@ export async function openGuardedSession(  flags: StoreFlags,
     const versionColumns = svKind !== undefined
       ? (await catalogSchemaVersionColumns(metaHint, svKind.name))
       : undefined
-    const missing = schemaVersionMissing(config.path, names, versionColumns, backendFlag, exact,
-      config.profileFlag)
+    const missing = schemaVersionMissing(config.path, names, versionColumns, config.profileFlag,
+      backendFlag, exact)
     if (missing !== null) {
       await session.close()
       return { exit: fail(missing) }

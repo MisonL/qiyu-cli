@@ -406,9 +406,9 @@ describe('单一实现点（漂移守卫）', () => {
       ['旧缺库 message', "        message: `数据库文件不存在：${path}`,", 1],
       // 合法：调用共享实现
       ['合法 调用 statGuard', "  const guarded = statGuard(resolved.path)", 0],
-      // 合法：调用共享实现（5 参形态与当前签名一致 —— recheck27 复评 P3-B 前这里还是
+      // 合法：调用共享实现（6 参形态与当前签名一致 —— recheck27 复评 P3-B 前这里还是
       // 2 参旧样本，虽只是字符串常量、不影响扫描器，但与现实脱节）
-      ['合法 用 schemaVersionMissing', "    const missing = schemaVersionMissing(config.path, names, versionColumns, backendFlag, exact)", 0],
+      ['合法 用 schemaVersionMissing', "    const missing = schemaVersionMissing(config.path, names, versionColumns, profileFlag, backendFlag, exact)", 0],
       ['合法 取用共享文案常量', "      message: `不是普通文件：${config.path}`, hint: nonRegularFileHint(true) })", 0],
       // 合法：`store init` 自己那条**权限** hint 是另一条规则（父目录无执行权限/链接循环）
       ['合法 init 权限 hint', "          hint: '请检查路径权限（父目录无执行权限/链接循环/路径过长都会导致无法访问）' })", 0],
@@ -483,8 +483,15 @@ describe('单一实现点（漂移守卫）', () => {
     }
     // README 的 gaps 图例与字段说明同样不得逐字引用一种措辞
     const readme = readFileSync(join(ROOT, 'README.md'), 'utf8')
-    expect(readme, 'README 引用了 detail 不会产出的一句').not.toMatch(/「备份旧库 ?→ ?换新路径/)
+    expect(readme, 'README 引用了 detail 不会产出的一句').not.toMatch(/备份旧库 ?→ ?换新路径/)
     expect(readme, 'README 仍把重建说成只有文件形态').not.toMatch(/需换新路径重建库再 `sync run`/)
+    // recheck28 delta2 P3-3：图例用「」引用的短语必须是 detail 的真实子串 —— 旧句
+    // 「库里的同名对象不是基表（view 等）」在 detail 里找不到，Agent 会去搜一句不存在的话。
+    const PHRASE = '在库里不是基表（view 等，写入被库拒绝）'
+    expect(run).toContain(PHRASE)
+    expect(readme).toContain(PHRASE)
+    const engineSrc = readFileSync(join(ROOT, 'src', 'sync', 'engine.ts'), 'utf8')
+    expect(engineSrc, 'detail 的产出源已改措辞，图例引用必须同步').toContain(PHRASE)
   })
 })
 
