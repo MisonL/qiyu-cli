@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { createDuckDbStore } from '../../src/store/duckdb.js'
 import { createSqliteStore } from '../../src/store/sqlite.js'
 import { createPostgresStore } from '../../src/store/postgres.js'
-import { thrownToExit } from '../../src/commands/store.js'
+import { exitCodeOf } from '../helpers/cli-exit.js'
 import { LATEST_VERSION, TABLES } from '../../src/store/schema.js'
 import type { BackendName, Store } from '../../src/store/types.js'
 
@@ -171,7 +171,7 @@ describe.skipIf(!SQLITE_OK)('跨引擎一致性（DuckDB vs SQLite）', () => {
         // internal 兜底，报文化成「存储操作失败（底层：…）」+ 文件型 hint。
         expect((err as { kind?: string }).kind, `${backend}：kind 必须是 store_not_initialized`)
           .toBe('store_not_initialized')
-        expect(thrownToExit(err), `${backend}：存状态问题退出码是 1`).toBe(1)
+        expect(exitCodeOf(err), `${backend}：库状态问题退出码是 1`).toBe(1)
       } finally { await s2.close() }
     }
   })

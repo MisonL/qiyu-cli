@@ -429,6 +429,28 @@ describe('单一实现点（漂移守卫）', () => {
     expect(src, '`nonRegularFileHint` 必须真的按 isDirectory 分形')
       .toMatch(/return isDirectory \? DIRECTORY_DB_HINT : NON_REGULAR_DB_HINT/)
   })
+
+  it('store 层测试不得在进程内裸调 CLI 出口 `thrownToExit`（Claude recheck28 P3-4）', () => {
+    // `thrownToExit` 经 `fail()` 往 **stdout** 写 `{"ok":false,…}` 信封。store 层用例只验
+    // kind→退出码，裸调它 = 每条用例往 CI 日志打一封看起来像真实错误的 JSON。
+    // 唯一入口是 `tests/helpers/cli-exit.ts` 的 `exitCodeOf`（内部带捕获 + writes 断言）。
+    const BARE_CLI_EXIT = /\bthrownToExit\(/
+    const helper = join(ROOT, 'tests', 'helpers', 'cli-exit.ts')
+    const offenders = walk(join(ROOT, 'tests', 'store'))
+      .filter((f) => BARE_CLI_EXIT.test(readFileSync(f, 'utf8')))
+      .map((f) => relative(ROOT, f))
+    expect(offenders, '这些地方在进程内裸调 CLI 出口，信封会打进真 stdout').toEqual([])
+    // 扫描判据自带最小反例：去掉捕获的写法必须命中，走 helper 的写法必须放过
+    // （否则「恒绿的守卫」等于没守 —— 本轮 P2-2 的同一条教训）。
+    expect(BARE_CLI_EXIT.test('expect(thrownToExit(err)).toBe(1)'),
+      '裸调形态没被抓到').toBe(true)
+    expect(BARE_CLI_EXIT.test('expect(exitCodeOf(err)).toBe(1)'),
+      'helper 形态被误判').toBe(false)
+    // helper 本身必须真的带捕获（否则上面的清单只是把噪音挪进一个文件）
+    const helperSrc = readFileSync(helper, 'utf8')
+    expect(helperSrc, 'exitCodeOf 少了捕获句柄').toMatch(/startCapture\(\)/)
+    expect(helperSrc, 'exitCodeOf 少了 writes 断言').toMatch(/cap\.writes/)
+  })
 })
 
 
