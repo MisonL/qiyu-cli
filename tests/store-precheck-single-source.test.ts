@@ -27,6 +27,7 @@ import { tmpdir } from 'node:os'
 import { join, dirname, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { shellArg } from '../src/core/shell.js'
+import { notCliCreatedHint } from '../src/store/foreign.js'
 import { dbCommand } from '../src/commands/db.js'
 import { createDuckDbStore } from '../src/store/duckdb.js'
 import type { Store } from '../src/store/types.js'
@@ -201,17 +202,32 @@ describe('库结构校验（缺 schema_version）：同一成因同一说法', (
     expect(uniq[0]).toContain('store init --db ' + shellArg(p))
   })
 
-  it('他人库（有表无 schema_version）：「不是本 CLI 创建的，请换 --db 路径」且**不**引导向 store init', async () => {
+  it('他人库（有表无 schema_version）：「不是本 CLI 创建的，请换一个 --db…」且**不**引导向 store init', async () => {
     const p = join(dir, 'foreign.duckdb')
     await makeDb(p, true)
     const got = await hintsFor(p)
     const uniq = [...new Set(Object.values(got))]
     expect(uniq.length, JSON.stringify(got, null, 2)).toBe(1)
-    expect(uniq[0]).toBe('目标数据库不是本 CLI 创建的，请换 --db 路径')
+    expect(uniq[0]).toBe('目标数据库不是本 CLI 创建的，请换一个 --db，指向新的数据库文件路径（旧文件留着排查，不要指回它）')
+    // 文件库的措辞必须说文件（且不提「服务端建库」）
+    expect(uniq[0]).toContain('请换一个 --db，指向新的数据库文件路径')
+    expect(uniq[0]).not.toContain('在服务端新建一个空库')
     // store init 对他人库会再次拒绝（duckdb.ts 的他人库防线）→ 引导过去是死循环
     for (const [name, hint] of Object.entries(got)) {
       expect(hint, `${name} 把他人库引导向 store init`).not.toContain('store init')
+      expect(hint, `${name} 把他人库说成需要备份的坏缓存`).not.toContain('备份')
     }
+  })
+
+  it('notCliCreatedHint 按库的形态分岔（Claude recheck28 P2-2）：连接串不说「路径」、postgres 才有 search_path', () => {
+    // 旧写法一律是「请换 --db 路径」：那里的 --db 是连接串，没有路径可换。
+    const pg = notCliCreatedHint('postgres://qiyu-fake@127.0.0.1:1/db')
+    expect(pg).toContain('在服务端新建一个空库（或把连接串的 search_path 指向另一个 schema），再把 --db 换成新库的连接串')
+    expect(pg).not.toContain('路径')
+    const my = notCliCreatedHint('mysql://qiyu-fake@127.0.0.1:1/db')
+    expect(my).toContain('在服务端新建一个空库，再把 --db 换成新库的连接串')
+    expect(my).not.toContain('search_path')
+    expect(notCliCreatedHint(undefined)).toContain('文件后端换新文件、postgres / mysql 换新库或连接串')
   })
 
   it('同名不同形的 schema_version（他人工具建的表，缺 version 列）：同样判「不是本 CLI 创建的」', async () => {
@@ -295,13 +311,17 @@ describe('单一实现点（漂移守卫）', () => {
 
   /** 唯一实现点（相对 ROOT）。 */
   const SINGLE_SOURCE = join('src', 'commands', 'store-precheck.ts')
+  /** 另两处文案产地（Claude recheck28 P2-2：占名修法与他人库 hint 各有自己的收口点）。 */
+  const OUTPUT_SOURCE = 'output.ts'
+  const FOREIGN_SOURCE = join('store', 'foreign.ts')
 
   /**
    * 前置检查的**文案判据**指纹 —— 这些字符串必须只有一处产地。
    * ⚠️ 指纹钉在**面向 Agent 的文案**上（不是函数名）：复制判据的人不会复制函数名，
    * 他会复制那段字符串。
+   * 第三项 = 该文案的产地（相对 src/；省略时是 store-precheck.ts）。
    */
-  const FINGERPRINTS: Array<[string, RegExp]> = [
+  const FINGERPRINTS: Array<[string, RegExp, string?]> = [
     ['缺库 message', /数据库文件不存在：/],
     ['权限 hint', /请检查路径权限（只读命令不需要写权限）/],
     ['目录 hint', /--db 指向的是目录而非数据库文件/],
@@ -311,38 +331,59 @@ describe('单一实现点（漂移守卫）', () => {
     // `store status` 漂移出去的裸「请运行：」（少了成因说明）。只钉前者的话，
     // 把裸写法写回去会让守卫保持绿 —— 那正是本轮修的那个漂移。
     ['store init 恢复命令 hint', /请(?:先)?运行：' \+ storeInitCommand\(/],
+    // 占名/库状态停手的修法措辞（此前在四个命令出口各写一份、且一律是只对文件后端成立的
+    // 措辞）：只允许出现在 output.ts 的 `rebuildSteps` 里。两个 alternative 都要钉 ——
+    // 新写法的唯一产地在 output.ts，旧写法（「先备份旧库文件」）在任何命令文件里出现都是回归。
+    ['换库重建 hint 措辞', /换一个 --db 重建|先备份旧库文件/, OUTPUT_SOURCE],
+    // 他人库 hint 的措辞：只允许出现在 store/foreign.ts 的 `notCliCreatedHint` 里
+    // （第二 alternative 是被订正的旧写法「请换 --db 路径」，对连接串不成立）。
+    ['他人库 hint 措辞',
+      /目标数据库不是本 CLI 创建的，请换一个 --db|目标数据库不是本 CLI 创建的，请换 --db 路径/, FOREIGN_SOURCE],
   ]
+  const DEFAULT_HOME = join('commands', 'store-precheck.ts')
 
-  function scanText(text: string): Array<{ line: number; why: string; snippet: string }> {
+  function scanText(
+    text: string, list: Array<[string, RegExp, string?]> = FINGERPRINTS,
+  ): Array<{ line: number; why: string; snippet: string }> {
     const lines = stripCommentLines(text).split('\n')
     const hits: Array<{ line: number; why: string; snippet: string }> = []
     for (let i = 0; i < lines.length; i++) {
-      const why = FINGERPRINTS.find(([, re]) => re.test(lines[i]!))?.[0]
+      const why = list.find(([, re]) => re.test(lines[i]!))?.[0]
       if (why !== undefined) hits.push({ line: i + 1, why, snippet: lines[i]!.trim().slice(0, 120) })
     }
     return hits
   }
 
-  it('除 store-precheck.ts 外，全仓不得再出现前置检查的文案', () => {
-    const hits = walk(SRC)
-      .filter((f) => relative(ROOT, f) !== SINGLE_SOURCE)
-      .flatMap((f) => scanText(readFileSync(f, 'utf8')).map((h) => ({ file: relative(ROOT, f), ...h })))
+  it('除各自的产地文件外，全仓不得再出现这些文案判据', () => {
+    // 产地按指纹逐条判（Claude recheck28 P2-2）：前置检查在 store-precheck.ts，
+    // 换库重建的措辞在 output.ts 的 `switchDbRebuildHint`，他人库 hint 在
+    // store/foreign.ts 的 `notCliCreatedHint`。同一份判据复制到多处，会让同一成因
+    // 在不同命令上给出互相矛盾、乃至事实错误的说法。
+    const hits = walk(SRC).flatMap((f) => {
+      const rel = relative(ROOT, f)
+      const applicable = FINGERPRINTS.filter(([, , home]) => rel !== join('src', home ?? DEFAULT_HOME))
+      return scanText(readFileSync(f, 'utf8'), applicable).map((h) => ({ file: rel, ...h }))
+    })
     const rendered = hits.map((h) => `${h.file}:${h.line}  [${h.why}]  ${h.snippet}`)
     expect(
       rendered,
-      '这些地方在复制「库前置检查」的文案 —— 请改用 src/commands/store-precheck.ts 的'
-      + ' statGuard() / schemaVersionMissing()（同一份判据复制到多处，会让同一成因在不同命令上'
-      + '给出互相矛盾、乃至事实错误的说法）:\n' + rendered.join('\n'),
+      '这些地方在复制已经收口的文案 —— 请改用共享实现（src/commands/store-precheck.ts 的'
+      + ' statGuard() / schemaVersionMissing()、src/output.ts 的 switchDbRebuildHint()、'
+      + ' src/store/foreign.ts 的 notCliCreatedHint()）:\n' + rendered.join('\n'),
     ).toEqual([])
   })
 
   it('唯一实现点确实在场（防「扫描器扫了个空」——文件被改名/搬走后这条仍须红）', () => {
+    for (const [why, re, home] of FINGERPRINTS) {
+      const file = join(ROOT, 'src', home ?? DEFAULT_HOME)
+      const code = stripCommentLines(readFileSync(file, 'utf8'))
+      expect(code, `${file} 缺文案判据「${why}」（扫描器等于没守任何东西）`).toMatch(re)
+    }
     const text = readFileSync(join(ROOT, SINGLE_SOURCE), 'utf8')
-    const missing = FINGERPRINTS.map(([why]) => why)
-      .filter((why) => !scanText(text).some((h) => h.why === why))
-    expect(missing, `${SINGLE_SOURCE} 缺这些文案（扫描器等于没守任何东西）`).toEqual([])
     expect(text).toMatch(/export function statGuard/)
     expect(text).toMatch(/export function schemaVersionMissing/)
+    expect(readFileSync(join(ROOT, 'src', OUTPUT_SOURCE), 'utf8')).toMatch(/export function switchDbRebuildHint/)
+    expect(readFileSync(join(ROOT, 'src', FOREIGN_SOURCE), 'utf8')).toMatch(/export function notCliCreatedHint/)
   })
 
   it('扫描器自身有牙：三个文件里各自那段真实拷贝必须被抓到，合法写法必须放过', () => {
@@ -364,6 +405,13 @@ describe('单一实现点（漂移守卫）', () => {
       ['合法 init 权限 hint', "          hint: '请检查路径权限（父目录无执行权限/链接循环/路径过长都会导致无法访问）' })", 0],
       // 合法：与前置检查无关的其它「不存在」文案
       ['合法 其它不存在', "    message: `表 ${t} 不存在：${name}`,", 0],
+      // recheck28 P2-2 的两条事故文本：占名修法在四个命令出口各写一份（且一律文件型措辞）、
+      // 他人库 hint 的「请换 --db 路径」对 postgres / mysql 连接串不成立。
+      ['旧 db.ts 占名 hint', "        + '先备份旧库文件，再把 --db 换成新的数据库文件路径跑 '", 1],
+      ['旧 他人库 hint 措辞', "export const NOT_CLI_CREATED_HINT = '目标数据库不是本 CLI 创建的，请换 --db 路径'", 1],
+      // 合法：改走共享渲染 / 共享函数
+      ['合法 走 switchDbRebuildHint', "        + switchDbRebuildHint(opened.dbPath, NON_BASE_OCCUPIED_ACTION, opened)", 0],
+      ['合法 走 notCliCreatedHint', "        hint: notCliCreatedHint(path),", 0],
     ]
     for (const [label, text, want] of cases) {
       expect(scanText(text).length, `${label}：${text}`).toBe(want)

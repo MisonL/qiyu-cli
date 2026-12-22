@@ -133,6 +133,32 @@ describe('落库时同名对象不是基表（view 等）', () => {
     expect(detail, '恢复动作：备份 + 新路径 store init + sync run').toMatch(/store init/)
     expect(detail).toMatch(/sync run/)
     expect(detail).toMatch(/备份/)
+    // Claude recheck28 P2-2：本用例没给 storeLocation（拿不到库形态）→ 措辞必须是
+    // 「两种都点名」的中立形态，不能写死「先备份旧库文件」（对连接串不成立），
+    // 且必须先给人工处理该对象这条首选（与迁移层同一族）。
+    expect(detail).toContain('请先人工处理该对象（改名或删除）')
+    expect(detail).toContain('（文件后端换新文件、服务端库换新库或连接串；切换前先备份原库）')
+    expect(detail).not.toContain('先备份旧库文件')
+    await store.close()
+  })
+
+  it('storeLocation 是连接串时，恢复动作说「在服务端新建一个空库」而不是备份文件（Claude recheck28 P2-2）', async () => {
+    const store = await fresh()
+    await store.query('DROP TABLE "tags"')
+    await store.query('CREATE VIEW "tags" AS SELECT CAST(1 AS VARCHAR) AS id, CAST(2 AS VARCHAR) AS name, CAST(3 AS VARCHAR) AS color WHERE 1 = 0')
+    const task = fakeTask({
+      table: 'tags',
+      fetch: async () => ({ rows: [{ id: 'x', name: 'n', color: 'c' }], apiCount: 1 }),
+    })
+    await runTask(task, ctx(store, {
+      storeLocation: { db: 'mysql://qiyu-fake@127.0.0.1:1/db', profileFlag: 'alpha', backendFlag: 'mysql' },
+    }))
+    const detail = String((await listGaps(store, task.id))[0].detail)
+    expect(detail).toContain('在服务端新建一个空库，再把 --db 换成新库的连接串跑')
+    expect(detail).toContain("store init --db '<新连接串>' --profile alpha --backend mysql")
+    expect(detail).toContain('把 <新连接串> 整段替换成新连接串')
+    expect(detail, '连接串库不得拿到文件型措辞').not.toContain('库文件')
+    expect(detail, 'MySQL 没有 search_path 这层可选范围').not.toContain('search_path')
     await store.close()
   })
 

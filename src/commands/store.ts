@@ -7,7 +7,7 @@ import { openStore } from '../store/index.js'
 import { queryObjectKinds, querySchemaVersionColumns, exactNamesOfStore } from '../store/catalog.js'
 import {
   ok, fail, usageFail, failFromTagged, sanitizeControlChars, setPretty,
-  storeInitCommand, syncRunCommand, describeArgs,
+  storeInitCommand, syncRunCommand, describeArgs, rebuildDbHint,
 } from '../output.js'
 import { classifyOpenFailure, openFailureHint } from '../store/retry.js'
 import { DB_PATH_HELP, parseStoreFlags } from './store-flags.js'
@@ -57,7 +57,11 @@ ${DB_PATH_HELP}
 // `backendFlag`：本次**显式来源**的后端（`resolveStoreConfig().backendFlag`）—— 透传给
 // 恢复命令 hint，否则 `--backend sqlite` 的会话会收到一条按 duckdb 建库的恢复命令
 // （Codex 2026-12-01 评审 major）。
-export function thrownToExit(e: unknown, profileFlag?: string, backendFlag?: string): number {
+// `dbPath`：本次解析出的库（文件路径或连接串）—— **只用于 internal 兜底 hint 的措辞分岔**，
+// 不回显（Claude recheck28 P2-2：对连接串说「备份该文件」是让它备份一个不存在的东西）。
+export function thrownToExit(
+  e: unknown, profileFlag?: string, backendFlag?: string, dbPath?: string,
+): number {
   const err = e as {
     kind?: string; message?: string; hint?: string; retryable?: boolean; mayHaveApplied?: boolean
   }
@@ -95,15 +99,15 @@ export function thrownToExit(e: unknown, profileFlag?: string, backendFlag?: str
   // `store status` **共用**的出口 —— 当失败的命令本身就是 `store status` 时，
   // 「请用 store status 检查数据库状态」是在让 Agent 重跑刚失败的同一条命令（死循环）。
   // 换成两个子命令都成立的诊断动作：换一个 --db 验证库本身是否有问题。
-  // ⚠️ 恢复命令必须经渲染器带出（store-hint-selection 的 BARE_HINT 守卫）：
-  // 重建目标是一个**尚不存在的新路径**，渲染器只接路径 —— 用全仓统一的占位符 `<新路径>`
-  // 传入，替换契约（换成真实 .duckdb 路径、不要指回原文件）随 hint 一并写明。
+  // ⚠️ 恢复命令必须经渲染器带出（store-hint-selection 的 BARE_HINT 守卫）：重建目标是一个
+  // **尚不存在的库**，所以 `rebuildDbHint` 用全仓统一的占位符（文件后端 `<新路径>`、
+  // 服务端 `<新连接串>`）渲染，替换契约随 hint 一并写明。
   return fail({ code: 'internal', kind: 'internal', retryable: false,
     message: `存储操作失败（底层：${msg}）`, hint: '数据库执行期错误（重跑同一条命令不会改变结果）。'
-      + '请先用 --db 指向另一个库验证是否是该库的问题；若只有该库失败，请先备份该文件，再用 '
-      + storeInitCommand('<新路径>', profileFlag, backendFlag) + ' 重建（把 <新路径> 整段替换成新的数据库文件路径，'
-      + '不要指回出问题的文件 —— 本地库只是缓存），之后带同一个 --db 跑 '
-      + syncRunCommand('<新路径>', profileFlag, backendFlag) + ' 可重新拉取' })
+      + '请先用 --db 指向另一个库验证是否是该库的问题；若只有该库失败，'
+      // 措辞按库的形态分岔、命令带本次显式旗标（唯一渲染点；Claude recheck28 P2-2 ——
+      // 此前这里对 postgres / mysql 也说「备份该文件 / 新的数据库文件路径」）。
+      + rebuildDbHint(dbPath, { profileFlag, backendFlag }) })
     // ⚠️ `profileFlag` 必须随 hint 带出（CodeRabbit 2026-11-09 minor）：`sync run` 从**解析出的
     // 档**读 `store.options.knowledgeRobotIds` 与 `profiles.<name>.robots`（robotId 注入面），
     // 只给 `--db` 的恢复命令会用错 robot 集合且不报错（真库实测：带 `--profile alpha` 解析出
@@ -283,7 +287,7 @@ export async function storeCommand(argv: string[]): Promise<number> {
     let store
     try {
       store = await openStore(config, 'rw')
-    } catch (e) { return thrownToExit(e, profileFlag, backendFlag) }
+    } catch (e) { return thrownToExit(e, profileFlag, backendFlag, config.path) }
     try {
       await store.init()
       // ⚠️ 同一份对象清单给出 names 与 nonBase（Codex recheck27 独立评审 F1 / Orca P2-2 /
@@ -316,7 +320,7 @@ export async function storeCommand(argv: string[]): Promise<number> {
       warnings.length === 0
         ? { field_notes: storeFieldNotes() }
         : { field_notes: storeFieldNotes(), warnings })
-    } catch (e) { return thrownToExit(e, profileFlag, backendFlag) } finally { await store.close() }
+    } catch (e) { return thrownToExit(e, profileFlag, backendFlag, config.path) } finally { await store.close() }
   }
 
   // status
@@ -331,7 +335,7 @@ export async function storeCommand(argv: string[]): Promise<number> {
   const guarded = statGuard(config.path, backendFlag)
   if (guarded !== null) return guarded
   let store
-  try { store = await openStore(config, 'ro') } catch (e) { return thrownToExit(e, profileFlag, backendFlag) }
+  try { store = await openStore(config, 'ro') } catch (e) { return thrownToExit(e, profileFlag, backendFlag, config.path) }
   try {
     // ⚠️ 一条命令只读**一份**对象清单（Codex recheck27 独立评审 F1 / Orca P2-2）：
     // 此前 `names = await store.tables()`（写路径：PG/MySQL/SQLite 按类型过滤）与
@@ -402,6 +406,6 @@ export async function storeCommand(argv: string[]): Promise<number> {
     allWarnings.length === 0
       ? { field_notes: storeFieldNotes() }
       : { field_notes: storeFieldNotes(), warnings: allWarnings })
-  } catch (e) { return thrownToExit(e, profileFlag, backendFlag) } finally { await store.close() }
+  } catch (e) { return thrownToExit(e, profileFlag, backendFlag, config.path) } finally { await store.close() }
 }
 

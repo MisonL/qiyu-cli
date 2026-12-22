@@ -97,6 +97,10 @@ describe('stats fields', () => {
     expect(String(e.message), '不得回显 view 定义里的底表名').not.toMatch(/aux_tbl/)
     expect(String(e.hint)).toMatch(/qiyu store init/)
     expect(String(e.hint)).toMatch(/qiyu sync run/)
+    // Claude recheck28 P2-2：修法与迁移层同源，措辞按库的形态给（这里是文件库）
+    expect(String(e.hint)).toContain('请先人工处理该对象（改名或删除）')
+    expect(String(e.hint)).toContain('先备份旧库文件，再把 --db 换成新的数据库文件路径跑')
+    expect(String(e.hint)).not.toContain('在服务端新建一个空库')
   })
 
   it('daily_overview：observed 的 rows_present/minus_one/nulls/min/max 与合成 payload 一致', async () => {

@@ -19,8 +19,7 @@ import { DB_PATH_HELP, parseStoreFlags } from './store-flags.js'
 import {
   ok, fail, usageFail, sanitizeControlChars, describeArgs, setPretty, syncRunCommand,
   dbTablesCommand, dbDescribeCommand, querySqlCommand, SQL_ARG_REPLACE_NOTE, metadataTimeoutHint,
-  storeInitCommand,
-  storeLocationFromFlags, storeLocationOf,
+  storeLocationFromFlags, storeLocationOf, switchDbRebuildHint, NON_BASE_OCCUPIED_ACTION,
 } from '../output.js'
 import { catalogExactNames, catalogObjectKinds, nonBaseObjectOf, nonBaseTypeLabel, sameNameUnder } from './store-precheck.js'
 import type { BackendName } from '../store/types.js'
@@ -481,10 +480,7 @@ async function statsFields(argv: string[]): Promise<number> {
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
         message: `数据库中同名对象不是基表：${table}（${nonBaseTypeLabel(nonBase)}，本命令未执行它）`,
         hint: `本地同名对象不是基表（${nonBaseTypeLabel(nonBase)}），本命令未执行它。若本 CLI 的表已被同名对象取代：`
-          + '先备份旧库文件，再把 --db 换成新的数据库文件路径跑 '
-          + storeInitCommand('<新路径>', opened.profileFlag, opened.backendFlag) + ' 建库、'
-          + syncRunCommand('<新路径>', opened.profileFlag, opened.backendFlag) + ' 重新拉取（把 <新路径> 整段替换成新路径，'
-          + '不要指回出问题的文件）',
+          + switchDbRebuildHint(opened.dbPath, NON_BASE_OCCUPIED_ACTION, opened),
       })
     }
     if (!exists) {

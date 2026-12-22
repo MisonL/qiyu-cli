@@ -21,7 +21,8 @@
 //   · store_not_initialized 的 hint 按**成因**分流（spec §九 + 架构审查 F1）：`sync run`
 //     首跑虽会自动建库，但「初始化存储」的最小命令是 store init —— 只对「不存在 / 空库」
 //     成立；「路径不是 DuckDB 文件」「他人库（有表无 schema_version）」「依赖未安装」跑
-//     store init 会再次失败，必须指换 --db 路径 / 装依赖，否则 Agent 进
+//     store init 会再次失败，必须指「换一个 --db」（他人库按库形态给新文件路径或新连接串）
+//     或装依赖，否则 Agent 进
 //     store init → sync 死循环（同步侧的 storeInitFail 保留底层 hint 是同一裁定）。
 // 输出键一律下划线命名（spec §七：range_status / gaps_count / local_rows /
 // expected_from_api / state_windows_consistent）——本仓 Agent 契约的统一形态。
@@ -48,7 +49,7 @@ import { TABLES, tableByName } from '../store/schema.js'
 import { resolveCredentialsUsingFile, currentCredentialEnv } from './credentials-source.js'
 import {
   ok, fail, usageFail, failFromTagged, sanitizeControlChars, setPretty, describeArgs,
-  syncRunCommand, storeInitCommand, storeLocationOf, dbTablesCommand,
+  syncRunCommand, storeLocationOf, dbTablesCommand, switchDbRebuildHint, NON_BASE_OCCUPIED_ACTION,
   querySqlCommand, SQL_ARG_REPLACE_NOTE, storeLocationFromFlags,
   withDbArgContract,
 } from '../output.js'
@@ -295,7 +296,7 @@ async function openRo(
   let store: Store
   try {
     store = await openStore(config, 'ro')
-  } catch (e) { return { code: thrownToExit(e, profileFlag, backendFlag) } }
+  } catch (e) { return { code: thrownToExit(e, profileFlag, backendFlag, config.path) } }
   try {
     // ⚠️ 与 `store status` / `db tables` 同一份对象清单（Codex recheck27 F1）：`store.tables()`
     // 在 PG/MySQL/SQLite 上是按类型过滤的写路径清单，view 占名会被判成「缺表」。
@@ -319,7 +320,7 @@ async function openRo(
     return { store }
   } catch (e) {
     try { await store.close() } catch { /* 清理错误不掩盖原异常 */ }
-    return { code: thrownToExit(e, profileFlag, backendFlag) }
+    return { code: thrownToExit(e, profileFlag, backendFlag, config.path) }
   }
 }
 
@@ -399,7 +400,7 @@ async function syncStatus(argv: string[]): Promise<number> {
     })
     return ok({ tasks: tasksOut }, { field_notes: statusFieldNotes() })
   } catch (e) {
-    return thrownToExit(e, resolved.profileFlag, resolved.backendFlag)
+    return thrownToExit(e, resolved.profileFlag, resolved.backendFlag, resolved.config.path)
   } finally {
     await store.close()
   }
@@ -612,7 +613,7 @@ async function syncCoverage(argv: string[]): Promise<number> {
       last_synced_at: st.lastSyncedAt,
     }, { warnings, field_notes: coverageFieldNotes() })
   } catch (e) {
-    return thrownToExit(e, opened.profileFlag, opened.backendFlag)
+    return thrownToExit(e, opened.profileFlag, opened.backendFlag, opened.dbPath)
   } finally {
     await session.close()
   }
@@ -715,10 +716,8 @@ async function syncVerify(argv: string[]): Promise<number> {
           detail: withDbArgContract(`本地 ${t.table} 不是基表（${nonBaseTypeLabel(nonBase)}），未做行数核对 —— 执行它的主体会读到`
             + '错误数据或直接失败，所以「无法核对」不等于一致。用 `' + dbTablesCommand(loc)
             + '` 确认该名字实际是什么对象（非基表会在 meta.warnings 点名）；若本 CLI 的表已被'
-            + '同名对象取代：先备份旧库文件，再把 --db 换成新的数据库文件路径跑 '
-            + storeInitCommand('<新路径>', resolved.profileFlag, resolved.backendFlag) + ' 建库、'
-            + syncRunCommand('<新路径>', resolved.profileFlag, resolved.backendFlag) + ' 重新拉取'
-            + '（把 <新路径> 整段替换成新路径，不要指回出问题的文件）'),
+            + '同名对象取代：'
+            + switchDbRebuildHint(resolved.path, NON_BASE_OCCUPIED_ACTION, resolved)),
         })
       }
       if (st === undefined) {
@@ -774,7 +773,7 @@ async function syncVerify(argv: string[]): Promise<number> {
     const hasDrift = tasksOut.some((t) => (t.drift as DriftEntry[]).length > 0)
     return hasDrift ? 1 : code
   } catch (e) {
-    return thrownToExit(e, resolved.profileFlag, resolved.backendFlag)
+    return thrownToExit(e, resolved.profileFlag, resolved.backendFlag, resolved.config.path)
   } finally {
     await store.close()
   }

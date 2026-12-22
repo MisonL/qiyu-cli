@@ -27,6 +27,7 @@ import { mapSqliteKindRows, readColumnsSql, readObjectsSql, readTableNamesSql, s
 import type { BackendName } from '../store/types.js'
 import { sameObjectName, sameNameUnder, nonBaseObjects, nonBaseObjectOf, nonBaseTypeLabelOf } from '../store/object-kinds.js'
 import type { ObjectKind } from '../store/object-kinds.js'
+import { notCliCreatedHint } from '../store/foreign.js'
 import { missingTableCauses } from '../query/errors.js'
 import { MAX_ROW_LIMIT } from '../query/sandbox.js'
 import { isObjectDefinitionFailure } from '../query/sandbox-sqlite.js'
@@ -459,7 +460,7 @@ export function schemaVersionMissing(
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
         message: `目标数据库不是本 CLI 创建的（schema_version 表缺少 version 列，`
           + `实际列：${versionColumns.join('、')}）：${displayStorePath(path)}`,
-        hint: '目标数据库不是本 CLI 创建的，请换 --db 路径',
+        hint: notCliCreatedHint(path),
       }
     }
     return null
@@ -468,7 +469,7 @@ export function schemaVersionMissing(
     code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
     message: `数据库结构不完整（缺表）：${displayStorePath(path)}`,
     hint: names.length > 0
-      ? '目标数据库不是本 CLI 创建的，请换 --db 路径'
+      ? notCliCreatedHint(path)
       : '空库（无任何表）。请先运行：' + storeInitCommand(path, undefined, backendFlag),
   }
 }

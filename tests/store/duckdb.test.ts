@@ -4931,7 +4931,7 @@ describe('duckdb —— init 与关闭', () => {
     await expect(s.init()).rejects.toMatchObject({
       kind: 'store_not_initialized',
       message: expect.stringMatching(/不是本 CLI 创建|alien/),
-      hint: expect.stringMatching(/请换 --db 路径/),
+      hint: expect.stringMatching(/换一个 --db/),
     })
     await s.close()
   })

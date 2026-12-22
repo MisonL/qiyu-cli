@@ -804,7 +804,7 @@ describe('query --sql · 参数与错误分派（spec §十一）', () => {
     // 合法 DuckDB 但没跑过本 CLI 的迁移：`SELECT 1` 在沙箱里能跑，但 masked 的语义
     // 建立在本 CLI 的 PII 列集上 —— 必须拒绝。但「缺表」有两大类成因：
     //   · 空库（零表）→ store init 可补建；
-    //   · 他人库（有表无 schema_version）→ store init 会再次失败，需换 --db 路径。
+    //   · 他人库（有表无 schema_version）→ store init 会再次失败，需换一个 --db。
     const mod = (await import('@duckdb/node-api')) as unknown as {
       DuckDBInstance: {
         create: (p: string, o?: unknown) => Promise<{
@@ -837,7 +837,7 @@ describe('query --sql · 参数与错误分派（spec §十一）', () => {
     expect(e.kind).toBe('store_not_initialized')
     expect(String(e.message)).toMatch(/缺表/)
     expect(String(e.hint)).not.toMatch(/store init/)
-    expect(String(e.hint)).toMatch(/换 --db 路径/)
+    expect(String(e.hint)).toMatch(/换一个 --db/)
   })
 
   it('库不存在 → store_not_initialized 退出码 1 + hint 指 store init', async () => {
@@ -1303,6 +1303,12 @@ describe('query --table · 成功路径（spec §六/§十）', () => {
     expect(String(e.message), '不得回显 view 定义里的底表名').not.toMatch(/aux_tbl/)
     expect(String(e.hint), '恢复动作：换新路径重建 + sync run').toMatch(/qiyu store init/)
     expect(String(e.hint)).toMatch(/qiyu sync run/)
+    // Claude recheck28 P2-2：与迁移层同一族修法（先人工处理该对象，再换库），
+    // 措辞按库的形态给 —— 文件库说文件、不说服务端建库，且占位符带替换契约
+    expect(String(e.hint)).toContain('请先人工处理该对象（改名或删除）')
+    expect(String(e.hint)).toContain('先备份旧库文件，再把 --db 换成新的数据库文件路径跑')
+    expect(String(e.hint)).toContain('把 <新路径> 整段替换成新的 --db 取值')
+    expect(String(e.hint)).not.toContain('在服务端新建一个空库')
   })
 
   it('库漂移（声明表整个被删）→ store_not_initialized 退出码 1，不再伪装成拼写错误（场景 F1）', async () => {

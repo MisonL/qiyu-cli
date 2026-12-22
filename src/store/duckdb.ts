@@ -16,7 +16,7 @@ import { MIGRATIONS, TABLES, ddlFor, tableByName, declaredNameUnder, type TableD
 import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, nonBaseClaimError, recoveryOf, type ObjectKind, type TablePresence } from './object-kinds.js'
 import { DUCKDB_OBJECT_KINDS_SQL } from './catalog.js'
 import { planUpsert, upsertSql, upsertParams } from './upsert.js'
-import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
+import { foreignStoreMessage, notCliCreatedHint, type StoreIdentity } from './foreign.js'
 import { retryWithBackoff, isLockError, isModuleNotFound, lockHolderInfo } from './retry.js'
 import type { QueryResult, Store, StoreConfig, StoreMode, WriteTx } from './types.js'
 
@@ -1446,7 +1446,7 @@ export async function createDuckDbStore(cfg: StoreConfig, mode: StoreMode, deps:
         const err = new Error(foreignStoreMessage({ kinds }, cfg.path, latest)
           ?? `目标数据库不是本 CLI 创建的：${cfg.path}`)
         ;(err as { kind?: string }).kind = 'store_not_initialized'
-        ;(err as { hint?: string }).hint = NOT_CLI_CREATED_HINT
+        ;(err as { hint?: string }).hint = notCliCreatedHint(cfg.path)
         throw err
       }
       // ⚠️ 「有 schema_version」不是身份证明（2026-11-14，历史审查 PR#4 复核）：实测造一个
@@ -1457,7 +1457,7 @@ export async function createDuckDbStore(cfg: StoreConfig, mode: StoreMode, deps:
         if (foreign !== null) {
           const err = new Error(foreign)
           ;(err as { kind?: string }).kind = 'store_not_initialized'
-          ;(err as { hint?: string }).hint = NOT_CLI_CREATED_HINT
+          ;(err as { hint?: string }).hint = notCliCreatedHint(cfg.path)
           throw err
         }
       }

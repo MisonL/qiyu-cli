@@ -391,36 +391,58 @@ export interface RecoveryFlags {
  *     可备份，PG 的库还可能装着别的 schema 的业务表；
  *   · postgres 另有 `search_path` 替代方案，mysql 没有（同一裁决见 `query/errors.ts` 的
  *     `missingTableCauses`）；
- *   · 先给**人工处理该对象**这条首选，再给换库重建；
+ *   · 两个入口：`switchDbRebuildHint` 先给「人工处理该对象」这条首选、再给换库重建；
+ *     `rebuildDbHint` 只给换库重建（通用执行期错误出口，没有首选动作可点名）；
  *   · 重建命令一律经 `storeInitCommand` / `syncRunCommand` 渲染，带本次显式来源的
  *     --profile/--backend（裸命令会落默认档/默认后端，见 tests/store-hint-selection 的
  *     「恢复命令的漂移守卫」）；
  *   · 占位符随文案给出替换契约（同 DB_ARG_REPLACE_NOTE 的先例）。
  *
- * @param path   本次解析出的库（文件路径或连接串）—— **只用于分岔措辞，不回显**
+ * @param path   本次解析出的库（文件路径或连接串）—— **只用于分岔措辞，不回显**；
+ *               调用点拿不到时传 `undefined`，措辞退回「两种都点名」（不能说「备份旧库文件」——
+ *               对连接串不成立；也不能说「在服务端建库」—— 对文件库不成立）
  * @param action 首选人工动作（「请先」后直接接的内容）
  * @param note   追加在修法后的补充句（如「不要删掉现在这个库」）
  */
 export function switchDbRebuildHint(
-  path: string, action: string, flags: RecoveryFlags = {}, note?: string,
+  path: string | undefined, action: string, flags: RecoveryFlags = {}, note?: string,
 ): string {
-  const lead = `请先${action}，或换一个 --db 重建`
-  // 换库与原地重建一样丢本地历史（Codex recheck27 复审 P3-3 的同一条理由）—— 各分支都说。
-  const lost = '（新库里不会带过去未声明表与超出 API 回补窗口的本地历史 —— 切换前先备份原库）'
-  const tail = note === undefined ? '' : '；' + note
+  return `请先${action}，或换一个 --db 重建`
+    + rebuildSteps(path, flags) + (note === undefined ? '' : '；' + note)
+}
+
+/** 同 `switchDbRebuildHint`，但没有「先人工处理」这条首选动作可点名（通用执行期错误出口）。 */
+export function rebuildDbHint(
+  path: string | undefined, flags: RecoveryFlags = {}, note?: string,
+): string {
+  return '换一个 --db 重建' + rebuildSteps(path, flags) + (note === undefined ? '' : '；' + note)
+}
+
+/** 「同名非基表对象占位」的首选人工动作（迁移层与命令层同一说法）。 */
+export const NON_BASE_OCCUPIED_ACTION = '人工处理该对象（改名或删除）'
+
+/** 两个入口共用的「换一个 --db 重建」后半段（按库形态分岔 + 渲染命令 + 替换契约）。 */
+function rebuildSteps(path: string | undefined, flags: RecoveryFlags): string {
   const cmd = (placeholder: string): string => storeInitCommand(placeholder, flags.profileFlag, flags.backendFlag)
     + ' 建库、' + syncRunCommand(placeholder, flags.profileFlag, flags.backendFlag) + ' 重新拉取'
-  if (isSqlUri(path)) {
+  // 换库与原地重建一样丢本地历史（Codex recheck27 复审 P3-3 的同一条理由）—— 各分支都说。
+  const lost = '（新库里不会带过去未声明表与超出 API 回补窗口的本地历史 —— 切换前先备份原库）'
+  if (path !== undefined && isSqlUri(path)) {
     const alt = isPostgresUri(path)
       ? '（或把连接串的 search_path 指到另一个 schema —— 本 CLI 没有独立的 --schema 开关）'
       : ''
-    return `${lead}：在服务端新建一个空库${alt}，再把 --db 换成新库的连接串跑 `
+    return `：在服务端新建一个空库${alt}，再把 --db 换成新库的连接串跑 `
       + cmd(REBUILD_CONN_PLACEHOLDER)
-      + `（把 ${REBUILD_CONN_PLACEHOLDER} 整段替换成新连接串，不要指回原库）` + lost + tail
+      + `（把 ${REBUILD_CONN_PLACEHOLDER} 整段替换成新连接串，不要指回原库）` + lost
   }
-  return `${lead}：先备份旧库文件，再把 --db 换成新的数据库文件路径跑 `
+  if (path === undefined) {
+    return '（文件后端换新文件、服务端库换新库或连接串；切换前先备份原库）：'
+      + cmd(REBUILD_DB_ARG_PLACEHOLDER)
+      + `（把 ${REBUILD_DB_ARG_PLACEHOLDER} 整段替换成新的 --db 取值，不要指回出问题的库）` + lost
+  }
+  return '：先备份旧库文件，再把 --db 换成新的数据库文件路径跑 '
     + cmd(REBUILD_DB_ARG_PLACEHOLDER)
-    + `（把 ${REBUILD_DB_ARG_PLACEHOLDER} 整段替换成新的 --db 取值，不要指回出问题的库）` + lost + tail
+    + `（把 ${REBUILD_DB_ARG_PLACEHOLDER} 整段替换成新的 --db 取值，不要指回出问题的库）` + lost
 }
 
 /** 命令参数用：含密码的连接串 → 占位符；其余原样。 */

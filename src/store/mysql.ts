@@ -23,7 +23,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { MIGRATIONS, tableByName, declaredNameUnder, type MigrationExec, type TableDef } from './schema.js'
 import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, nonBaseClaimError, recoveryOf, type ObjectKind, type TablePresence } from './object-kinds.js'
 import { MYSQL_OBJECT_KINDS_SQL, MYSQL_SV_COLUMNS_SQL, exactFromLowerCaseTableNames, MYSQL_LOWER_CASE_TABLE_NAMES_SQL } from './catalog.js'
-import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
+import { foreignStoreMessage, notCliCreatedHint, type StoreIdentity } from './foreign.js'
 import { planUpsert, assertUpsertRows, type UpsertPlan } from './upsert.js'
 import { isModuleNotFound } from './retry.js'
 import { redactConnString, uriHasQueryKey } from '../core/db-uri.js'
@@ -622,7 +622,7 @@ export async function createMysqlStore(cfg: StoreConfig, mode: StoreMode, deps: 
         if (foreign !== null) {
           const err = new Error(foreign)
           ;(err as { kind?: string }).kind = 'store_not_initialized'
-          ;(err as { hint?: string }).hint = NOT_CLI_CREATED_HINT
+          ;(err as { hint?: string }).hint = notCliCreatedHint(cfg.path)
           throw err
         }
         const hasSv = findSchemaVersionKind(await readKinds(), await quotedExactTableNames()) !== undefined

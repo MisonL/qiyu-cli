@@ -11,7 +11,7 @@
 // 原始值）：本机环境实测「从长串切出来/拼出来的短串」与一个独立短串即使码点相同也
 // `===` 为 false（`'区域/华东/售后'.split('/')[1] === '华东'`；成因未定位）。
 // `indexOf` 返回**数字**、算术比较可靠。SQL 侧只做 `"name" = ?` 精确匹配（实测可靠）。
-import { fail } from '../output.js'
+import { fail, switchDbRebuildHint, NON_BASE_OCCUPIED_ACTION } from '../output.js'
 import { displayStorePath } from '../core/db-uri.js'
 import { missingTableCauses } from '../query/errors.js'
 import type { SandboxSession } from '../query/sandbox.js'
@@ -88,7 +88,7 @@ export async function requireBaseTables(
         code: 'store_not_initialized', kind: 'store_not_initialized', retryable: false,
         message: `数据库中同名对象不是基表：${table}（${nonBaseTypeLabel(nonBase)}，本命令未执行它）`,
         hint: `本地同名对象不是基表（${nonBaseTypeLabel(nonBase)}），本命令未执行它。若本 CLI 的表已被同名对象取代：`
-          + '先备份旧库文件，再用 --db 指向新的数据库文件路径重建并重新同步（见 qiyu store init / sync run 帮助）',
+          + switchDbRebuildHint(opened.dbPath, NON_BASE_OCCUPIED_ACTION, opened),
       })
     }
     if (!kinds.some((r) => sameNameUnder(exact, String(r.table_name), table))) {

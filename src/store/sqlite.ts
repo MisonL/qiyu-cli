@@ -39,7 +39,7 @@ import { realpathSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { MIGRATIONS, ddlFor, tableByName, declaredNameUnder, type MigrationExec, type TableDef } from './schema.js'
 import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, nonBaseClaimError, recoveryOf, type ObjectKind, type TablePresence } from './object-kinds.js'
-import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
+import { foreignStoreMessage, notCliCreatedHint, type StoreIdentity } from './foreign.js'
 import { SQLITE_OBJECT_KINDS_SQL, SQLITE_SV_COLUMNS_SQL, mapSqliteKindRows } from './catalog.js'
 import { planUpsert, upsertSql, upsertParams, assertUpsertRows } from './upsert.js'
 import { isModuleNotFound } from './retry.js'
@@ -622,7 +622,7 @@ export async function createSqliteStore(
           // 判据与文案来自 store/foreign.ts（已含路径），这里只补 kind/hint。
           const err = new Error(foreign)
           ;(err as { kind?: string }).kind = 'store_not_initialized'
-          ;(err as { hint?: string }).hint = NOT_CLI_CREATED_HINT
+          ;(err as { hint?: string }).hint = notCliCreatedHint(cfg.path)
           throw err
         }
         const hasSv = findSchemaVersionKind(sqliteObjectKinds(), false) !== undefined
@@ -631,7 +631,7 @@ export async function createSqliteStore(
         // 版本列不是整数（外来库混入文本）：manifest 指纹已在 foreignStore 判过，这里防御。
         if (sv.storageType !== 'integer' && sv.storageType !== 'null') {
           throw Object.assign(new Error(`目标数据库不是本 CLI 创建的（schema_version 的 version 列存储类型是 ${sv.storageType}）：${cfg.path}`),
-            { kind: 'store_not_initialized', hint: NOT_CLI_CREATED_HINT })
+            { kind: 'store_not_initialized', hint: notCliCreatedHint(cfg.path) })
         }
         return Number(sv.value ?? 0)
       })

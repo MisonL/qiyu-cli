@@ -16,7 +16,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { MIGRATIONS, ddlFor, tableByName, declaredNameUnder, type MigrationExec, type TableDef } from './schema.js'
 import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, nonBaseClaimError, recoveryOf, type ObjectKind, type TablePresence } from './object-kinds.js'
-import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
+import { foreignStoreMessage, notCliCreatedHint, type StoreIdentity } from './foreign.js'
 import { pinPostgresSearchPath } from '../core/pg-session.js'
 import { PG_OBJECT_KINDS_SQL, PG_SV_COLUMNS_SQL } from './catalog.js'
 import { planUpsert, upsertSql, upsertParams, assertUpsertRows } from './upsert.js'
@@ -539,7 +539,7 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
         if (foreign !== null) {
           const err = new Error(foreign)
           ;(err as { kind?: string }).kind = 'store_not_initialized'
-          ;(err as { hint?: string }).hint = NOT_CLI_CREATED_HINT
+          ;(err as { hint?: string }).hint = notCliCreatedHint(cfg.path)
           throw err
         }
         const hasSv = findSchemaVersionKind(await readKinds(), true) !== undefined

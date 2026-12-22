@@ -1368,6 +1368,12 @@ describe('sync verify', () => {
     expect(t.local_rows, 'view 没被计数，就不能报一个行数').toBeNull()
     const drift = t.drift as Array<Record<string, unknown>>
     expect(drift.map((d) => d.kind)).toContain('not_base_table')
+    // Claude recheck28 P2-2：这条 detail 的修法必须与迁移层同源（此前自己写了一份
+    // 「先备份旧库文件…新的数据库文件路径」，对 postgres / mysql 不成立）
+    const nb = drift.find((d) => d.kind === 'not_base_table')!
+    expect(String(nb.detail)).toContain('请先人工处理该对象（改名或删除）')
+    expect(String(nb.detail)).toContain("qiyu store init --db '<新路径>'")
+    expect(String(nb.detail)).toContain('把 <新路径> 整段替换成新的 --db 取值')
     // 报文本体不得回显 view 定义里的底层对象名（那是外部字节，不是本命令的成因）
     expect(out).not.toMatch(/aux_tbl/)
   })

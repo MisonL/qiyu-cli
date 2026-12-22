@@ -554,7 +554,7 @@ describe('db tables', () => {
     expect(e.kind).toBe('store_not_initialized')
     expect(e.hint).toMatch(/store init/)
 
-    // 他人库（有表、无 schema_version）→ hint 指换 --db 路径
+    // 他人库（有表、无 schema_version）→ hint 指换一个 --db（不给 store init）
     const alien = join(dir, 'alien-tables.db')
     const inst = await mod.DuckDBInstance.create(alien)
     const conn = await inst.connect()
@@ -565,7 +565,7 @@ describe('db tables', () => {
     expect(await dbCommand(['tables', '--db', alien])).toBe(1)
     e = errorOf()
     expect(e.kind).toBe('store_not_initialized')
-    expect(e.hint).toMatch(/换 --db 路径/)
+    expect(e.hint, '他人库必须指「换一个 --db」（recheck28 P2-2 后的现行措辞）').toMatch(/换一个 --db/)
   })
 })
 
@@ -900,7 +900,7 @@ describe('db describe', () => {
     expect(await dbCommand(['describe', 'sessions', '--db', alien])).toBe(1)
     e = errorOf()
     expect(e.kind).toBe('store_not_initialized')
-    expect(e.hint).toMatch(/换 --db 路径/)
+    expect(e.hint, '他人库必须指「换一个 --db」（recheck28 P2-2 后的现行措辞）').toMatch(/换一个 --db/)
   })
 
   itBound('--help 不接受额外参数（describe --help --bogus → usage 2）', async () => {

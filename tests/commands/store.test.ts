@@ -439,7 +439,7 @@ describe('store status', () => {
     let e = JSON.parse(out).error
     expect(e.kind).toBe('store_not_initialized')
     expect(e.hint).toMatch(/store init/)
-    // 他人库（有表、无 schema_version）→ 「请换 --db 路径」
+    // 他人库（有表、无 schema_version）→ 「请换一个 --db」（连接串没有路径可换）
     const alien = join(dir, 'alien.db')
     const inst2 = await mod.DuckDBInstance.create(alien) as { connect: () => Promise<{ run: (sql: string) => Promise<unknown>; closeSync: () => void }>; closeSync: () => void }
     const conn = await inst2.connect()
@@ -449,7 +449,7 @@ describe('store status', () => {
     out = ''
     expect(await storeCommand(['status', '--db', alien])).toBe(1)
     e = JSON.parse(out).error
-    expect(e.hint).toMatch(/换 --db 路径/)
+    expect(e.hint, '现行措辞：换一个 --db（recheck28 P2-2）').toMatch(/换一个 --db/)
 
     // 2026-11-14（历史审查 PR#4 复核）：有 `schema_version`、但 schema_version 缺 version 列
     // 的库此前会落 internal「备份重建」—— 假归因（它不是损坏缓存，只是别人的库）。
@@ -463,7 +463,7 @@ describe('store status', () => {
     expect(await storeCommand(['status', '--db', fakeSv])).toBe(1)
     e = JSON.parse(out).error
     expect(e.kind, '缺 version 列是「不是本 CLI 的库」，不是损坏').toBe('store_not_initialized')
-    expect(e.hint).toMatch(/换 --db 路径/)
+    expect(e.hint, '现行措辞：换一个 --db（recheck28 P2-2）').toMatch(/换一个 --db/)
   })
 
   it('Unicode 大小写折叠不算同名：基表 tickets 与 "ticKets" view 共存时基表照常计数（CodeRabbit PR#76 第二轮）', async () => {
@@ -554,7 +554,7 @@ describe('store status', () => {
     const e = JSON.parse(out).error
     expect(e.message, '不得报成「数据库结构不完整（缺表）」').not.toMatch(/缺表/)
     expect(e.message, '按列判：缺少 version 列').toMatch(/version 列/)
-    expect(e.hint, '它是他人库 → 换 --db 路径').toMatch(/换 --db 路径/)
+    expect(e.hint, '它是他人库 → 换一个 --db').toMatch(/换一个 --db/)
   })
 })
 

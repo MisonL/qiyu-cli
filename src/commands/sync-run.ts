@@ -330,7 +330,7 @@ function storeInitFail(e: unknown, path: string, backendFlag?: string): number {
       hint,
     })
   }
-  return thrownToExit(e, undefined, backendFlag)
+  return thrownToExit(e, undefined, backendFlag, path)
 }
 
 /** sync run 的完整编排（从 flags/env 到退出码）。返回值即命令退出码。 */
@@ -727,7 +727,7 @@ export async function runSyncRun(argv: string[]): Promise<number> {
     }
     return allFailed ? 1 : code
   } catch (e) {
-    return thrownToExit(e, resolved.profileFlag, resolved.backendFlag)
+    return thrownToExit(e, resolved.profileFlag, resolved.backendFlag, resolved.config.path)
   } finally {
     // openStore 之前的失败（resolveStoreConfig/凭证/flag）已在更早的 return 处理，
     // 不会进这里；走到本 finally 时 store 可能仍为 undefined（openStore 自身抛错）。

@@ -303,6 +303,14 @@ describe('resolve —— 用法与存储边界', () => {
     expect(await resolveCommand(['--name', 'u001', ...DB()])).toBe(1)
     expect(errorOf().kind).toBe('store_not_initialized')
     expect(String(errorOf().message)).toContain('不是基表')
+    // Claude recheck28 P2-2：这里的修法必须与迁移层同源 —— 先给人工处理该对象，再给
+    // 经渲染器带出的重建命令；此前这条只写「重建并重新同步（见 qiyu store init / sync run
+    // 帮助）」，是一句没有可执行命令的散文。
+    const h = String(errorOf().hint)
+    expect(h).toContain('请先人工处理该对象（改名或删除）')
+    expect(h).toContain("qiyu store init --db '<新路径>'")
+    expect(h).toContain("qiyu sync run --db '<新路径>'")
+    expect(h).toContain('把 <新路径> 整段替换成新的 --db 取值')
   })
 
   it('图例覆盖解析目标的每个叶子（客服与组两条形态都真跑）', async () => {

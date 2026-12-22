@@ -220,6 +220,29 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
     expect(String(env2['hint'] ?? '')).toContain('请先人工改名对齐（把 SYNC_GAPS 改成 sync_gaps）')
   })
 
+  it('命令层的占名修法按库形态给措辞：连接串库不得拿到「备份旧库文件」（Claude recheck28 P2-2）', async () => {
+    // 声明表被同名 view 顶掉时，`query --table` 的 hint 与迁移层必须同一族修法：
+    // 先给人工处理该对象，再给**按库形态**的重建命令（此前四处命令出口一律写文件型措辞，
+    // 对 mysql:// 连接串不成立 —— 没有本地文件可备份）。
+    const url = await fresh()
+    expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })
+    const c = await admin(url)
+    await c.query('DROP TABLE `tickets`')
+    await c.query('CREATE VIEW `tickets` AS SELECT 1 AS id')
+    await c.end()
+    out = ''; err = ''
+    expect(await queryCommand(['--table', 'tickets', '--backend', 'mysql', '--db', url])).toBe(1)
+    const env = parse(out).error as Record<string, unknown>
+    expect(env['code']).toBe('store_not_initialized')
+    const h = String(env['hint'] ?? '')
+    expect(h).toContain('请先人工处理该对象（改名或删除）')
+    expect(h).toContain('在服务端新建一个空库，再把 --db 换成新库的连接串跑')
+    expect(h).toContain('把 <新连接串> 整段替换成新连接串')
+    expect(h).toContain('--backend mysql 建库')
+    expect(h, '连接串库里不得出现文件型措辞').not.toContain('库文件')
+    expect(h, 'MySQL 没有 search_path 这层可选范围').not.toContain('search_path')
+  })
+
   it('读沙箱：真查询 + 拒绝集（多语句/DDL/EXPLAIN ANALYZE/OUTFILE）', async () => {
     const url = await fresh()
     expect(await cmd(() => storeCommand(['init', '--backend', 'mysql', '--db', url]))).toMatchObject({ ok: true })

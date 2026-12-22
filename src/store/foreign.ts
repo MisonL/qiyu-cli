@@ -9,6 +9,7 @@
 // 且文案必须逐字一致 —— 复制两份就是下一次「同一坏库两个后端两种结论」的种子。
 // 两个后端各自把目录数据映射成 `StoreIdentity`，判定与文案只在这里发生。
 import { isBaseTable, sameObjectName, findSchemaVersionKind, type ObjectKind } from './object-kinds.js'
+import { isSqlUri, isPostgresUri } from '../core/db-uri.js'
 
 /** 后端无关的库身份快照（两个后端各自从自己的目录表取）。 */
 export interface StoreIdentity {
@@ -24,8 +25,29 @@ export interface StoreIdentity {
   svVersionType?: string
 }
 
-/** 他人库错误的统一 hint（换路径，而不是引导去 init —— init 会再次拒绝）。 */
-export const NOT_CLI_CREATED_HINT = '目标数据库不是本 CLI 创建的，请换 --db 路径'
+/**
+ * 他人库错误的统一 hint（**唯一渲染点**）：换库，而不是引导去 `store init` —— init 对
+ * 他人库会再次拒绝（引导过去 = 死循环，`tests/store-precheck-single-source.test.ts` 钉着）。
+ *
+ * 措辞按库的形态分岔（Claude recheck28 P2-2）：此前一律写「请换 --db **路径**」，对
+ * `postgres://` / `mysql://` 说不上话 —— 那里的 `--db` 是连接串，没有路径可换；
+ * PG 还有把 `search_path` 指到另一个 schema 这条退路，MySQL 没有（同一裁决见
+ * `query/errors.ts` 的 `missingTableCauses`）。
+ *
+ * ⚠️ 不说「备份」：他人库不是损坏的缓存，让人先备份自己的文件会误导成因
+ * （`tests/store-precheck-single-source.test.ts` 的反例钉着这一点）。
+ */
+export function notCliCreatedHint(path: string | undefined): string {
+  const lead = '目标数据库不是本 CLI 创建的，请换一个 --db'
+  if (path !== undefined && isSqlUri(path)) {
+    const alt = isPostgresUri(path) ? '（或把连接串的 search_path 指向另一个 schema）' : ''
+    return `${lead}：在服务端新建一个空库${alt}，再把 --db 换成新库的连接串`
+  }
+  if (path === undefined) {
+    return `${lead}（文件后端换新文件、postgres / mysql 换新库或连接串）`
+  }
+  return `${lead}，指向新的数据库文件路径（旧文件留着排查，不要指回它）`
+}
 
 export function foreignStoreMessage(
   id: StoreIdentity, path: string, latest: number, quotedExact = false,
