@@ -18,7 +18,7 @@ import { MIGRATIONS, ddlFor, tableByName, declaredNameUnder, type MigrationExec,
 import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, nonBaseClaimError, recoveryOf, type ObjectKind, type TablePresence } from './object-kinds.js'
 import { foreignStoreMessage, notCliCreatedHint, type StoreIdentity } from './foreign.js'
 import { pinPostgresSearchPath } from '../core/pg-session.js'
-import { PG_OBJECT_KINDS_SQL, PG_SV_COLUMNS_SQL } from './catalog.js'
+import { PG_OBJECT_KINDS_SQL, PG_RELATION_CLAIMS_SQL, PG_SV_COLUMNS_SQL } from './catalog.js'
 import { planUpsert, upsertSql, upsertParams, assertUpsertRows } from './upsert.js'
 import { isModuleNotFound } from './retry.js'
 import { translatePlaceholders } from '../core/placeholders.js'
@@ -476,6 +476,20 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
   // —— 他人库指纹（与 duckdb/sqlite 同判据，foreign.ts 唯一实现点）——
   const readKinds = async (): Promise<ObjectKind[]> =>
     objectKinds((await doQuery(OBJECT_KINDS_SQL, [])).rows)
+  /**
+   * **迁移/建表专用**的对象清单：`readKinds()` 再并上 `information_schema` 看不见、但会占住
+   * 表名的关系（序列 / 索引 / 分区索引 / 复合类型，Claude recheck28 P3-3，PG 16 实测这四类
+   * 会让 `CREATE TABLE IF NOT EXISTS` 只发 NOTICE 就跳过）。
+   *
+   * ⚠️ 只给占名判据用（`ddl` 与 `tablePresence`），**不要**换成 `readKinds()` 用在
+   * `tables()` / 他人库指纹 / `db tables` 的对象清单上：库里普遍存在别人建的索引与序列，
+   * 把它们算进「库中已有的表」会把正常库判成他人库、把合法空库判成非空（过严判据）。
+   * ⚠️ 不做缓存：迁移是「建一张、再问一次」的循环，缓存会让刚建出来的基表看不见。
+   */
+  const readMigrationKinds = async (): Promise<ObjectKind[]> => [
+    ...await readKinds(),
+    ...objectKinds((await doQuery(PG_RELATION_CLAIMS_SQL, [])).rows),
+  ]
   const readSvColumns = async (svName: string): Promise<string[]> =>
     (await doQuery(SV_COLUMNS_SQL, [svName])).rows.map((r) => String(r['column_name']))
   const readSchemaVersion = async (): Promise<{ count: number; value: string | number | null }> => {
@@ -504,7 +518,7 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
         // 「同名非基表对象占位」时 `CREATE TABLE IF NOT EXISTS` 会**静默跳过**（PG 只发
         // NOTICE；Codex recheck27 F4 实测 init 报 ok 但声明表从没建出来）。判据与文案
         // 已收口到 `object-kinds.ts` 的 `nonBaseClaimError`，四后端同一份（复审 P3-2）。
-        const claimErr = nonBaseClaimError(await readKinds(), t.name, true, recoveryOf(cfg))
+        const claimErr = nonBaseClaimError(await readMigrationKinds(), t.name, true, recoveryOf(cfg))
         if (claimErr !== undefined) throw claimErr
         await doExec(ddlFor(t))
       },
@@ -524,7 +538,7 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
       // quotedExactMatch=true：大小写变体既不是迁移要动的对象，也不能报「不存在」
       // 让迁移继续跑到拷贝才炸 —— 报成冲突才能点名成因。
       tablePresence: async (table: string): Promise<TablePresence> => {
-        return tablePresenceOf(await readKinds(), table, true)
+        return tablePresenceOf(await readMigrationKinds(), table, true)
       },
       // 显式来源旗标（schema.ts 的停手错误渲染重建命令用；recheck28 P2-1/P3-2）。
       recovery: recoveryOf(cfg),

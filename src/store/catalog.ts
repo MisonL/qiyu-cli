@@ -52,6 +52,40 @@ export const PG_OBJECT_KINDS_SQL =
   + "SELECT matviewname AS table_name, 'MATERIALIZED VIEW' AS table_type "
   + 'FROM pg_matviews WHERE schemaname = current_schema()'
 
+/**
+ * PostgreSQL：`information_schema.tables` **看不见、但会占住表名**的关系（Claude recheck28 P3-3）。
+ *
+ * PG 的 `CREATE TABLE IF NOT EXISTS` 按**关系命名空间**判存在，而序列、索引、复合类型都住在
+ * 同一命名空间里 —— 真机实测（PG 16 容器，2026-12-22）：名字被这四类占住时
+ * `CREATE TABLE IF NOT EXISTS tickets` 只发一条 `NOTICE: relation "tickets" already exists,
+ * skipping` 就返回成功，声明表一张没建（与上面物化视图那条同一形态）。而
+ * `information_schema.tables` 只含 relkind r/p/v/f（实测 `p` 分区表报成 BASE TABLE）、
+ * `pg_matviews` 只含 m —— 这四类对
+ * `nonBaseClaimError` / `tablePresenceOf` **完全不可见**，`store init` 报 ok、后续 upsert
+ * 才炸「表不存在」。
+ *
+ * ⚠️ **封闭集合，只列实测会占名的四类**（不是「relkind 不在 r/p/v/f/m」的余集）：
+ *   · `t`（TOAST）在 real PG 16 容器里只出现在 `pg_toast` 命名空间、`p`（分区表）已在
+ *     information_schema 里报成 BASE TABLE、`v`/`m`/`f` 由 `PG_OBJECT_KINDS_SQL` 覆盖；
+ *     大对象**根本没有 pg_class 行**（实测 `lo_create(0)` 之后 `relkind='b'` 仍零行），
+ *     所以名字撞不上，不必列；
+ *   · 判据要随版本核对时改这里，别在调用点补第二条查询（唯一实现点）。
+ *   · 已知未覆盖的一条如实记着：名字被**分区表**（`p`）占住时清单报它是 BASE TABLE，判据
+ *     放行、建表仍会被跳过 —— 但后续写入会撞「列不匹配 / 无分区可用」这类**响亮**错误，
+ *     不是本条要堵的静默形态；要堵它得先测清各 PG 版本的报错口径。
+ *
+ * ⚠️ **只喂迁移层的占名判据**（`postgres.ts` 的 `readMigrationKinds`），**不进**
+ * `doTables()` / 他人库指纹 / `db tables` 的对象清单：索引与序列在任何库里都普遍存在
+ * （外来的 `tickets_pkey` 之类），把它们算成「库中已有表」会把本该正常的空库判成他人库、
+ * 把合法写法判红（过严判据）—— 而占名判据问的是另一个问题：这个名字能不能建出表。
+ */
+export const PG_RELATION_CLAIMS_SQL =
+  'SELECT c.relname AS table_name, CASE c.relkind '
+  + "WHEN 'S' THEN 'SEQUENCE' WHEN 'i' THEN 'INDEX' "
+  + "WHEN 'I' THEN 'PARTITIONED INDEX' WHEN 'c' THEN 'COMPOSITE TYPE' END AS table_type "
+  + 'FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace '
+  + "WHERE n.nspname = current_schema() AND c.relkind IN ('S', 'i', 'I', 'c')"
+
 /** PostgreSQL：schema_version 的列名（当前 schema；表名按**实际对象名**精确匹配 ——
  *  PG 的 information_schema 比较大小写敏感：`table_name = 'schema_version'` 命不中 `SCHEMA_VERSION`，
  *  旧常量还可能给出「缺少 version 列，实际列：（空）」这条**成因错误**的诊断，Codex recheck27 F3）。 */

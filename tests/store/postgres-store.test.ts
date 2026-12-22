@@ -514,3 +514,74 @@ describePg('PostgreSQL 对象清单补物化视图（Codex recheck27 独立评�
     await chk.end()
   })
 })
+
+describePg('PG 占名对象不止 information_schema 那几类（Claude recheck28 P3-3）', () => {
+  // 真机实测（本容器 PG 16，2026-12-22 逐个跑过）：名字被**序列 / 索引 / 分区索引 / 复合类型**
+  // 占住时 `CREATE TABLE IF NOT EXISTS tickets` 只回一条
+  // `NOTICE: relation "tickets" already exists, skipping` 就成功返回，pg_class 里的 relkind
+  // 仍是 S / i / I / c（表没建出来）。而 `information_schema.tables` 对这四类**零行**
+  // （分区索引那条实测 count=0）—— 旧的对象清单看不见它，`store init` 报 ok、后续 upsert 才炸。
+  const OCCUPIERS: Array<{ label: string; type: string; relkind: string; ddl: string[] }> = [
+    { label: '序列', type: 'SEQUENCE', relkind: 'S', ddl: ['CREATE SEQUENCE "tickets"'] },
+    {
+      label: '索引',
+      type: 'INDEX',
+      relkind: 'i',
+      ddl: ['CREATE TABLE "idx_host" (id int)', 'CREATE INDEX "tickets" ON "idx_host" (id)'],
+    },
+    {
+      label: '分区索引',
+      type: 'PARTITIONED INDEX',
+      relkind: 'I',
+      ddl: ['CREATE TABLE "part_host" (a int) PARTITION BY RANGE (a)',
+        'CREATE INDEX "tickets" ON ONLY "part_host" (a)'],
+    },
+    { label: '复合类型', type: 'COMPOSITE TYPE', relkind: 'c', ddl: ['CREATE TYPE "tickets" AS (x int)'] },
+  ]
+  for (const o of OCCUPIERS) {
+    it(`${o.label}占声明表名：迁移必须停手点名，且对象清单不因此多报一张表`, async () => {
+      const { cfg } = await setup()
+      const s = await open(cfg)
+      await s.init()
+      await s.close()
+      const admin = await pgClient(cfg.path)
+      await admin.query('DELETE FROM "schema_version" WHERE "version" > 5')
+      await admin.query('DROP TABLE "tickets"')
+      for (const d of o.ddl) await admin.query(d)
+      // 缺陷的前提也要钉住：旧清单确实看不见这个占名对象（不是修辞）
+      const blind = (await admin.query(
+        'SELECT count(*) AS c FROM information_schema.tables '
+        + "WHERE table_schema = current_schema() AND table_name = 'tickets'",
+      )).rows
+      expect(Number((blind[0] as unknown as Record<string, unknown>)['c']),
+        `information_schema 看得见 ${o.label}，本用例不再是回归样本`).toBe(0)
+      await admin.end()
+
+      const s2 = await open(cfg)
+      const err = await s2.init().then(
+        () => { throw new Error(`init 必须拒绝：${o.label}占名`) },
+        (e: unknown) => e,
+      )
+      expect(String((err as Error).message)).toMatch(/迁移无法建表 tickets/)
+      expect(String((err as Error).message), '要点名占名对象的类型').toContain(`类型 ${o.type}`)
+      expect((err as { kind?: string }).kind).toBe('store_not_initialized')
+      expect(exitCodeOf(err)).toBe(1)
+
+      // 占名对象原样还在（没被换成空表冒充），版本没推进到 6
+      const chk = await pgClient(cfg.path)
+      const k = (await chk.query(
+        'SELECT c.relkind::text AS k FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace '
+        + "WHERE n.nspname = current_schema() AND c.relname = 'tickets'",
+      )).rows
+      expect(k[0]).toEqual({ k: o.relkind })
+      const v = (await chk.query('SELECT MAX(version) AS v FROM "schema_version"')).rows
+      expect(Number((v[0] as unknown as Record<string, unknown>)['v'])).toBe(5)
+      await chk.end()
+
+      // ⚠️ 反向钉住分岔：迁移清单**不外溢**到 `tables()` —— 真库里普遍有别人建的索引与序列，
+      // 把它们算进「库中已有的表」会把正常库判成他人库、把合法空库判成非空（过严判据）。
+      const names = await s2.tables()
+      expect(names, 'tables() 不得把迁移专用的占名对象算成表').not.toContain('tickets')
+    })
+  }
+})
