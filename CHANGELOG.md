@@ -69,7 +69,7 @@
   搜一句不存在的话）。`statGuard` / `storeNotInitializedHint` / `schemaVersionMissing` 的三个
   旗标参数顺序统一为 `(path, profileFlag, backendFlag)`，与 `storeInitCommand` 一致（写反了
   编译器不报错，只会渲染出 `--profile postgres --backend alpha` 这种互换取值）。
-  ⑥ delta2 复评补的三处：`storeInitFail` 的旗标参数顺序也改为 `(profileFlag, backendFlag)`
+  ⑥ delta3 复评补的三处：`storeInitFail` 的旗标参数顺序也改为 `(profileFlag, backendFlag)`
   （全仓最后一对反序旗标）；`session` 的存储错误固定文案里，`qiyu store init` 的散文提及
   补上「同样带本次 --db/档位」限定；`driftFailureFor` 去掉 `loc` 可选参数与裸
   `qiyu store init` 回落（唯一调用点本就恒有定位，`storeLocationOf` 返回类型收窄为恒带 `db`），
