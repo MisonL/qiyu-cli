@@ -295,8 +295,18 @@ describePg('PostgreSQL Store 写路径', () => {
       await admin.query('DELETE FROM "schema_version" WHERE "version" = 10')
       await admin.end()
       const s2 = await open(cfg)
-      await expect(s2.init()).rejects
-        .toThrow(/同名但不是基表的对象 sync_gaps_v10（实际是 sync_gaps_v10，类型 VIEW）/)
+      const e1 = await s2.init().then(() => {
+        throw new Error('init 必须拒绝：同名 view 占住 sync_gaps_v10')
+      }, (e: unknown) => e)
+      expect(String((e1 as Error).message))
+        .toMatch(/同名但不是基表的对象 sync_gaps_v10（实际是 sync_gaps_v10，类型 VIEW）/)
+      // kind 必须挂库状态类（Claude recheck28 P2-1）：裸 Error 会落 thrownToExit 的
+      // internal 兜底 + 文件型 hint，与 errors.md 承诺的 store_not_initialized 成因相反。
+      expect((e1 as { kind?: string }).kind).toBe('store_not_initialized')
+      expect(String((e1 as { hint?: string }).hint ?? ''))
+        .toContain("qiyu store init --db '<新连接串>' 建库、qiyu sync run --db '<新连接串>' 重新拉取")
+      // 连接串库不得拿到文件型措辞（Claude recheck28 P2-2 的同族缺陷）
+      expect(String((e1 as { hint?: string }).hint ?? '')).not.toContain('库文件')
       // view 原样还在（没有对它发 DROP/RENAME），版本没有推进
       const chk = await pgClient(cfg.path)
       const vt = (await chk.query(
@@ -319,7 +329,11 @@ describePg('PostgreSQL Store 写路径', () => {
       await admin.query('DELETE FROM "schema_version" WHERE "version" = 10')
       await admin.end()
       const s2 = await open(cfg)
-      await expect(s2.init()).rejects.toThrow(/sync_gaps 实际拼作 SYNC_GAPS/)
+      const e2 = await s2.init().then(() => {
+        throw new Error('init 必须拒绝：大小写变体占住 sync_gaps')
+      }, (e: unknown) => e)
+      expect(String((e2 as Error).message)).toMatch(/sync_gaps 实际拼作 SYNC_GAPS/)
+      expect((e2 as { kind?: string }).kind).toBe('store_not_initialized')
     }
   })
 
@@ -367,7 +381,11 @@ describePg('PostgreSQL Store 写路径', () => {
     await edit.end()
 
     const s2 = await open(cfg)
-    await expect(s2.init()).rejects.toThrow(/既没有 sync_gaps 也没有 sync_gaps_v10/)
+    const eAbsent = await s2.init().then(() => {
+      throw new Error('init 必须拒绝：qiyu.sync_gaps 不存在')
+    }, (e: unknown) => e)
+    expect(String((eAbsent as Error).message)).toMatch(/既没有 sync_gaps 也没有 sync_gaps_v10/)
+    expect((eAbsent as { kind?: string }).kind).toBe('store_not_initialized')
     // 用户的表必须原样还在（不被拷走、不被删）
     const chk = await pgClient(u.toString())
     const rows = (await chk.query('SELECT dataset, detail FROM public.sync_gaps')).rows

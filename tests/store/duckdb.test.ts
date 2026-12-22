@@ -1996,6 +1996,8 @@ describe('duckdb —— 事务', () => {
           tablePresence: async (table: string) => (table === 'sync_gaps'
             ? { kind: 'table' as const, name: 'sync_gaps', type: 'BASE TABLE' }
             : { kind: 'absent' as const }),
+          // 恢复命令上下文（MigrationExec 必填项）：本用例只收集 SQL，措辞不进断言。
+          recovery: { path: join(dir, 'mig.db') },
         }))
       for (const sql of sqls) {
         const ex = await c.extractStatements(sql)

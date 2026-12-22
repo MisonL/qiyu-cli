@@ -18,6 +18,16 @@ export interface StoreConfig {
   /** 后端专属配置（C2 的连接串等——承载形态见 C2 spec，§十二.1 仍是开放问题）。
    * C1 忽略。 */
   options?: Record<string, unknown>
+  /**
+   * 本次**显式来源**的档名（`--profile` / `QIYU_PROFILE` / 配置文件 defaultProfile）与
+   * 后端（`--backend` / `QIYU_STORE_BACKEND`）—— 存储层渲染恢复命令 hint 用
+   * （`nonBaseClaimError` / v10 自恢复的「换一个 --db 重建」命令必须带上它们，
+   * Claude recheck28 P3-2；口径同 `resolveStoreConfig().profileFlag/backendFlag`：
+   * 配置派生值不钉进 hint，否则配置变更后失真）。**唯一填充点是 `resolveStoreConfig`**，
+   * 与它顶层导出的同名字段同值。
+   */
+  profileFlag?: string
+  backendFlag?: string
 }
 
 export interface QueryResult {

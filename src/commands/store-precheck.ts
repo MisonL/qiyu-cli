@@ -25,7 +25,7 @@ import type { ErrorInput } from '../output.js'
 import { TABLES } from '../store/schema.js'
 import { mapSqliteKindRows, readColumnsSql, readObjectsSql, readTableNamesSql, svColumnsQueryOf, exactFromLowerCaseTableNames, MYSQL_LOWER_CASE_TABLE_NAMES_SQL } from '../store/catalog.js'
 import type { BackendName } from '../store/types.js'
-import { sameObjectName, sameNameUnder, nonBaseObjects, nonBaseObjectOf } from '../store/object-kinds.js'
+import { sameObjectName, sameNameUnder, nonBaseObjects, nonBaseObjectOf, nonBaseTypeLabelOf } from '../store/object-kinds.js'
 import type { ObjectKind } from '../store/object-kinds.js'
 import { missingTableCauses } from '../query/errors.js'
 import { MAX_ROW_LIMIT } from '../query/sandbox.js'
@@ -358,9 +358,11 @@ export type { ObjectKind }
  * 非基表对象的类型标签（渲染用）：元数据原样类型（`VIEW` / `FOREIGN` / `VIRTUAL` …）。
  * 类型缺失时明说「类型未知」—— 不猜成 view（Codex recheck26 P2：只报「view 等」会把
  * 外部表引向错误的成因与改法）。
+ * 渲染口径的唯一实现在 `store/object-kinds.ts` 的 `nonBaseTypeLabelOf`（Claude recheck28
+ * P3-1：迁移层与命令层此前各写一份，迁移层那份对空类型渲染成「（类型 ）」）。
  */
 export function nonBaseTypeLabel(o: ObjectKind): string {
-  return o.type === '' ? '类型未知' : `类型 ${o.type}`
+  return nonBaseTypeLabelOf(o.type)
 }
 
 /**

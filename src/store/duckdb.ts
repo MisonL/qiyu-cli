@@ -13,7 +13,7 @@
 //（knowledge.categories 的驱动序 SELECT DISTINCT robot_id），不在上述 9 处内。
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { MIGRATIONS, TABLES, ddlFor, tableByName, declaredNameUnder, type TableDef } from './schema.js'
-import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, nonBaseClaimError, type ObjectKind, type TablePresence } from './object-kinds.js'
+import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, nonBaseClaimError, recoveryOf, type ObjectKind, type TablePresence } from './object-kinds.js'
 import { DUCKDB_OBJECT_KINDS_SQL } from './catalog.js'
 import { planUpsert, upsertSql, upsertParams } from './upsert.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
@@ -1483,7 +1483,7 @@ export async function createDuckDbStore(cfg: StoreConfig, mode: StoreMode, deps:
                 const r = await store.execSql(DUCKDB_OBJECT_KINDS_SQL)
                 const kinds = objectKinds((r as { getRowObjectsJson: () => Record<string, unknown>[] })
                   .getRowObjectsJson())
-                const claimErr = nonBaseClaimError(kinds, t.name, false)
+                const claimErr = nonBaseClaimError(kinds, t.name, false, recoveryOf(cfg))
                 if (claimErr !== undefined) throw claimErr
                 await store.execSql(ddlFor(t))
               },
@@ -1501,6 +1501,8 @@ export async function createDuckDbStore(cfg: StoreConfig, mode: StoreMode, deps:
                   .getRowObjectsJson())
                 return tablePresenceOf(kinds, table, false)
               },
+              // 显式来源旗标（schema.ts 的停手错误渲染重建命令用；recheck28 P2-1/P3-2）。
+              recovery: recoveryOf(cfg),
             },
           )
           await m.up(exec)

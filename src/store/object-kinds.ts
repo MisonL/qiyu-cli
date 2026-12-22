@@ -5,6 +5,21 @@
 // 「这个对象是不是基表」（他人库指纹不认同名 view），而 `store/` 不得 import
 // `commands/`。SQL 字符串在 `store/catalog.ts`（`readObjectsSql` / 两个后端常量）
 // （那里按命令层用法导出），本模块只放**判据**——两边共用这一份。
+import { switchDbRebuildHint, type RecoveryFlags } from '../output.js'
+import type { StoreConfig } from './types.js'
+
+/**
+ * 渲染恢复命令 hint 所需的库上下文：库形态（文件路径 / 连接串 —— 只用于措辞分岔，
+ * **不回显**）+ 本次显式来源的 --profile/--backend。取值点唯一：`recoveryOf(cfg)`。
+ */
+export interface StoreRecovery extends RecoveryFlags {
+  path: string
+}
+
+/** `StoreConfig` → 恢复命令上下文（四个后端共用；Claude recheck28 P3-2）。 */
+export function recoveryOf(cfg: StoreConfig): StoreRecovery {
+  return { path: cfg.path, profileFlag: cfg.profileFlag, backendFlag: cfg.backendFlag }
+}
 
 /** `{table_name, table_type}` 行（对象清单 SQL 的结果形态）。 */
 export interface ObjectKind {
@@ -20,6 +35,18 @@ export function objectKinds(rows: ReadonlyArray<Record<string, unknown>>): Objec
 /** 是否为基表（类型缺失一律按「不是」处理 —— 宁可多拦，不可漏拦）。 */
 export function isBaseTable(o: ObjectKind): boolean {
   return o.type.toUpperCase() === 'BASE TABLE'
+}
+
+/**
+ * 非基表对象的类型标签（`类型 VIEW`；类型为空串/缺省 → `类型未知`）—— 命令层
+ * （store-precheck 的 `nonBaseTypeLabel`）与迁移层（`nonBaseClaimError` / v10 自恢复）
+ * 共用的**唯一渲染点**（Claude recheck28 P3-1：此前迁移层写 `p.type ?? '未知'` ——
+ * `ObjectKind.type` 恒为 string，那是死分支；元数据 type 为空串时渲染成「（类型 ）」，
+ * 与命令层的「类型未知」两套写法）。
+ */
+export function nonBaseTypeLabelOf(type: string | undefined): string {
+  const t = (type ?? '').trim()
+  return t === '' ? '类型未知' : `类型 ${t}`
 }
 
 /**
@@ -137,19 +164,41 @@ const classify = (o: ObjectKind): TablePresence =>
  * 兜底——报文被包成「存储操作失败（底层：…）」，hint 变成文件型的「备份该文件 + 换 --db
  * 路径」，对 `postgres://` / `mysql://` 根本不成立。这与 `store/duckdb.ts` 的他人库
  * 判据同类（库状态不对，退出码 1）：kind 用 `store_not_initialized`，修法写进 hint。
+ * 构造统一收口到 `storeStateStopError`（v10 自恢复的三条停手共用，Claude recheck28 P2-1）。
+ *
+ * @param recovery 库上下文（path 决定措辞分岔，profileFlag/backendFlag 决定命令回显）
  */
 export function nonBaseClaimError(
   kinds: ReadonlyArray<ObjectKind>, declared: string, quotedExactMatch: boolean,
+  recovery: StoreRecovery,
 ): Error | undefined {
   const p = tablePresenceOf(kinds, declared, quotedExactMatch)
   if (p.kind !== 'other') return undefined
-  const err = new Error(
-    `迁移无法建表 ${declared}：库里存在同名但不是基表的对象 ${p.name}（类型 ${p.type ?? '未知'}）`
-    + '—— CREATE TABLE IF NOT EXISTS 会跳过它，声明表不会被建出来')
-  ;(err as { kind?: string }).kind = 'store_not_initialized'
-  ;(err as { hint?: string }).hint =
-    '这属于库状态问题，迁移已停手。请先人工处理该对象（改名或删除），或换一个 --db 重建'
-    + '（文件库换新文件、服务端库换新库或连接串；切换前先备份原库）'
+  return storeStateStopError(
+    `迁移无法建表 ${declared}：库里存在同名但不是基表的对象 ${p.name}（${nonBaseTypeLabelOf(p.type)}）`
+    + '—— CREATE TABLE IF NOT EXISTS 会跳过它，声明表不会被建出来',
+    '人工处理该对象（改名或删除）', recovery)
+}
+
+/**
+ * 「库状态问题，迁移停手」错误（`kind: store_not_initialized`，退出码 1）的**唯一构造点** ——
+ * 迁移建表占名（`nonBaseClaimError`）与 v10 自恢复（`schema.ts`）的停手共用
+ * （Claude recheck28 P2-1：v10 三条此前是裸 Error，落 `thrownToExit` 的 internal 兜底 ——
+ * 报文被包成「存储操作失败（底层：…）」、hint 是只对文件后端成立的「备份该文件 + 换 --db
+ * 路径」，与 errors.md 承诺的 `store_not_initialized` 成因清单相反）。
+ *
+ * 报文只写成因；修法统一由 hint 给出（`switchDbRebuildHint` 按库形态分岔渲染重建命令）。
+ *
+ * @param action 首选人工动作（「请先」后直接接的内容）
+ * @param note   追加在修法后的补充句
+ */
+export function storeStateStopError(
+  message: string, action: string, recovery: StoreRecovery, note?: string,
+): Error {
+  const err = new Error(message) as Error & { kind?: string; hint?: string }
+  err.kind = 'store_not_initialized'
+  err.hint = '这属于库状态问题，迁移已停手。'
+    + switchDbRebuildHint(recovery.path, action, recovery, note)
   return err
 }
 

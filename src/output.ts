@@ -369,6 +369,60 @@ export function withDbArgContract(hint: string): string {
   return hint + '（' + DB_ARG_REPLACE_NOTE + '）'
 }
 
+/** 「换一个 --db 重建」类 hint 里命令使用的路径占位符（当前库不能指回去）。 */
+export const REBUILD_DB_ARG_PLACEHOLDER = '<新路径>'
+/** 同上，服务端库（postgres / mysql）用的新库连接串占位符（口径同 `missingTableCauses`）。 */
+export const REBUILD_CONN_PLACEHOLDER = '<新连接串>'
+
+/**
+ * 显式来源的 `--profile` / `--backend`（`resolveStoreConfig().profileFlag/backendFlag` 或
+ * `StoreConfig` 上同名字段）—— 渲染恢复命令 hint 用；配置派生值不得传（见 `storeInitCommand`）。
+ */
+export interface RecoveryFlags {
+  profileFlag?: string
+  backendFlag?: string
+}
+
+/**
+ * 「库状态停住（同名非基表对象占位等）」类修法的**唯一渲染点**（Claude recheck28 P2-1/P2-2/P3-2）：
+ *   · 措辞按库的形态分岔 —— 文件后端说「先备份旧库文件 / 新的数据库文件路径」，postgres / mysql
+ *     说「在服务端新建一个空库 / 新库的连接串」。此前命令层四处一律写文件型措辞
+ *     （`先备份旧库文件，再把 --db 换成新的数据库文件路径`），对连接串不成立 —— 没有本地文件
+ *     可备份，PG 的库还可能装着别的 schema 的业务表；
+ *   · postgres 另有 `search_path` 替代方案，mysql 没有（同一裁决见 `query/errors.ts` 的
+ *     `missingTableCauses`）；
+ *   · 先给**人工处理该对象**这条首选，再给换库重建；
+ *   · 重建命令一律经 `storeInitCommand` / `syncRunCommand` 渲染，带本次显式来源的
+ *     --profile/--backend（裸命令会落默认档/默认后端，见 tests/store-hint-selection 的
+ *     「恢复命令的漂移守卫」）；
+ *   · 占位符随文案给出替换契约（同 DB_ARG_REPLACE_NOTE 的先例）。
+ *
+ * @param path   本次解析出的库（文件路径或连接串）—— **只用于分岔措辞，不回显**
+ * @param action 首选人工动作（「请先」后直接接的内容）
+ * @param note   追加在修法后的补充句（如「不要删掉现在这个库」）
+ */
+export function switchDbRebuildHint(
+  path: string, action: string, flags: RecoveryFlags = {}, note?: string,
+): string {
+  const lead = `请先${action}，或换一个 --db 重建`
+  // 换库与原地重建一样丢本地历史（Codex recheck27 复审 P3-3 的同一条理由）—— 各分支都说。
+  const lost = '（新库里不会带过去未声明表与超出 API 回补窗口的本地历史 —— 切换前先备份原库）'
+  const tail = note === undefined ? '' : '；' + note
+  const cmd = (placeholder: string): string => storeInitCommand(placeholder, flags.profileFlag, flags.backendFlag)
+    + ' 建库、' + syncRunCommand(placeholder, flags.profileFlag, flags.backendFlag) + ' 重新拉取'
+  if (isSqlUri(path)) {
+    const alt = isPostgresUri(path)
+      ? '（或把连接串的 search_path 指到另一个 schema —— 本 CLI 没有独立的 --schema 开关）'
+      : ''
+    return `${lead}：在服务端新建一个空库${alt}，再把 --db 换成新库的连接串跑 `
+      + cmd(REBUILD_CONN_PLACEHOLDER)
+      + `（把 ${REBUILD_CONN_PLACEHOLDER} 整段替换成新连接串，不要指回原库）` + lost + tail
+  }
+  return `${lead}：先备份旧库文件，再把 --db 换成新的数据库文件路径跑 `
+    + cmd(REBUILD_DB_ARG_PLACEHOLDER)
+    + `（把 ${REBUILD_DB_ARG_PLACEHOLDER} 整段替换成新的 --db 取值，不要指回出问题的库）` + lost + tail
+}
+
 /** 命令参数用：含密码的连接串 → 占位符；其余原样。 */
 function dbArgFor(path: string): string {
   return redactConnString(path) === path ? path : DB_ARG_PLACEHOLDER
@@ -451,7 +505,7 @@ export function metadataTimeoutHint(loc?: StoreLocation): string {
     + '0 = 不限时；' + SQL_ARG_REPLACE_NOTE + '）'
 }
 
-import { redactConnString } from './core/db-uri.js'
+import { redactConnString, isSqlUri, isPostgresUri } from './core/db-uri.js'
 import { shellArg } from './core/shell.js'
 export { shellArg }
 

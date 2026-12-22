@@ -380,6 +380,13 @@ export function resolveStoreConfig(opts: ResolveOpts = {}): {
       ...(storeBlock.options !== undefined
         ? { options: storeBlock.options as Record<string, unknown> }
         : {}),
+      // 显式来源旗标随 config 走（与顶层同值，唯一填充点）：存储层的恢复命令 hint 需要
+      // 它们（Claude recheck28 P3-2）—— 四个 openStore 调用点都把本函数的 config 交给
+      // store 实现，这里填一次全链路可见，不必在每个调用点各自拼一遍。
+      ...(backend.source === '--backend' || backend.source === 'QIYU_STORE_BACKEND'
+        ? { backendFlag: rawBackend as string }
+        : {}),
+      ...(namedProfile.source !== undefined ? { profileFlag: profileName } : {}),
     },
     configPath,
     configExists,

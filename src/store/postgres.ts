@@ -15,7 +15,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { MIGRATIONS, ddlFor, tableByName, declaredNameUnder, type MigrationExec, type TableDef } from './schema.js'
-import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, nonBaseClaimError, type ObjectKind, type TablePresence } from './object-kinds.js'
+import { objectKinds, isBaseTable, sameObjectName, findSchemaVersionKind, tablePresenceOf, nonBaseClaimError, recoveryOf, type ObjectKind, type TablePresence } from './object-kinds.js'
 import { foreignStoreMessage, NOT_CLI_CREATED_HINT, type StoreIdentity } from './foreign.js'
 import { pinPostgresSearchPath } from '../core/pg-session.js'
 import { PG_OBJECT_KINDS_SQL, PG_SV_COLUMNS_SQL } from './catalog.js'
@@ -504,7 +504,7 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
         // 「同名非基表对象占位」时 `CREATE TABLE IF NOT EXISTS` 会**静默跳过**（PG 只发
         // NOTICE；Codex recheck27 F4 实测 init 报 ok 但声明表从没建出来）。判据与文案
         // 已收口到 `object-kinds.ts` 的 `nonBaseClaimError`，四后端同一份（复审 P3-2）。
-        const claimErr = nonBaseClaimError(await readKinds(), t.name, true)
+        const claimErr = nonBaseClaimError(await readKinds(), t.name, true, recoveryOf(cfg))
         if (claimErr !== undefined) throw claimErr
         await doExec(ddlFor(t))
       },
@@ -526,6 +526,8 @@ export async function createPostgresStore(cfg: StoreConfig, mode: StoreMode, dep
       tablePresence: async (table: string): Promise<TablePresence> => {
         return tablePresenceOf(await readKinds(), table, true)
       },
+      // 显式来源旗标（schema.ts 的停手错误渲染重建命令用；recheck28 P2-1/P3-2）。
+      recovery: recoveryOf(cfg),
     },
   )
 

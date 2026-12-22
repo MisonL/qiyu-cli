@@ -1,7 +1,7 @@
 // tests/store/schema.test.ts
 import { describe, it, expect } from 'vitest'
 import { TABLES, MIGRATIONS, LATEST_VERSION, ddlFor, tableByName } from '../../src/store/schema.js'
-import type { TablePresence } from '../../src/store/object-kinds.js'
+import type { StoreRecovery, TablePresence } from '../../src/store/object-kinds.js'
 
 describe('TABLES —— 表定义', () => {
   it('恰好二十五张表：v1 四张 + v3 批次六张维度表 + v5 批次九张报表表 + v6 批次两张工单表 + v7 sessions + v8 批次三张知识库表', () => {
@@ -156,7 +156,10 @@ describe('ddlFor —— 生成建表语句', () => {
  */
 const execRec = (
   sink: string[],
-  opts: { exists?: (table: string) => boolean; presence?: (table: string) => TablePresence } = {},
+  opts: {
+    exists?: (table: string) => boolean; presence?: (table: string) => TablePresence
+    recovery?: StoreRecovery
+  } = {},
 ) => Object.assign(
   async (sql: string) => { sink.push(sql) },
   {
@@ -171,8 +174,15 @@ const execRec = (
     // 探测不是迁移语句，不进 sink（否则「第一条语句是什么」的断言会被探针挤掉）。
     tablePresence: async (table: string): Promise<TablePresence> =>
       opts.presence?.(table) ?? { kind: (opts.exists?.(table) ?? false) ? 'table' : 'absent' },
+    ...(opts.recovery === undefined ? { recovery: { path: '/tmp/qiyu-fake.duckdb' } } : { recovery: opts.recovery }),
   },
 )
+
+/** 取迁移停手抛出的错误（不停手就失败）：断言 kind/hint 的用例用它。 */
+const stopError = async (
+  p: Promise<unknown>,
+): Promise<Error & { kind?: string; hint?: string }> =>
+  p.then(() => { throw new Error('迁移必须停手抛错') }, (e: unknown) => e as Error & { kind?: string; hint?: string })
 
 describe('MIGRATIONS —— 迁移', () => {
   it('版本号从 1 起严格递增、LATEST_VERSION 为最大值', () => {
@@ -253,25 +263,51 @@ describe('MIGRATIONS —— 迁移', () => {
 
   it('v10 自恢复：同名但不是基表（view 占位）→ 停手点名，一条 DDL 都不发（Codex recheck24 P2）', async () => {
     // 旧实现把同名 view 数成「表在」：随后对它发 DROP/RENAME 只会得到「对象类型不对」的
-    // 困惑报错。现在必须在任何 DDL 之前停手，点名对象与类型并给出备份/换路径动作。
+    // 困惑报错。现在必须在任何 DDL 之前停手，点名对象与类型；修法进 hint —— 且必须挂
+    // kind（Claude recheck28 P2-1：此前是裸 Error，落 thrownToExit 的 internal 兜底 +
+    // 文件型 hint，与 errors.md 承诺的 store_not_initialized 成因相反）。
     const ran: string[] = []
     const m10 = MIGRATIONS.find((m) => m.version === 10)!
-    await expect(m10.up(execRec(ran, {
+    const err = await stopError(m10.up(execRec(ran, {
       presence: (t) => t === 'sync_gaps_v10'
         ? { kind: 'other', name: 'sync_gaps_v10', type: 'VIEW' }
         : { kind: 'table', name: 'sync_gaps', type: 'BASE TABLE' },
-    }))).rejects.toThrow(/同名但不是基表的对象 sync_gaps_v10（实际是 sync_gaps_v10，类型 VIEW）.*先备份该库/)
+      recovery: { path: 'postgres://qiyu-fake@127.0.0.1:1/qiyu', profileFlag: 'alpha', backendFlag: 'postgres' },
+    })))
+    expect(err.message).toMatch(/同名但不是基表的对象 sync_gaps_v10（实际是 sync_gaps_v10，类型 VIEW）/)
+    expect(err.kind, 'kind 必须是库状态类（不是 internal 兜底）').toBe('store_not_initialized')
+    expect(err.hint).toContain('这属于库状态问题，迁移已停手。请先人工处理这个对象（改名或删除）')
+    // 连接串库：措辞必须是「服务端建空库 + 新连接串」（说「备份旧库文件」是让它去备份
+    // 一个不存在的东西，Claude recheck28 P2-2 的同族缺陷）；命令必须带本次显式旗标（P3-2）。
+    expect(err.hint).toContain('或换一个 --db 重建：在服务端新建一个空库'
+      + '（或把连接串的 search_path 指到另一个 schema —— 本 CLI 没有独立的 --schema 开关），'
+      + '再把 --db 换成新库的连接串跑')
+    expect(err.hint).toContain(
+      "qiyu store init --db '<新连接串>' --profile alpha --backend postgres 建库、"
+      + "qiyu sync run --db '<新连接串>' --profile alpha --backend postgres 重新拉取")
+    expect(err.hint).toContain('把 <新连接串> 整段替换成新连接串，不要指回原库')
+    expect(err.hint, '连接串库里不得出现文件型措辞').not.toContain('库文件')
     expect(ran, '停手前不得发出任何 DDL').toEqual([])
   })
 
   it('v10 自恢复：大小写变体（精确名命不中）→ 停手点名实际拼写（Codex recheck24 P2）', async () => {
     const ran: string[] = []
     const m10 = MIGRATIONS.find((m) => m.version === 10)!
-    await expect(m10.up(execRec(ran, {
+    const err = await stopError(m10.up(execRec(ran, {
       presence: (t) => t === 'sync_gaps'
         ? { kind: 'conflict', name: 'SYNC_GAPS', type: 'BASE TABLE' }
         : { kind: 'absent' },
-    }))).rejects.toThrow(/sync_gaps 实际拼作 SYNC_GAPS.*先备份该库/)
+    })))
+    expect(err.message).toMatch(/sync_gaps 实际拼作 SYNC_GAPS/)
+    expect(err.kind).toBe('store_not_initialized')
+    expect(err.hint).toContain('请先人工改名对齐（把 SYNC_GAPS 改成 sync_gaps）')
+    // 文件库：保留「先备份旧库文件 → 新的数据库文件路径」这条（对它成立）；
+    // 无显式旗标（假执行器不传）→ 命令不带 --profile/--backend
+    expect(err.hint).toContain('或换一个 --db 重建：先备份旧库文件，再把 --db 换成新的数据库文件路径跑')
+    expect(err.hint).toContain("qiyu store init --db '<新路径>' 建库、qiyu sync run --db '<新路径>' 重新拉取")
+    expect(err.hint).toContain('把 <新路径> 整段替换成新的 --db 取值，不要指回出问题的库')
+    expect(err.hint).not.toContain('--profile')
+    expect(err.hint).not.toContain('在服务端新建一个空库')
     expect(ran).toEqual([])
   })
 
@@ -280,8 +316,27 @@ describe('MIGRATIONS —— 迁移', () => {
     // 下一次 init 把它改名成正式表 → **空表冒充有数据**（且版本推进到 10，静默）。
     const ran: string[] = []
     const m10 = MIGRATIONS.find((m) => m.version === 10)!
-    await expect(m10.up(execRec(ran, { presence: () => ({ kind: 'absent' }) })))
-      .rejects.toThrow(/既没有 sync_gaps 也没有 sync_gaps_v10.*先备份该库/)
+    const err = await stopError(m10.up(execRec(ran, { presence: () => ({ kind: 'absent' }) })))
+    expect(err.message).toMatch(/既没有 sync_gaps 也没有 sync_gaps_v10/)
+    expect(err.kind).toBe('store_not_initialized')
+    expect(err.hint).toContain('请先人工补齐 sync_gaps（从备份里恢复旧表最省事）')
+    expect(err.hint).toContain('不要删掉现在这个库')
+    expect(err.hint, '文件库不提 search_path（对它没有意义）').not.toContain('search_path')
     expect(ran, '停手前不得发出任何 DDL（不得留下空临时表）').toEqual([])
+  })
+
+  it('v10 停手的 hint 按库的形态分岔：连接串库给「服务端建空库 + search_path」而不是备份文件（Claude recheck28 P2-2 同族）', async () => {
+    const ran: string[] = []
+    const m10 = MIGRATIONS.find((m) => m.version === 10)!
+    const err = await stopError(m10.up(execRec(ran, {
+      presence: () => ({ kind: 'absent' }),
+      recovery: { path: 'postgres://qiyu-fake@127.0.0.1:1/qiyu', backendFlag: 'postgres' },
+    })))
+    expect(err.kind).toBe('store_not_initialized')
+    expect(err.hint).toContain('在服务端新建一个空库（或把连接串的 search_path 指到另一个 schema')
+    expect(err.hint).toContain("qiyu store init --db '<新连接串>' --backend postgres 建库")
+    expect(err.hint).toContain('不要删掉现在这个库')
+    expect(err.hint, '连接串库不得拿到文件型措辞').not.toContain('库文件')
+    expect(ran).toEqual([])
   })
 })

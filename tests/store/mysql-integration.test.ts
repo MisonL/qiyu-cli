@@ -182,9 +182,19 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
     await c.end()
 
     out = ''; err = ''
-    expect(await storeCommand(['init', '--backend', 'mysql', '--db', url]), '同名 view 必须被拒').not.toBe(0)
-    expect(String((parse(out).error as Record<string, unknown>)['message'] ?? ''))
+    expect(await storeCommand(['init', '--backend', 'mysql', '--db', url]), '同名 view 必须被拒').toBe(1)
+    const env1 = parse(out).error as Record<string, unknown>
+    expect(String(env1['message'] ?? ''))
       .toMatch(/同名但不是基表的对象 sync_gaps_v10（实际是 sync_gaps_v10，类型 VIEW）/)
+    // Claude recheck28 P2-1：kind 必须是 store_not_initialized（不是 internal 兜底）；
+    // P3-2：hint 里的重建命令必须带本次显式的 --backend（否则逐字执行会建出 duckdb 库）。
+    expect(env1['code']).toBe('store_not_initialized')
+    const hint1 = String(env1['hint'] ?? '')
+    expect(hint1).toContain('这属于库状态问题，迁移已停手')
+    expect(hint1).toContain("--backend mysql 建库")
+    expect(hint1).toContain("--backend mysql 重新拉取")
+    // 连接串库不得拿到文件型措辞（Claude recheck28 P2-2 的同族缺陷）
+    expect(hint1).not.toContain('库文件')
     // view 原样还在（没有对它发 DROP/RENAME），版本没有推进
     const c2 = await admin(url)
     const vt = (await c2.query(
@@ -203,9 +213,11 @@ describe.skipIf(!HAS_MYSQL)('MySQL 8.4 集成（QIYU_TEST_MYSQL_URL）', () => {
     await c3.query('DELETE FROM schema_version WHERE version = 10')
     await c3.end()
     out = ''; err = ''
-    expect(await storeCommand(['init', '--backend', 'mysql', '--db', url2]), '大小写变体必须停手').not.toBe(0)
-    expect(String((parse(out).error as Record<string, unknown>)['message'] ?? ''))
-      .toMatch(/sync_gaps 实际拼作 SYNC_GAPS/)
+    expect(await storeCommand(['init', '--backend', 'mysql', '--db', url2]), '大小写变体必须停手').toBe(1)
+    const env2 = parse(out).error as Record<string, unknown>
+    expect(String(env2['message'] ?? '')).toMatch(/sync_gaps 实际拼作 SYNC_GAPS/)
+    expect(env2['code']).toBe('store_not_initialized')
+    expect(String(env2['hint'] ?? '')).toContain('请先人工改名对齐（把 SYNC_GAPS 改成 sync_gaps）')
   })
 
   it('读沙箱：真查询 + 拒绝集（多语句/DDL/EXPLAIN ANALYZE/OUTFILE）', async () => {

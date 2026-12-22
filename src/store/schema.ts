@@ -1,6 +1,7 @@
 // src/store/schema.ts
 // 同名对象存在形态的判据与类型都在 object-kinds.ts（库内对象身份的唯一实现点）。
-import type { TablePresence } from './object-kinds.js'
+import type { StoreRecovery, TablePresence } from './object-kinds.js'
+import { nonBaseTypeLabelOf, storeStateStopError } from './object-kinds.js'
 
 export type TimeColumnKind = 'iso-day' | 'iso-instant' | 'epoch-ms'
 
@@ -431,6 +432,13 @@ export interface MigrationExec {
    * 比较（变体名既不是迁移要动的对象，也不能报「不存在」）—— 判据只有这一处实现。
    */
   tablePresence(table: string): Promise<TablePresence>
+  /**
+   * 恢复命令上下文（库形态 + 显式来源的 --profile/--backend，四个后端经 `recoveryOf(cfg)`
+   * 透传）—— 迁移正文的停手错误经 `storeStateStopError` 渲染重建命令 hint 时用它
+   * （Claude recheck28 P2-1/P3-2）。**必填**：缺了它就只能猜库的形态，对连接串说
+   * 「备份旧库文件」是把 Agent 引向不存在的东西。
+   */
+  recovery: StoreRecovery
 }
 
 /** 迁移条目：函数式（可 ALTER TABLE）。一版本一行；当前版 = MAX(version)（spec §6.2）。 */
@@ -542,18 +550,22 @@ export const MIGRATIONS: Migration[] = [
       // 「对象类型不对 / 表不存在」的困惑报错（Codex recheck24 P2）。
       const live = await exec.tablePresence('sync_gaps')
       const tmp = await exec.tablePresence('sync_gaps_v10')
+      // ⚠️ 三条停手都走 `storeStateStopError`（kind: store_not_initialized + 按库形态的 hint；
+      // Claude recheck28 P2-1）：此前是裸 Error，落 `thrownToExit` 的 internal 兜底 ——
+      // 同一成因（库状态不对）在 `tickets` 等普通表上是 store_not_initialized，在这里是
+      // internal + 文件型 hint，errors.md 的成因清单对这条路径不成立。
       for (const [declared, p] of [['sync_gaps', live], ['sync_gaps_v10', tmp]] as const) {
         if (p.kind === 'other') {
-          throw new Error(
+          throw storeStateStopError(
             `迁移 v10（重建 sync_gaps）无法继续：库里存在同名但不是基表的对象 ${declared}`
-            + `（实际是 ${p.name}，类型 ${p.type ?? '未知'}）—— 重建型迁移只认基表。先备份该库，`
-            + '再人工处理这个对象（或换 --db 路径重建）')
+            + `（实际是 ${p.name}，${nonBaseTypeLabelOf(p.type)}）—— 重建型迁移只认基表`,
+            '人工处理这个对象（改名或删除）', exec.recovery)
         }
         if (p.kind === 'conflict') {
-          throw new Error(
+          throw storeStateStopError(
             `迁移 v10（重建 sync_gaps）无法继续：库里的对象 ${declared} 实际拼作 ${p.name}`
-            + '（大小写变体，不是同一个对象名）—— 迁移的 DDL 只用带引号的精确名。先备份该库，'
-            + '再人工改名对齐（或换 --db 路径重建）')
+            + '（大小写变体，不是同一个对象名）—— 迁移的 DDL 只用带引号的精确名',
+            `人工改名对齐（把 ${p.name} 改成 ${declared}）`, exec.recovery)
         }
       }
       if (live.kind === 'absent' && tmp.kind === 'table') {
@@ -564,13 +576,13 @@ export const MIGRATIONS: Migration[] = [
       // 继续跑会先建出空临时表、再撞「表不存在」；在 MySQL 上 DDL 隐式提交 → 临时表留在库里
       // → 下一次 init 把它改名成正式表，**空表冒充有数据**（静默产出）。这里先停手并说清成因。
       if (live.kind === 'absent' && tmp.kind === 'absent') {
-        throw new Error(
+        // 补充说明（原写「先备份该库，再人工补齐这张表」，recheck28 P2-1 起修法统一进 hint）；
+        // postgres 的 search_path 替代方案由 `switchDbRebuildHint` 按库形态给出。
+        throw storeStateStopError(
           '迁移 v10（重建 sync_gaps）无法继续：当前 schema 里既没有 sync_gaps 也没有 sync_gaps_v10'
-          + '—— 重建迁移要拿旧表拷数据，这张表可能已被手工删过（或库不完整）。先备份该库，'
-          + '再人工补齐这张表（从备份里恢复旧表最省事）；要重建就指向另一个 --db 路径'
-          + '（postgres 可把连接串的 search_path 指向另一个 schema —— 本 CLI 没有独立的 '
-          + '--schema 开关，Codex recheck27 P3-7），不要删掉现在这个库 —— 同一个库里可能还有'
-          + '别的 schema 的业务表')
+          + '—— 重建迁移要拿旧表拷数据，这张表可能已被手工删过（或库不完整）',
+          '人工补齐 sync_gaps（从备份里恢复旧表最省事）', exec.recovery,
+          '不要删掉现在这个库 —— 同一个库里可能还有别的 schema 的业务表')
       }
       if (tmp.kind === 'table') await exec('DROP TABLE "sync_gaps_v10"')
       // ⚠️ C2-mysql：新建临时表走 exec.ddl（类型映射按后端），不再内联裸 VARCHAR DDL。
