@@ -1,7 +1,8 @@
 // tests/query/drift-failure-hint.test.ts —— `driftFailureFor` 表分支的恢复命令（recheck28 收尾 K1）。
 //
-// 这是 `storeInitCommand` 九个生产点里此前唯一没有测试钉住的一个：删掉这里的渲染、或把
+// 此前 `storeInitCommand` 在这里的渲染没有测试钉住：删掉这里的渲染、或把
 // `loc.dbArg ?? loc.db` 写坏（含密码的连接串会退化成回显 `***@` 的死命令），测试全绿。
+// 同类缺口另一处（只读沙箱打开失败的兜底）在 `tests/query/sandbox.test.ts` 的缺库用例补钉。
 //
 // 为什么只有直接调用、没有端到端用例（2026-12-23 真 DuckDB 探针实测）：
 //   · 只删声明表（schema_version 在）→ 被 `tableUsableProblem` 的「数据库中缺表」拦下（exit 1）；
@@ -18,7 +19,7 @@ import { describe, beforeEach, afterEach, expect, vi } from 'vitest'
 import { it, captureSinks } from '../helpers/capture.js'
 import { driftFailureFor, emitQueryFailure } from '../../src/query/errors.js'
 import { tableByName } from '../../src/store/schema.js'
-import { DB_ARG_PLACEHOLDER, type StoreLocation } from '../../src/output.js'
+import { DB_ARG_PLACEHOLDER, storeLocationOf, type StoreLocation } from '../../src/output.js'
 
 const PATH = '/tmp/qiyu-drift-k1.d.db'
 const TABLE = 'staff_quality'
@@ -31,9 +32,10 @@ const CATALOG_MSG = 'Catalog Error: Table with name staff_quality does not exist
 const REFERENCED_MSG = 'Binder Error: Referenced table "staff_quality" not found!\n'
   + 'Candidate tables: "sessions"\n\nLINE 1: SELECT staff_quality.category FROM sessions\n'
   + '               ^'
-// 同一次探针的真报文形态，但名字是**另一张声明表** —— 不该被本表的漂移判定劫持。
+// 同一库（全声明表）里删另一张声明表采到的真报文：候选表是 `knowledge_points` ——
+// 名字有意不是 `staff_quality`，不该被本表的漂移判定劫持。
 const OTHER_MSG = 'Catalog Error: Table with name knowledge_items does not exist!\n'
-  + 'Did you mean "knowledge_categories"?\n\nLINE 1: SELECT * FROM knowledge_items\n'
+  + 'Did you mean "knowledge_points"?\n\nLINE 1: SELECT * FROM knowledge_items\n'
   + '                      ^'
 
 /** 沙箱的实际包装形态（`sandbox.ts` 的 `mapPrepareError` 与执行期出口）：中文消息 + 原生挂在 cause。 */
@@ -84,15 +86,18 @@ describe('driftFailureFor 表分支：恢复命令走唯一渲染器（K1）', (
   })
 
   it('占位符经唯一错误出口后仍带替换契约（hint 是给 Agent 逐字执行的）', () => {
-    const r = driftFailureFor(declared, asSandboxError(CATALOG_MSG), loc({
-      db: 'postgres://u:***@h/qiyu', dbArg: DB_ARG_PLACEHOLDER, backend: 'postgres',
-    }))
+    // 定位由 `storeLocationOf` 真实产出（口令只在假连接串里，与 `tests/store/pg-config.test.ts`
+    // 同一约定）：`db` 得脱敏串、`dbArg` 得占位符。原先写死的假 `db` 里没有口令，
+    // 「不得漏出口令」那条断言恒真（recheck28 K1 复评 P3-2）。
+    const located = storeLocationOf('postgres://u:secret@h/qiyu', 'alpha', 'postgres')
+    const r = driftFailureFor(declared, asSandboxError(CATALOG_MSG), located)
     expect(emitQueryFailure(r!)).toBe(2)
     const hint = String((JSON.parse(out) as { error: { hint?: string } }).error.hint)
     // 契约串由 `fail()` 的 `withDbArgContract` 补（`output.ts` 唯一实现点）。
     expect(hint).toContain('真实的数据库连接串')
     expect(hint).toContain(`qiyu store init --db '${DB_ARG_PLACEHOLDER}'`)
-    expect(out, '出口不得漏出口令').not.toContain('u:secret@')
+    expect(out, '出口不得漏出口令').not.toContain('secret')
+    expect(out, '脱敏串不得替代占位符进命令').not.toContain('***@')
   })
 
   it('缺失名属于别的声明表 → 不判成本表漂移（交回原生分派）', () => {

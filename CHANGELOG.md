@@ -74,15 +74,18 @@
   补上「同样带本次 --db/档位」限定；`driftFailureFor` 去掉 `loc` 可选参数与裸
   `qiyu store init` 回落（唯一调用点本就恒有定位，`storeLocationOf` 返回类型收窄为恒带 `db`），
   恢复命令一律经 `storeInitCommand`。
-  ⑦ 收尾补守卫（无行为变化）：`storeInitCommand` 九个生产点里只有 `driftFailureFor` 的表分支
-  没有测试钉住 —— 删掉那里的渲染、或把 `loc.dbArg ?? loc.db` 写坏（含密码的连接串会退化成把
-  脱敏串 `postgres://u:***@h/db` 写进命令，照抄必认证失败），测试仍全绿。新增
-  `tests/query/drift-failure-hint.test.ts` 用 2026-12-23 真 DuckDB 探针采到的两条原生报文
-  （`Catalog Error: Table with name …` 与 `Binder Error: Referenced table "…" not found`）直接
-  钉住两条恢复命令的完整形态、占位符优先级与「只补未执行的迁移」限定，并断言经唯一错误出口后
-  `<连接串>` 仍带替换契约。同一次探针也测明该分支的可达范围：只删声明表、只删 `schema_version`、
-  两者都删三种状态都先被预检拦下（均 exit 1），所以它只是「预检与 binder 结论不一致」时的兜底，
-  端到端造不出稳定用例 —— 这条口径写进函数注释，免得下一个人再去试建端到端用例。
+  ⑦ 收尾补守卫（无行为变化）：`storeInitCommand` 的十处调用点里有两处此前没有测试钉住 ——
+  `driftFailureFor` 的表分支（删掉那里的渲染、或把 `loc.dbArg ?? loc.db` 写坏：含密码的连接串
+  会退化成把脱敏串 `postgres://u:***@h/db` 写进命令，照抄必认证失败，测试仍全绿），以及
+  `query/sandbox.ts` 打开失败兜底分支（`tests/query/sandbox.test.ts` 只断言 `/store init/`
+  子串，整段换成裸字面量也全绿）。新增 `tests/query/drift-failure-hint.test.ts` 用
+  2026-12-23 真 DuckDB 探针采到的两条原生报文（`Catalog Error: Table with name …` 与
+  `Binder Error: Referenced table "…" not found`）钉住两条恢复命令的完整形态、占位符优先级与
+  「只补未执行的迁移」限定，并断言经唯一错误出口后 `<连接串>` 仍带替换契约、出口不回显口令；
+  沙箱那条缺库用例改为断言渲染出的完整命令带本次 `--profile`/`--backend`。同一次探针也测明
+  漂移分支的可达范围：只删声明表、只删 `schema_version`、两者都删三种状态都先被预检拦下
+  （均 exit 1），所以它只是「预检与 binder 结论不一致」时的兜底，端到端造不出稳定用例 ——
+  这条口径写进函数注释，免得下一个人再去试建端到端用例。
 - **迁移占名的错误分类与两段非基表警告的括注订正**（2026-12-21 recheck27 替代评审 delta 复审 P2/P3）：
   迁移在「声明表名被同名 view 占住」时抛的错误此前没带 `kind`，会落 `thrownToExit` 的 internal 兜底 ——
   报文被包成「存储操作失败（底层：…）」、hint 变成文件型的「备份该文件 + 换 --db 路径」，对

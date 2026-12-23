@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { openSandbox, memoryLimitBytes, withTimeoutHint, type SandboxSession } from '../../src/query/sandbox.js'
+import { storeInitCommand } from '../../src/output.js'
 import type { StoreConfig } from '../../src/store/types.js'
 
 // DuckDB 冷启动偶发 >5s，与 tests/store/duckdb.test.ts 同款放宽到 15s。
@@ -883,13 +884,18 @@ describe('openSandbox 的错误路径', () => {
     await s.close()
   })
 
-  it('库不存在 → store_not_initialized（不裸崩，hint 指 store init）', async () => {
+  it('库不存在 → store_not_initialized（不裸崩，hint 指 store init，带本次 --profile/--backend）', async () => {
+    // 此前只断言 `/store init/`：把 `sandbox.ts` 兜底分支里的 `storeInitCommand(...)`
+    // 整段换成裸字面量「（qiyu store init）」测试仍全绿（recheck28 K1 复评 P2-1）。
     const dir = mkdtempSync(join(tmpdir(), 'qiyu-sandbox-'))
     dirs.push(dir)
-    const e = await expectReject(openSandbox(cfgFor(join(dir, 'missing.db'))), {
-      kind: 'store_not_initialized', match: /无法打开数据库/,
-    })
-    expect(e.hint).toMatch(/store init/)
+    const missing = join(dir, 'missing.db')
+    const e = await expectReject(
+      openSandbox({ ...cfgFor(missing), profileFlag: 'alpha', backendFlag: 'duckdb' }),
+      { kind: 'store_not_initialized', match: /无法打开数据库/ },
+    )
+    expect(e.hint).toContain(storeInitCommand(missing, 'alpha', 'duckdb'))
+    expect(e.hint).toContain('或用 --db 指向其他数据库文件')
   })
 
   it('依赖缺失 → store_not_initialized + 安装指引', async () => {
