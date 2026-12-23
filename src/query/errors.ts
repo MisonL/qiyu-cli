@@ -598,6 +598,11 @@ export function driftFailureFor(
   const msg = errorText((e as { cause?: unknown } | null)?.cause ?? e)
   const byTable = matchMissingName(msg, [TABLE_NAME_RE, TABLE_REF_RE])
   if (byTable !== null && byTable[1] === table.name) {
+    // ⚠️ 可达性（2026-12-23 真 DuckDB 探针）：常见的三种缺表状态都**到不了**这里 —— 删声明表由
+    // `tableUsableProblem` 先拦（「数据库中缺表」），删 schema_version 由 openGuardedSession 的
+    // 结构守卫先拦。本分支是「预检与 binder 结论不一致」时的兜底（如预检之后、prepare 之前表被
+    // 外部进程删除），所以端到端造不出稳定用例；渲染口径由 `tests/query/drift-failure-hint.test.ts`
+    // 用探针采到的真报文直接钉住（列分支才是活的，见 `tests/commands/query.test.ts`）。
     return {
       code: 'query_error', kind: 'usage', retryable: false,
       message: `表 ${table.name} 在库中不存在——与 TABLES 声明漂移（表被删或建库不完整）`,
